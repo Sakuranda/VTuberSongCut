@@ -4,7 +4,13 @@ export type Status =
   | "planned"
   | "external"
   | "partial";
-export type View = "overview" | "features" | "files" | "plan" | "runtime";
+export type View =
+  | "application"
+  | "overview"
+  | "features"
+  | "files"
+  | "plan"
+  | "runtime";
 export interface SourceRef {
   path: string;
   line: number;
@@ -185,6 +191,7 @@ export class ArchitectureRepository {
 
 export interface ExplorerState {
   view: View;
+  application: string;
   node: string;
   feature: string;
   file: string;
@@ -213,7 +220,8 @@ export class ExplorerStore {
         );
     } catch {}
     this.state = {
-      view: "overview",
+      view: "application",
+      application: "workbench",
       node: "be-studio",
       feature: "recording",
       file: "apps/web/src/main.tsx",
@@ -228,9 +236,28 @@ export class ExplorerStore {
     const params = new URLSearchParams(location.hash.slice(1));
     const view = params.get("view");
     if (
-      ["overview", "features", "files", "plan", "runtime"].includes(view || "")
+      [
+        "application",
+        "overview",
+        "features",
+        "files",
+        "plan",
+        "runtime",
+      ].includes(view || "")
     )
       this.state.view = view as View;
+    if (
+      [
+        "workbench",
+        "recording",
+        "library",
+        "detection",
+        "export",
+        "training",
+        "management",
+      ].includes(params.get("application") || "")
+    )
+      this.state.application = params.get("application")!;
     if (repository.node(params.get("node") || ""))
       this.state.node = params.get("node")!;
     if (repository.data.features.some((f) => f.id === params.get("feature")))
@@ -247,6 +274,7 @@ export class ExplorerStore {
     this.state = { ...this.state, ...patch };
     const hash = new URLSearchParams({
       view: this.state.view,
+      application: this.state.application,
       node: this.state.node,
       feature: this.state.feature,
     });

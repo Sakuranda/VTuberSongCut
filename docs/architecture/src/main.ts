@@ -71,6 +71,15 @@ class AtlasController {
         this.store.update({ view: id as View, query: "" });
         window.scrollTo({ top: 0 });
         break;
+      case "application": {
+        this.store.update({ application: id, view: "application", query: "" });
+        const detail = document.querySelector<HTMLElement>(
+          ".application-detail",
+        );
+        detail?.scrollIntoView({ block: "start" });
+        detail?.focus({ preventScroll: true });
+        break;
+      }
       case "node": {
         this.store.update({
           node: id,

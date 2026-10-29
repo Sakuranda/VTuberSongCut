@@ -98,7 +98,7 @@ test("invalid local settings and unknown module references are handled deliberat
   globalThis.location = { hash: "#view=garbage&node=absent" };
   globalThis.history = { replaceState() {} };
   const store = new ExplorerStore(repository);
-  assert.equal(store.snapshot.view, "overview");
+  assert.equal(store.snapshot.view, "application");
   store.togglePlan("unknown");
   assert.equal(store.snapshot.selectedPlans.length, 0);
   assert.throws(
@@ -124,4 +124,42 @@ test("unimplemented remote execution and real protocol boundaries stay distinct"
       s.tables.some((t) => t.startsWith("training_jobs")),
     ),
   );
+});
+test("application overview has seven concrete modules backed by existing code", async () => {
+  const { outputText } = ts.transpileModule(
+    fs.readFileSync(
+      new URL("../src/application-map.ts", import.meta.url),
+      "utf8",
+    ),
+    {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+      },
+    },
+  );
+  const { ApplicationCatalog } = await import(
+    "data:text/javascript;base64," + Buffer.from(outputText).toString("base64")
+  );
+  const catalog = new ApplicationCatalog(repository);
+  assert.equal(catalog.modules.length, 7);
+  assert.deepEqual(catalog.flow, [
+    "recording",
+    "library",
+    "detection",
+    "export",
+  ]);
+  for (const module of catalog.modules) {
+    assert.equal(catalog.get(module.id), module);
+    for (const code of module.code) {
+      const node = repository.node(code.node);
+      assert.ok(node, code.node);
+      assert.ok(
+        node.sources.some((source) => source.symbol === code.symbol),
+        code.symbol,
+      );
+    }
+    assert.equal(catalog.sources(module).length, module.code.length);
+  }
+  assert.equal(catalog.get("unknown").id, "workbench");
 });

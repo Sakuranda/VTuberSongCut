@@ -12,7 +12,8 @@ python3 -m http.server 8778 --bind 127.0.0.1 --directory docs/architecture
 
 打开 `http://127.0.0.1:8778/`。也可以直接用浏览器打开此目录的 `index.html`；页面不使用 fetch、CDN或外部字体，核心浏览可离线使用。完整源码链接需要连接 GitHub。
 
-- **架构总览**：选择模块，查看职责、直接关联和源码入口；下面可筛选细分模块。
+- **应用总览**：默认入口，以七个应用模块说明录制、素材、切歌、训练、交互、导出和运行管理；代码位置按需展开。
+- **技术架构**：保留原来的详细模块图，查看职责、直接关联和源码入口；下面可筛选细分模块。
 - **功能链路**：查看实际 UI → HTTP → 服务 → 任务 → 执行／存储步骤。
 - **文件地图**：搜索中文功能、路径、类或函数名；展开符号查看源码片段。
 - **重构规划**：明确区分建议类与已有代码，勾选后导出 JSON 计划。
@@ -30,6 +31,7 @@ python3 -m http.server 8778 --bind 127.0.0.1 --directory docs/architecture
 
 | 文件 | 职责 |
 | --- | --- |
+| `src/application-map.ts` | ApplicationCatalog 管理简明应用模块、功能与实现位置映射 |
 | `src/model.ts` | 数据契约、ArchitectureRepository 查询、ExplorerStore 导航／计划状态 |
 | `src/view.ts` | ArchitectureView 呈现快照、图与源码详情 |
 | `src/main.ts` | AtlasController 绑定事件、调用仓库与状态，不承担业务工程的实现 |
@@ -52,5 +54,7 @@ node --test docs/architecture/tests/*.test.mjs
 ```
 
 日期参数表示本次审阅日期，请按实际日期更新。生成器读取Git中的源码；业务源码未提交时拒绝生成精确链接。每个源码链接固定到该次提交，符号行号由AST定位（配置／手工说明锚点只校验范围）。
+
+后续文档页面改动按用户要求仅保存在本地文档分支，不推送远端，也不混入服务器功能分支。
 
 页面内容与工具随Git版本保存；不应只重跑生成器就宣称所有旧建议已经重新审阅。

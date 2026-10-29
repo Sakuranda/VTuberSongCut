@@ -7,6 +7,7 @@ import {
   statusNames,
   layerNames,
 } from "./model";
+import { ApplicationCatalog, type ApplicationModule } from "./application-map";
 const esc = (value: unknown) =>
   String(value ?? "").replace(
     /[&<>"']/g,
@@ -20,7 +21,8 @@ const list = (values: string[]) =>
 const action = (name: string, id: string, label: string, cls = "") =>
   `<button type="button" class="${cls}" data-action="${name}" data-id="${esc(id)}">${label}</button>`;
 const tabs: { id: View; label: string; sub: string }[] = [
-  { id: "overview", label: "架构总览", sub: "模块与依赖" },
+  { id: "application", label: "应用总览", sub: "一眼看懂拾歌" },
+  { id: "overview", label: "技术架构", sub: "模块与依赖" },
   { id: "features", label: "功能链路", sub: "从操作到代码" },
   { id: "files", label: "文件地图", sub: "类、函数与源码" },
   { id: "plan", label: "重构规划", sub: "UI 与业务分离" },
@@ -31,10 +33,12 @@ const tabs: { id: View; label: string; sub: string }[] = [
 export class ArchitectureView {
   private observer: ResizeObserver;
   private state!: Readonly<ExplorerState>;
+  private readonly applications: ApplicationCatalog;
   constructor(
     private readonly root: HTMLElement,
     private readonly repo: ArchitectureRepository,
   ) {
+    this.applications = new ApplicationCatalog(repo);
     this.observer = new ResizeObserver(() => this.drawEdges());
     this.observer.observe(root);
   }
@@ -55,10 +59,10 @@ export class ArchitectureView {
     const focusAction = input?.dataset?.action,
       focusKey = input?.dataset?.id;
     const d = this.repo.data;
-    this.root.innerHTML = `<header class="masthead"><div class="brand"><span class="brand-mark">拾</span><div><strong>拾歌 <span>工程地图</span></strong><small>VTuber SongCut / Architecture atlas</small></div></div><div class="snapshot"><span class="live-dot"></span>源码快照 <code>${d.meta.revision.slice(0, 7)}</code><span>${d.meta.date}</span></div></header>
-    <div class="navigation"><nav role="tablist" aria-label="架构视图">${tabs.map((t) => `<button type="button" id="tab-${t.id}" role="tab" aria-selected="${state.view === t.id}" aria-controls="content" tabindex="${state.view === t.id ? 0 : -1}" data-action="view" data-id="${t.id}" class="${state.view === t.id ? "active" : ""}"><strong>${t.label}</strong><small>${t.sub}</small></button>`).join("")}</nav><label class="search-label"><span>⌕</span><input id="global-search" type="search" placeholder="搜索功能、文件或类…" value="${esc(state.query)}" aria-label="搜索功能、文件或类"></label></div>
-    <main id="content" role="tabpanel" aria-labelledby="tab-${state.view}" tabindex="-1">${state.view === "overview" ? this.overview() : state.view === "features" ? this.features() : state.view === "files" ? this.files() : state.view === "plan" ? this.plan() : this.runtime()}</main>
-    <footer><span>符号由AST提取 · 关系经人工审阅 · 建议尚未执行</span><span>${esc(d.meta.branch)}${d.meta.sourceDirty ? " · 含未提交业务源码" : ""}</span><a href="${d.meta.repo}/tree/${d.meta.revision}" target="_blank" rel="noreferrer">查看此版仓库 ↗</a></footer>`;
+    this.root.innerHTML = `<header class="masthead"><div class="brand"><span class="brand-mark">拾</span><div><strong>拾歌 <span>${state.view === "application" ? "模块地图" : "工程地图"}</span></strong><small>VTuber SongCut / ${state.view === "application" ? "Application map" : "Architecture atlas"}</small></div></div><div class="snapshot">${state.view === "application" ? "7 个应用模块" : `<span class="live-dot"></span>源码快照 <code>${d.meta.revision.slice(0, 7)}</code><span>${d.meta.date}</span>`}</div></header>
+    <div class="navigation"><nav role="tablist" aria-label="架构视图">${tabs.map((t) => `<button type="button" id="tab-${t.id}" role="tab" aria-selected="${state.view === t.id}" aria-controls="content" tabindex="${state.view === t.id ? 0 : -1}" data-action="view" data-id="${t.id}" class="${state.view === t.id ? "active" : ""}"><strong>${t.label}</strong><small>${t.sub}</small></button>`).join("")}</nav>${state.view === "application" ? "" : `<label class="search-label"><span>⌕</span><input id="global-search" type="search" placeholder="搜索功能、文件或类…" value="${esc(state.query)}" aria-label="搜索功能、文件或类"></label>`}</div>
+    <main id="content" role="tabpanel" aria-labelledby="tab-${state.view}" tabindex="-1">${state.view === "application" ? this.application() : state.view === "overview" ? this.overview() : state.view === "features" ? this.features() : state.view === "files" ? this.files() : state.view === "plan" ? this.plan() : this.runtime()}</main>
+    <footer><span>${state.view === "application" ? "应用模块概览 · 实现位置可按需展开" : "符号由AST提取 · 关系经人工审阅 · 建议尚未执行"}</span><span>${esc(d.meta.branch)}${d.meta.sourceDirty ? " · 含未提交业务源码" : ""}</span><a href="${d.meta.repo}/tree/${d.meta.revision}" target="_blank" rel="noreferrer">查看此版仓库 ↗</a></footer>`;
     if (focusId) {
       const el = document.getElementById(focusId) as HTMLInputElement | null;
       if (el) {
@@ -78,6 +82,27 @@ export class ArchitectureView {
   }
   private title(eyebrow: string, title: string, description: string) {
     return `<div class="section-title"><div><p class="eyebrow">${eyebrow}</p><h1>${title}</h1><p>${description}</p></div></div>`;
+  }
+  private applicationCard(module: ApplicationModule, className = "") {
+    const selected = this.state.application === module.id;
+    return `<button type="button" class="application-card ${className} ${selected ? "selected" : ""}" data-action="application" data-id="${module.id}" aria-pressed="${selected}" aria-controls="application-detail"><strong>${esc(module.title)}</strong><span>${esc(module.subtitle)}</span></button>`;
+  }
+  private application() {
+    const selected = this.applications.get(this.state.application);
+    return `${this.title("拾歌 / 应用模块", "一眼看懂，拾歌怎样工作", "把直播录下来，找到唱歌的部分，再编辑成可以导出的歌切。")}
+      <section class="application-map" aria-label="拾歌应用模块组合">
+        <div class="workbench-row">${this.applicationCard(this.applications.get("workbench"), "workbench-card")}<p>你通过工作台操作下面的模块<br><span>查看录播 · 调整片段 · 编辑字幕</span></p></div>
+        <div class="application-flow" aria-label="录制到成品的处理顺序">${this.applications.flow.map((id, index) => `<div class="flow-module"><span class="application-order">${index + 1}</span>${this.applicationCard(this.applications.get(id))}${index < this.applications.flow.length - 1 ? '<span class="application-arrow" aria-hidden="true">→</span>' : ""}</div>`).join("")}</div>
+        <p class="manual-entry">已有视频也可以手动导入，直接进入「素材与预览」。检测后可在工作台细调，再导出。</p>
+        <div class="application-support"><div>${this.applicationCard(this.applications.get("training"), "training-card")}<p>训练好的模型 <span aria-hidden="true">→</span> 智能切歌</p></div><div>${this.applicationCard(this.applications.get("management"), "management-card")}<p>账号、队列和缓存保护整个流程</p></div></div>
+      </section>
+      <section class="panel application-detail" id="application-detail" tabindex="-1" aria-labelledby="application-detail-title"><div class="application-detail-heading"><div><p class="eyebrow">选中模块</p><h2 id="application-detail-title">${esc(selected.title)}</h2></div><span class="application-ready">当前已有</span></div><p class="application-description">${esc(selected.description)}</p><div class="application-detail-columns"><div><h3>现在可以做什么</h3>${list(selected.capabilities)}</div><div><h3>怎样和其他模块配合</h3><p>${esc(selected.connection)}</p>${selected.id === "detection" ? '<p class="application-note">目前检测的是演唱区间；自动填写歌名、原唱还在规划中。</p>' : ""}${selected.id === "training" ? '<p class="application-note">低配服务器默认关闭训练，使用本地训练或导入的模型。</p>' : ""}</div></div><details class="application-code"><summary>展开实现位置</summary><p>${esc(selected.implementation)}</p><div class="application-code-links">${this.applications
+        .sources(selected)
+        .map((source) => this.source(source, true))
+        .join(
+          "",
+        )}</div>${action("node", selected.code[0].node, "查看详细代码关系 ↗", "button")}</details></section>
+      <section class="application-future" aria-label="未来功能"><strong>以后再加</strong><div><span>自动识别歌名</span><span>AI 封面与标题</span><span>自动上传发布</span></div><p>这些目前是预留方向，还没有完整实现。</p></section>`;
   }
   private overview() {
     const d = this.repo.data,
