@@ -1,0 +1,30 @@
+{
+  "id": "00-bootstrap-guidelines",
+  "name": "00-bootstrap-guidelines",
+  "title": "Connect existing SongCut documentation",
+  "description": "Install Trellis and Ponytail while keeping existing documentation authoritative",
+  "status": "completed",
+  "dev_type": "docs",
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "htxgongzuoshi",
+  "assignee": "htxgongzuoshi",
+  "createdAt": "2026-11-02",
+  "completedAt": "2026-11-02",
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    "AGENTS.md",
+    ".trellis/spec/",
+    "docs/DEVELOPMENT.md"
+  ],
+  "notes": "Index existing documents only; do not extract or duplicate engineering rules.",
+  "meta": {}
+}

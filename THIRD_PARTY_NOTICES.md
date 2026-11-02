@@ -33,3 +33,9 @@ SOFTWARE.
 ## Optional live recorder
 
 Server recording integration uses the separately deployed [BililiveRecorder](https://github.com/BililiveRecorder/BililiveRecorder) 2.20.0 container and its documented REST/Webhook APIs. BililiveRecorder is licensed under GPL-3.0; its code is not copied into this repository or the desktop bundle. Preserve the recorder's own license and source notices when distributing that component. See [recording deployment](docs/RECORDING.md).
+
+## AI development tooling
+
+Project-local Trellis tooling and templates originate from [mindfold-ai/Trellis](https://github.com/mindfold-ai/Trellis), npm `@mindfoldhq/trellis` 0.6.17 (AGPL-3.0-only). The upstream license is retained in `.trellis/LICENSE`. Workflow, skills, and specification navigation have been adapted to reference this project's existing documentation. These files are development tooling and are separate from the application's runtime.
+
+The project-local Ponytail core skill originates from [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail), commit `96608e078b2d5ea607c5c3b8b5a54d1c1fba6846` (MIT). Its upstream license is retained in `.agents/skills/ponytail/LICENSE`.

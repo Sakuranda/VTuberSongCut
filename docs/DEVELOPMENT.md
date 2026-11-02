@@ -155,3 +155,25 @@ python3 scripts/clean.py --apply --include-packaged-backend
 `build_desktop_backend.py` 成功完成打包后会自动清理自身中间文件，保留可分发的后端。排查构建问题可传 `--keep-build-work`；失败的构建保留现场，可在停止构建后用上述命令清理。`--skip-freeze` 专门准备构建输入，因此保留这些输入。
 
 运行期间，上传失败目录、预览转换中间文件及正常退出的临时工作区已有异常清理。网页还提供缓存管理与过期可重建缓存回收，详见[运行缓存说明](RUNTIME-CACHE.md)。上述命令只处理构建文件；原始素材、模型、导出以及无法确认归属的文件不会按文件名或年龄删除。
+
+## AI 开发工具
+
+本项目已接入 Trellis 0.6.17 和项目级 Ponytail 核心技能。AI 入口为根 `AGENTS.md`，技能位于 `.agents/skills/`。在该拾歌工作区开始新任务时先读取入口；当前会话也可显式读取入口和所需技能。
+
+工程规范仍只维护在 `CONTRIBUTING.md`、现有 `docs/` 与 `packages/contracts/`。`.trellis/spec/` 仅为这些文件的导航；任务上下文直接引用原文件。新增经验由 `trellis-update-spec` 写回原文，不复制规则。任务和工作日志只保存目标、证据、进度与未验证项。
+
+- 简单修改可直接完成；跨模块或需要交接的工作使用 Trellis 任务，收尾记录实际验证结果。
+- Ponytail 默认 lite，采用最小完整改动；项目架构、用户要求和必要验收优先。这里安装的是核心技能，不包含完整插件的状态栏、持久模式开关或额外 review/audit 命令。
+- Trellis 的自动提交已关闭。无需 hook 也能通过入口、技能和任务脚本使用；子代理未收到自动注入时读取任务文件。可选 hook 依赖本机客户端启用和信任，不是使用本工作流的前提。
+
+本机已安装固定版本的 Trellis CLI。其他设备克隆后，仓库技能和脚本已随源码存在；需要管理 CLI 时安装同一版本：
+
+```sh
+npm install -g @mindfoldhq/trellis@0.6.17
+python3 .trellis/scripts/get_context.py
+python3 .trellis/scripts/task.py list
+```
+
+Windows 按本机 Python 安装使用 `python`。现有仓库不需要重新初始化；新开发者可按 Trellis 提示设置本机身份，勿用全量重新初始化覆盖项目适配。
+
+升级前先运行 `trellis update --dry-run`。`.trellis/config.yaml` 的 `update.skip` 保护项目入口、规范索引及适配工作流/技能。不要使用强制覆盖；涉及 `--migrate` 的升级需逐项审阅差异，保留“现有文档是唯一规范来源”的适配。Ponytail 固定来源为 `DietrichGebert/ponytail` 提交 `96608e078b2d5ea607c5c3b8b5a54d1c1fba6846`，核心技能正文保持上游原文，仅移除不兼容技能校验的 `argument-hint` 元数据；默认模式由项目入口指定。

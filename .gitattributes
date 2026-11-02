@@ -1,2 +1,4 @@
 # Preserve format-patch context lines and the email signature exactly.
 patches/*.patch -whitespace
+# Trellis append-only session journals.
+.trellis/workspace/*/journal-*.md merge=union
