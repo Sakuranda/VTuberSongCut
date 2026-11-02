@@ -28,3 +28,35 @@ apps/desktop/src-tauri/gen/
 .venv
 node_modules
 upstream
+
+# User media, model weights and local databases (keep these out of source control)
+*.mp4
+*.flv
+*.mkv
+*.mov
+*.webm
+*.avi
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.aac
+*.ogg
+*.opus
+*.ckpt
+*.safetensors
+*.onnx
+*.sqlite3
+*.sqlite3-*
+*.sqlite
+*.db
+
+# Private authenticator exports and generated distribution artifacts
+*-authenticator*.json
+/auth/
+/outputs/
+/release-assets/
+*.dmg
+*.exe
+*.AppImage
+*.deb
