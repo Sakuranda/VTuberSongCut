@@ -2,6 +2,16 @@
 
 本说明于2026-10-29按 `333104d` 源码核对。更细的功能→组件→文件/符号/行号映射见[交互架构地图](architecture/README.md)。它是独立静态文档，不改变业务实现。
 
+2026-11-02 发布增补：主分支已整合服务器动态码登录与录播设置。下面列出新边界；交互地图的详细符号快照仍固定于上面的历史提交，尚未逐项重新审阅。
+
+| 新增模块 | 实现与职责 |
+| --- | --- |
+| 登录与会话 | `auth/ServerSession.ts` 管理前端状态与账号切换；`AuthGate.tsx` / `LoginPanel.tsx` 渲染登录、锁定和恢复界面 |
+| 服务器认证 | `authentication.py` 负责 TOTP、会话、限流和离线绑定；`auth_api.py` 提供登录、退出、状态接口；`api.py` 统一执行权限与写入保护 |
+| 录播设置 | 前端 `recorder/RecorderSettingsService.ts` 管理读取、草稿和冲突；后端 `recorder_settings.py` 只映射受支持字段，保留未修改的继承设置，Cookie 只写入不回显 |
+
+新增有状态流程采用独立 TypeScript 类，React 组件负责视图绑定；原切歌与训练的大组件仍是后续整理对象。
+
 ## 总体结构
 
 当前是 **React + TypeScript + FastAPI/Python + SQLite**，桌面由 **Tauri/Rust** 承载同一网页。录制器 **BililiveRecorder** 是独立外部服务，媒体工具和模型计算通过子进程执行。前端没有Vue；未来若换视图框架，应复用独立TS应用逻辑，而不是复制业务流程。
@@ -68,7 +78,7 @@ SingingDetector已有实际适配器，ClipRenderer有对应媒体实现，但�
 
 ## 重构方向
 
-1. 先补齐明确响应DTO与契约生成：静态OpenAPI为32个HTTP操作，当前源码45个，且动态dict返回字段无法仅靠旧快照自动生成TS。
+1. 先补齐明确响应DTO与契约生成：2026-10-29快照中静态OpenAPI为32个HTTP操作、源码45个；此后新增认证与录播设置接口，静态契约仍需同步。动态dict返回字段无法仅靠旧快照自动生成TS。
 2. 将App、训练与预览中的有状态流程迁入独立TS服务类，例如EditorSession、PreviewCoordinator、TrainingController、SessionManager；组件只做渲染、状态绑定和操作转发。
 3. 保留时间码、帧网格、校验和歌词转换等纯函数。增加类应改善状态归属、依赖注入和生命周期，而不是增加无意义的static包装。
 4. 拆HTTP路由和组合入口，收敛Repository，给持久任务描述增加明确类型及版本。
