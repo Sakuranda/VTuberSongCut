@@ -20,7 +20,7 @@
 
 ## Introduction
 
-VTuber SongCut is a workspace for turning VTuber recordings into individual song clips. Detect a target performer's singing, refine clip boundaries, add lyrics, and export video and audio. The app opens in the **clipping workspace**; a separate **model training workspace** lets you train a detector with your own recordings.
+VTuber SongCut finds a specific performer's singing in recorded livestreams. Use **Model Training** to train a detector from your own recordings. In **Clipping**, preview the results, adjust boundaries, add lyrics, and export individual songs or a compilation.
 
 **Model training and singing detection are powered by [AutoSlicer-v2](https://github.com/anAtheist987/AutoSlicer-v2).** VTuber SongCut adds visual annotation, training management, editing, and export workflows, while maintaining a separate Apple Silicon compatibility patch.
 
@@ -29,10 +29,11 @@ VTuber SongCut is a workspace for turning VTuber recordings into individual song
 | Feature | What it does |
 | --- | --- |
 | Singing detection | Find singing segments using a model trained for the target performer |
-| Dedicated training workspace | Upload training and validation recordings, annotate, review, train, and use the resulting model |
-| Precise clip editing | Drag timeline boundaries, enter timestamps, and adjust with I/O and arrow-key shortcuts |
+| Model training | Label selected passages in one recording, or review full recordings and validate on separate streams |
+| Precise clip editing | Zoom into the waveform, drag and preview a selection, enter timestamps, and adjust with I/O and arrow keys |
 | Lyric layouts | Import LRC lyrics with single-line, classic two-line, or alternating KTV layouts |
-| Flexible exports | MP4 / MP3, H.264 / HEVC, resolution, frame rate, quality, and bitrate controls |
+| Flexible exports | Export clips separately or together, customize filenames, and choose MP4, MOV, MKV, or MP3 |
+| Encoding controls | Choose H.264 or HEVC, resolution, frame rate, quality, and bitrate |
 | Desktop or server | Use a personal desktop app or access a self-hosted workspace in a browser |
 
 Supports MP4, FLV, MKV, MOV, WebM, and common audio formats. Recordings, models, and outputs stay on the machine running the application.
@@ -40,6 +41,8 @@ Supports MP4, FLV, MKV, MOV, WebM, and common audio formats. Recordings, models,
 > Song titles and artists are currently edited manually, and lyrics are imported from local LRC files. Automatic song identification, online lyric lookup, and automatic word alignment are on the [roadmap](docs/ROADMAP.md). Word-level KTV highlighting requires existing word timestamps.
 
 ## Quick Start
+
+These steps describe the current source tree. If your installer has an older interface, follow the [development guide](docs/DEVELOPMENT.md) to run the local workspace from source.
 
 ### Desktop
 
@@ -76,9 +79,21 @@ If **Run anyway** is unavailable, or **Smart App Control** or organization polic
 
 > Stop and report the issue if there is an explicit malware detection or a checksum mismatch. These steps do not require globally disabling Gatekeeper, SmartScreen, or antivirus protection.
 
-#### Start using SongCut
+#### Train a detector from one recording
 
-Install the app, import a recording, and select the performer's model. On first use, open **Model Training** to train your own detector or import a compatible model. Performer weights are not included in the installers; see the [model guide](docs/MODELS.md).
+Installers do not include performer weights. If you already have a compatible [AutoSlicer model](docs/MODELS.md), import it and skip to clipping.
+
+1. In **Model Training (模型训练)**, enter the performer's name and click **创建训练项目**. Drop in a recording, then select **仅用选段**.
+2. Drag across the waveform to select a passage. Press `P` to preview it, choose **主播唱歌** for the performer's singing, and click **添加标注**. Also label speech, backing tracks, or other singers. Each selection must last at least two seconds and must not overlap another.
+3. Start training, then select **用此模型去切歌** when the model is ready. This mode uses only labeled passages, reserving about 20% of both target singing and other sounds for validation.
+
+Validation on the same stream can give overly optimistic scores. Try the model on a different stream and check for missed songs and false detections. For independent validation, use the [full recording workflow](docs/FAQ.md#training).
+
+#### Export songs or a compilation
+
+1. In **Clipping (录播切歌)**, check the selected model, drop in your recording, and click **检测演唱**. The app saves your edits before detection and keeps existing clips.
+2. Preview each result and adjust its boundaries by dragging or entering timestamps. Drag on the waveform to add missing clips. You can edit the song title and artist credits and import local LRC lyrics.
+3. Click **导出** in the upper right. Export the current clip, or select several clips and export them separately or in chronological order as one file. Choose the format, quality, and [filename template](docs/FAQ.md#export), then download your files from **任务记录**.
 
 Desktop packages are built by GitHub Actions. Check the corresponding release notes for available versions, checksums, and signing status.
 
@@ -105,7 +120,7 @@ See the [development guide](docs/DEVELOPMENT.md) for setup, desktop debugging, a
 
 ## Documentation
 
-- [FAQ](docs/FAQ.md) — choosing models, annotation, and training basics
+- [FAQ](docs/FAQ.md) — choosing models, labeling shortcuts, clipping, and export filenames
 - [Model guide](docs/MODELS.md) — model sources, formats, and AutoSlicer usage
 - [Server deployment](docs/DEPLOYMENT.md) — Docker, domains, and persistent data
 - [Release maintenance](docs/RELEASING.md) — automated builds and publishing
