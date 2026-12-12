@@ -1347,3 +1347,39 @@ progress {
     width: 100%;
   }
 }
+
+.gap-review {
+  padding: 0 16px 6px;
+}
+.gap-review > button {
+  font-size: 13px;
+  padding: 0;
+  min-height: 26px;
+}
+.gap-review section {
+  margin-top: 5px;
+  max-height: 245px;
+  overflow: auto;
+  border-radius: 8px;
+  padding: 10px;
+  background: var(--soft);
+  font-size: 12px;
+}
+.gap-review p {
+  color: var(--muted);
+  line-height: 1.6;
+  margin: 0;
+}
+.gap-review section > div {
+  margin-top: 8px;
+}
+.gap-review section > div > div {
+  display: flex;
+  gap: 5px;
+  margin-top: 5px;
+}
+.gap-review section button {
+  font-size: 12px;
+  padding: 4px 8px;
+  min-height: 30px;
+}

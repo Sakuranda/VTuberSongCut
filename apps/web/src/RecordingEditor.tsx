@@ -23,6 +23,7 @@ import {
   stepFrames,
   trimShortcut,
 } from "./editing";
+import { ReviewGaps } from "./ReviewGaps";
 import { RangeTimeline } from "./RangeTimeline";
 import { TimecodeInput } from "./TimecodeInput";
 import { Inspector } from "./Inspector";
@@ -122,6 +123,20 @@ export function RecordingEditor({
     void player.play().catch((e) => {
       if (e.name !== "AbortError")
         studio.setError("请使用播放器的播放按钮重试。");
+    });
+  }
+  function listenToCue(start: number, end: number) {
+    const player = media.current;
+    if (!player || mediaError) return;
+    player.currentTime = start / 1000;
+    endAt.current = end;
+    setAudition(true);
+    void player.play().catch((e) => {
+      if (e.name !== "AbortError") {
+        endAt.current = null;
+        setAudition(false);
+        studio.setError("无法试听，请先确认录播可以正常播放。");
+      }
     });
   }
   function choose(id: string) {
@@ -266,6 +281,17 @@ export function RecordingEditor({
             <Plus size={17} />
           </button>
         </div>
+        {active && (
+          <ReviewGaps
+            key={project.detector_model_id + ":" + studio.jobs.find((j) =>
+              j.kind === "detect" && j.status === "succeeded")?.id}
+            project={project}
+            disabled={blocked || invalidTime || studio.dirty || studio.saving}
+            canPlay={!mediaError}
+            onListen={listenToCue}
+            onAdd={add}
+          />
+        )}
         {removed && (
           <button
             className="text-action undo"
