@@ -1,0 +1,153 @@
+.range-timeline {
+  min-width: 0;
+  user-select: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+.range-actions,
+.range-scale {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.range-actions span {
+  margin-right: auto;
+}
+.range-actions button {
+  font-size: 12px;
+  padding: 0 6px;
+  height: 26px;
+  min-height: 0;
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.range-actions button:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--accent);
+}
+.range-scale {
+  font:
+    11px/1.6 ui-monospace,
+    monospace;
+  justify-content: space-between;
+  margin: 4px 0;
+}
+.range-track,
+.range-bands {
+  position: relative;
+  overflow: hidden;
+  background: #f0f4fa;
+  border-radius: 5px;
+}
+.range-track {
+  height: 54px;
+  cursor: crosshair;
+  touch-action: none;
+  background-image: linear-gradient(to right, #dce5f2 1px, transparent 1px);
+  background-size: 5% 100%;
+}
+.range-track canvas,
+.range-track .wave-note {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
+.range-tint,
+.range-cursor,
+.range-track .range-grip {
+  position: absolute;
+  top: 0;
+  height: 100%;
+}
+.range-tint {
+  opacity: 0.21;
+  pointer-events: none;
+}
+.range-track .range-grip {
+  touch-action: none;
+  cursor: ew-resize;
+  color: white;
+  padding: 0;
+  min-height: 0;
+  width: 12px;
+  font: 600 10px monospace;
+  border: none;
+  border-radius: 3px;
+  box-shadow: none;
+}
+.range-track .range-grip.end {
+  transform: translateX(-100%);
+}
+.range-track .range-grip:focus-visible {
+  outline-offset: -2px;
+  outline-color: #18284a;
+}
+.range-cursor {
+  background: #ea5264;
+  width: 2px;
+  pointer-events: none;
+}
+.range-cursor:before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  border: 5px solid transparent;
+  border-top: 7px solid #ea5264;
+}
+.range-track code {
+  position: absolute;
+  bottom: 2px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  background: #152440df;
+  font-size: 11px;
+  color: white;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+.range-bands {
+  margin-top: 4px;
+  height: 17px;
+  background: #eff3f9;
+}
+.range-bands button {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  min-width: 3px;
+  min-height: 0;
+  white-space: nowrap;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  line-height: 16px;
+  color: white;
+  border-radius: 3px;
+  border: none;
+  padding: 0;
+}
+.range-bands button:focus-visible {
+  outline-offset: -2px;
+}
+.range-timeline input.range-scroll {
+  margin: 3px 0 0;
+  height: 12px;
+  width: 100%;
+  padding: 0;
+  cursor: ew-resize;
+}
+@media (max-width: 620px) {
+  .range-scale span:nth-child(even) {
+    display: none;
+  }
+  .range-actions span {
+    font-size: 11px;
+  }
+  .range-actions {
+    gap: 0;
+  }
+}
