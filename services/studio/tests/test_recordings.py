@@ -210,3 +210,19 @@ def test_mp4_copy_real_video_and_unsupported_codec_fallback(setup, monkeypatch):
         probe = media._probe_data(output)
         assert [s["codec_name"] for s in probe["streams"]] == ["h264", "aac"]
         assert abs(float(probe["format"]["duration"]) - 1.68) < .15
+
+
+def test_review_counts_follow_manual_edits_and_allow_redetection_when_empty(setup):
+    service, _ = setup
+    put(service.root / "ii7-demo.mp4")
+    service.scan()
+    row, = service.listing()["items"]
+    project = service.open(row["id"])
+    service._status(project.id, "review", "共 1 段，请复核")
+    project.clips.append(Clip(start_ms=0, end_ms=2000))
+    project = service.store.save(project, project.revision)
+    assert service._item(project.id)["clips"] == 1
+    project.clips.clear()
+    service.store.save(project, project.revision)
+    assert service._item(project.id)["status"] == "ready"
+    assert service.process(project.id)["status"] == "queued"

@@ -138,6 +138,13 @@ class Recordings:
                      FROM recordings r LEFT JOIN projects p ON r.id=p.id WHERE r.root=? ORDER BY r.mtime_ns DESC""",
                                   (str(self.root),))
                 result["items"] = [dict(row) for row in rows if row["id"] in self.visible]
+            for item in result["items"]:
+                # Keep the index consistent with manual removals and added clips.
+                if item["status"] in {"review", "empty"}:
+                    if item["clips"]:
+                        item.update(status="review", message="可继续剪辑或复核成片")
+                    elif item["status"] == "review":
+                        item.update(status="ready", message="片段已移除，可重新检测")
         return result
 
     def _source(self, ident):
@@ -187,7 +194,9 @@ class Recordings:
         with self.store.connect() as db:
             db.execute("""UPDATE recordings SET status='queued',message='等待检测',
                           plan=CASE WHEN status='empty' THEN NULL ELSE plan END
-                          WHERE id=? AND status IN ('ready','failed','empty')""", (ident,))
+                          WHERE id=? AND (status IN ('ready','failed','empty') OR
+                          (status='review' AND NOT EXISTS (SELECT 1 FROM projects WHERE id=recordings.id
+                           AND json_array_length(data,'$.clips')>0)))""", (ident,))
         self.wake.set()
         return self._item(ident)
 

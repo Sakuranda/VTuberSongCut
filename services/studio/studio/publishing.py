@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 from pydantic import Field, StrictBool
 
 from . import cover
+from .adapters.media import export_stem
 from .biliup import BiliupSubmissionUnknown
 from .connections import Connections
 from .domain import Clip, Project, Record, uid
@@ -157,6 +158,11 @@ class Publishing:
         path = {"cover": self._cover(d), "video": Path(d["_video"])}[asset]
         if not path.is_file() or d["status"] == "preparing":
             raise KeyError(asset)
+        if asset == "video":
+            clip = Clip.model_validate(d["_clip"])
+            clip.title = d["title"] or clip.title
+            name = export_stem("{title} - {start}", clip, "", 1, set()) + ".mp4"
+            return FileResponse(path, filename=name, content_disposition_type="inline")
         return FileResponse(path)
 
     def edit(self, ident: str, body: Edits):
