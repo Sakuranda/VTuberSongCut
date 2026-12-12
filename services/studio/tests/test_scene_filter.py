@@ -116,3 +116,49 @@ def test_quiet_playback_requires_calibration_and_stereo_evidence(monkeypatch):
     levels[:, 1] = -44
     clip.end_ms = 180000
     assert not scene_filter._quiet_playback(Path("clip.flv"), clip)
+
+
+def test_additional_hud_requires_same_pair_on_three_distinct_frames(samples, tmp_path, monkeypatch):
+    np = pytest.importorskip("numpy")
+    blank = samples[0]
+    rng = np.random.default_rng(33)
+    path = tmp_path / "scene.npz"
+    with np.load(path) as data:
+        model = dict(data)
+    model["layout_boxes"] = np.array([[[50, 50, 16, 16], [100, 60, 16, 16]],
+                                      [[30, 90, 16, 16], [80, 90, 16, 16]]])
+    for i in range(2):
+        for j in range(2):
+            model[f"layout_{i}_{j}"] = rng.integers(0, 256, (16, 16), dtype=np.uint8)
+    np.savez(path, **model)
+
+    def frame(*patches):
+        view = blank.copy()
+        for i, j in patches:
+            x, y, w, h = model["layout_boxes"][i, j]
+            view[y+2:y+h+2, x+3:x+w+3] = model[f"layout_{i}_{j}"]
+        return view
+
+    game = frame((0, 0), (0, 1))
+    other = frame((1, 0), (1, 1))
+    partial = frame((0, 0), (1, 1))
+    sequence = iter([game]*3 + [blank]*2 + [other]*2 + [game]*2 + [blank] + [partial]*5)
+    monkeypatch.setattr(scene_filter, "_frame", lambda *_: next(sequence))
+    clips = [Clip(start_ms=i, end_ms=i+50000) for i in (0, 50000, 100000)]
+    assert scene_filter.filter_clips(Path("test.mp4"), clips) == clips[1:]
+
+
+def test_invalid_additional_layout_preserves_base_filter(samples, tmp_path, monkeypatch):
+    np = pytest.importorskip("numpy")
+    path = tmp_path / "scene.npz"
+    with np.load(path) as data:
+        model = dict(data)
+    # A duplicated region must never amount to two independent votes.
+    patch = samples[2][146:181, 272:302]
+    model.update(layout_boxes=np.array([[[272, 146, 30, 35]]*2]),
+                 layout_0_0=patch, layout_0_1=patch)
+    np.savez(path, **model)
+    sequence = iter([samples[1]]*5 + [samples[2]]*5)
+    monkeypatch.setattr(scene_filter, "_frame", lambda *_: next(sequence))
+    clips = [Clip(start_ms=i, end_ms=i+2000) for i in (0, 2000)]
+    assert scene_filter.filter_clips(Path("test.mp4"), clips) == clips[:1]

@@ -1,8 +1,8 @@
 """Conservative local game-UI matching for automatically detected songs.
 
 The optional NPZ contains five grayscale template patches taken from the
-median of aligned 352x198 game frames. Only the overlay regions are matched,
-so the top-left timestamp and game scenery are never inputs.
+median of aligned 352x198 game frames. Optional layouts pair two distinct
+HUD regions. No recording name or time is used to classify a frame.
 """
 import logging
 import os
@@ -58,6 +58,42 @@ def _gameplay(scores):
         if score >= .70 and roster >= .45:
             match_votes += 1
     return (avatar_votes >= 3 and hud_votes >= 1) or match_votes >= 3
+
+
+def _layouts(data):
+    """Read extra pairs independently of the original five templates."""
+    if "layout_boxes" not in data:
+        return []
+    pairs = []
+    boxes = data["layout_boxes"]
+    if boxes.ndim != 3 or boxes.shape[1:] != (2, 4) or boxes.dtype.kind not in "iu":
+        raise ValueError("游戏画面模板的区域格式错误")
+    for i, pair in enumerate(boxes):
+        patches = []
+        for j, box in enumerate(pair):
+            x, y, w, h = map(int, box)
+            patch = data[f"layout_{i}_{j}"]
+            if not (0 <= x < x + w <= 352 and 0 <= y < y + h <= 198 and patch.shape == (h, w)):
+                raise ValueError("游戏界面区域与模板大小不匹配")
+            if j:
+                a, b, c, d = map(int, pair[0])
+                if x < a+c and a < x+w and y < b+d and b < y+h:
+                    raise ValueError("游戏界面的两处识别区域不能重叠")
+            bounds = max(0, x-5), max(0, y-5), min(352, x+w+5), min(198, y+h+5)
+            patches.append((patch, bounds))
+        pairs.append(patches)
+    return pairs
+
+
+def _layout_gameplay(frames, pairs):
+    # Both regions of the SAME interface must appear together in a majority
+    # of frames. A shared chat widget or corner avatar alone is insufficient.
+    for pair in pairs:
+        votes = sum(all(_match(frame, patch, bounds) >= .75 for patch, bounds in pair)
+                    for frame in frames)
+        if votes >= 3:
+            return True
+    return False
 
 
 def _cutscene(clip, scores, sample):
@@ -124,6 +160,11 @@ def filter_clips(source: Path, clips: list[Clip]) -> list[Clip]:
         ffmpeg = os.getenv("SONGCUT_FFMPEG") or imageio_ffmpeg.get_ffmpeg_exe()
         with np.load(path, allow_pickle=False) as data:
             model = {k: data[k] for k in ("avatar", "map", "bar", "score", "roster")}
+            try:
+                layouts = _layouts(data)
+            except (ValueError, KeyError, TypeError):
+                logger.warning("Invalid additional layout, using base scene model", exc_info=True)
+                layouts = []
     except Exception:
         logger.warning("Scene model unavailable, keeping all clips", exc_info=True)
         return clips
@@ -135,11 +176,12 @@ def filter_clips(source: Path, clips: list[Clip]) -> list[Clip]:
     for clip in clips:
         duration = clip.end_ms - clip.start_ms
         try:
-            scores = []
+            frames = []
             for pct in (10, 30, 50, 70, 90):
                 timestamp = clip.start_ms + duration * pct // 100
-                scores.append(sample(timestamp))
-            if _gameplay(scores) or _cutscene(clip, scores, sample):
+                frames.append(_frame(ffmpeg, source, timestamp))
+            scores = [_scores(frame, model) for frame in frames]
+            if _gameplay(scores) or _layout_gameplay(frames, layouts) or _cutscene(clip, scores, sample):
                 logger.info("Filtered gameplay in %s at %d–%d ms", source.name, clip.start_ms, clip.end_ms)
                 continue
             if _quiet_playback(source, clip):
