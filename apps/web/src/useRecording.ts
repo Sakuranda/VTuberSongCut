@@ -282,7 +282,7 @@ export function useRecording(active: boolean) {
             )
           : kind === "detect"
             ? await api.detect(p.id)
-            : await api.preview(p.id);
+            : await api.preview(p.id, !!p.preview_file);
       setJobs((list) => [job, ...list.filter((item) => item.id !== job.id)]);
       if (job.status === "succeeded" && kind !== "export")
         accept(await api.project(p.id));

@@ -495,7 +495,8 @@ export const api = {
       }),
     }),
   detect: (id: string) => post<Job>(`/projects/${id}/detect`),
-  preview: (id: string) => post<Job>(`/projects/${id}/preview`),
+  preview: (id: string, force = false) =>
+    post<Job>(`/projects/${id}/preview${force ? "?force=true" : ""}`),
   exportSelection: (
     project: Project,
     clips: Clip[],
