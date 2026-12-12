@@ -1,6 +1,7 @@
 """Shared desktop/server HTTP controller, with explicit authenticated server mode."""
 from contextlib import asynccontextmanager
 import hmac
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -23,6 +24,8 @@ from .adapters.media import FFmpegMedia
 from .adapters.waveform import waveform
 from .model_library import ModelLibrary, ModelInfo, MAX_MODEL_BYTES
 from .training import TrainingService, normalize_settings
+from .recordings import Recordings
+from .scene_filter import filter_clips
 
 
 MEDIA_SUFFIXES = {".mp4", ".flv", ".mkv", ".mov", ".webm", ".avi", ".ts", ".m4v",
@@ -75,17 +78,35 @@ def create_app(settings: Settings | None = None):
         library.register_file(path, f"{metadata['target_name']} · 训练模型", "trained", metadata).model_dump())
     compute_lock = Lock()
     token = secrets.token_urlsafe(32)
+    publishing = None
+    if os.getenv("SONGCUT_RECORDINGS"):
+        from .publishing import Publishing
+        publishing = Publishing(config, store, media, runner)
+    recordings = Recordings(config, store, library, media, studio, training, compute_lock,
+                            publishing.on_export if publishing else None, filter_clips)
 
     @asynccontextmanager
     async def lifespan(app):
-        yield
-        training.close()
-        runner.close()
+        recordings.start()
+        try:
+            yield
+        finally:
+            recordings.close()
+            training.close()
+            runner.close()
+            if publishing:
+                publishing.close()
 
     app = FastAPI(title="VTuber SongCut", version="0.1.0", lifespan=lifespan)
     app.state.studio = studio
     app.state.models = library
     app.state.training = training
+    app.state.recordings = recordings
+    app.state.publishing = publishing
+    app.include_router(recordings.router)
+    if publishing:
+        app.include_router(publishing.connections.router)
+        app.include_router(publishing.router)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=server.allowed_hosts)
 
     @app.middleware("http")
