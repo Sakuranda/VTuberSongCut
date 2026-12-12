@@ -29,6 +29,7 @@ import { ModelSelector, ModelManager } from "./ModelControls";
 import { TrainingWorkspace } from "./TrainingWorkspace";
 import { ExportDialog, JobInfo, Modal } from "./Output";
 import { useRecording } from "./useRecording";
+import { modelForUpload } from "./editing";
 import { RecordingLibrary, useLibrary, errorText } from "./RecordingLibrary";
 import { DraftReview, PublishSettings } from "./PublishDialog";
 import "./styles.css";
@@ -154,7 +155,11 @@ function App() {
   const picker = (
     <ModelSelector
       catalog={catalog}
-      modelId={project ? project.detector_model_id : studio.preferred}
+      modelId={
+        project
+          ? project.detector_model_id
+          : modelForUpload(studio.preferred, null, catalog)
+      }
       device={project?.detector_device ?? studio.device}
       disabled={locked || studio.conflict || studio.invalidTime || !!runningJob}
       onModel={studio.chooseModel}
