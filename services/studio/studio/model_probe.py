@@ -2,7 +2,9 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -10,7 +12,8 @@ def validate_postprocess(profile):
     """Accept only numeric overrides, keeping the checkpoint's frame grid fixed."""
     limits = {"on_threshold": 1, "off_threshold": 1, "median_s": 60,
               "min_blip_s": 600, "max_gap_s": 600, "merge_gap_s": 600,
-              "min_song_s": 600, "pad_before_s": 600, "pad_after_s": 600}
+              "min_song_s": 600, "pad_before_s": 600, "pad_after_s": 600,
+              "split_long_s": 1800}
     if not isinstance(profile, dict) or profile.keys() - limits.keys():
         raise ValueError("模型含不支持的切歌参数")
     for key, value in profile.items():
@@ -18,7 +21,74 @@ def validate_postprocess(profile):
             raise ValueError(f"切歌参数 {key} 必须是 0 到 {limits[key]} 之间的数值")
     if profile.get("off_threshold", .4) > profile.get("on_threshold", .6):
         raise ValueError("切歌结束阈值不能高于开始阈值")
+    if "split_long_s" in profile and profile["split_long_s"] < 120:
+        raise ValueError("长段切歌阈值至少为 120 秒")
     return profile
+
+
+def stereo_levels(source, start, duration):
+    """Mid and side RMS in 100 ms bins. Keep raw PCM memory bounded."""
+    import numpy as np
+
+    command = [os.environ.get("AUTOSLICER_FFMPEG") or "ffmpeg", "-nostdin", "-v", "error",
+               "-ss", str(start), "-i", str(source), "-t", str(duration), "-map", "0:a:0",
+               "-ar", "8000", "-ac", "2", "-f", "s16le", "-"]
+    blocks = []
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        while raw := process.stdout.read(3200 * 100):
+            samples = np.frombuffer(raw, dtype="<i2")[:len(raw) // 3200 * 1600]
+            stereo = samples.reshape(-1, 800, 2).astype(np.float32) / 32768
+            mid = stereo.mean(axis=2)
+            side = stereo[:, :, 0] - mid
+            power = np.column_stack([(x * x).mean(axis=1) for x in (mid, side)])
+            blocks.append(10 * np.log10(power + 1e-12))
+    if process.returncode or not blocks:
+        return np.empty((0, 2))
+    return np.concatenate(blocks)
+
+
+def pause_splits(levels, threshold, min_song):
+    """Find a dip in both voice and accompaniment between two sustained passages."""
+    import numpy as np
+    from scipy.ndimage import uniform_filter1d
+
+    if len(levels) < threshold * 10 or np.max(levels[:, 1]) < -60:
+        return []
+    # A short quiet centre needs active stereo music on *both* sides. A mono
+    # source or a quiet track alone provides no evidence for a song change.
+    energy = np.maximum(levels, [-75, -80]) @ np.array([.55, .45])
+    quiet = uniform_filter1d(energy, 2)
+    context = uniform_filter1d(energy, 170)
+    drop = np.minimum(np.roll(context, 105), np.roll(context, -105)) - quiet
+    margin = math.ceil(max(min_song, threshold * .42) * 10)
+    pending, cuts = [(0, len(levels))], []
+    while pending:
+        a, b = pending.pop()
+        if b - a < max(threshold * 10, margin * 2 + 1):
+            continue
+        indices = np.arange(a + margin, b - margin)
+        indices = indices[(quiet[indices] < -53) & (drop[indices] > 17)]
+        if not len(indices):
+            continue
+        # Prefer balanced cuts over splitting a brief instrumental break near an edge.
+        distance = abs(2 * indices - a - b) / (b - a)
+        split = int(indices[np.argmax(drop[indices] - distance * 16)])
+        cuts.append(split / 10)
+        pending.extend(((a, split), (split, b)))
+    return sorted(cuts)
+
+
+def split_medleys(segments, source, threshold, min_song):
+    for segment in segments:
+        left = segment.copy()
+        duration = segment["end"] - segment["start"]
+        if duration >= threshold:
+            levels = stereo_levels(source, segment["start"], duration)
+            for offset in pause_splits(levels, threshold, min_song):
+                cut = round(segment["start"] + offset, 2)
+                yield dict(left, end=cut, cut_end=cut)
+                left.update(start=cut, cut_start=cut)
+        yield left
 
 
 def resegment(prefix, profile):
@@ -31,8 +101,12 @@ def resegment(prefix, profile):
     probs = np.load(prefix + ".probs.npy", allow_pickle=False)
     if probs.ndim != 1 or not len(probs) or not np.isfinite(probs).all():
         raise ValueError("演唱概率无效，无法切歌")
-    config = PostProcessConfig(**validate_postprocess(profile))
+    options = validate_postprocess(profile).copy()
+    threshold = options.pop("split_long_s", None)
+    config = PostProcessConfig(**options)
     segments = probs_to_segments(probs, config, total_duration_s=data["duration_s"])
+    if threshold and data.get("input") and Path(data["input"]).is_file():
+        segments = list(split_medleys(segments, data["input"], threshold, config.min_song_s))
     for left, right in zip(segments, segments[1:]):
         if left["cut_end"] > right["cut_start"]:
             # Share only the overlapping padding. Keep both vocal cores intact.

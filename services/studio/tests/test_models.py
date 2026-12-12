@@ -96,10 +96,36 @@ def test_selection_is_explicit_and_project_scoped(setup, monkeypatch):
     None, [], {"frame_rate": 4}, {"on_threshold": 1.1}, {"off_threshold": .75},
     {"median_s": float("nan")}, {"min_song_s": float("inf")}, {"merge_gap_s": -1},
     {"pad_after_s": "5"}, {"max_gap_s": True}, {"pad_before_s": 100000},
+    {"split_long_s": 0}, {"split_long_s": 119}, {"split_long_s": 1801},
 ])
 def test_invalid_cut_profile_is_rejected(profile):
     with pytest.raises(ValueError, match="切歌"):
         validate_postprocess(profile)
+
+
+def test_long_song_profile_splits_only_at_sustained_music_transitions(monkeypatch):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("scipy.ndimage")
+    from studio import model_probe
+
+    levels = np.tile([-26., -37.], (6000, 1))
+    # The first dip is near the start and a drop in the voice alone isn't enough.
+    levels[250:260] = [-60, -90]
+    levels[990:1000, 0] = -58
+    levels[1995:2005] = [-60, -90]
+    levels[3995:4005] = [-60, -90]
+    segment = dict(start=20, end=620, cut_start=15, cut_end=625)
+    monkeypatch.setattr(model_probe, "stereo_levels", lambda *args: levels)
+    parts = list(model_probe.split_medleys([segment], "input", 350, 36))
+    assert [p["start"] for p in parts] == pytest.approx([20, 220, 420], abs=1)
+    assert parts[0]["cut_start"] == 15 and parts[-1]["cut_end"] == 625
+    assert all(a["cut_end"] == b["cut_start"] for a, b in zip(parts, parts[1:]))
+    assert model_probe.pause_splits(levels, 350, 310) == []
+    assert model_probe.pause_splits(levels[:3000], 350, 36) == []
+    levels[:, 1] = -120
+    assert model_probe.pause_splits(levels, 350, 36) == []
+    levels[:] = [-24, -34]
+    assert model_probe.pause_splits(levels, 350, 36) == []
 
 
 def test_resegment_uses_upstream_and_shares_overlapping_padding(setup, tmp_path):
