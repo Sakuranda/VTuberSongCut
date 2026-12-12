@@ -88,7 +88,7 @@ def main():
              '- Windows x64：下载 `.exe` 安装器。',
              '- Linux x64：下载 `.AppImage` 或 `.deb`；Debian/Ubuntu 建议使用 `.deb`。', '',
              '安装包已包含 Python、模型运行环境、FFmpeg 和字体，无需单独安装。主播模型权重不随包发布，可在应用内训练或导入。', '',
-             '模型训练及演唱检测基于 [AutoSlicer-v2](https://github.com/anAtheist987/AutoSlicer-v2)。歌名/歌手目前手动编辑，歌词支持本地 LRC 导入；自动识曲与在线歌词检索尚未实现。', '',
+             '模型训练及演唱检测基于 [AutoSlicer-v2](https://github.com/anAtheist987/AutoSlicer-v2)。录播库可选自动识曲与人工校正，字幕支持本地 LRC 导入。', '',
              '## 已验证与限制', '',
              '三个平台均通过安装包内的实际模型训练/推理、视频与字幕处理和本地服务检查。当前没有商业代码签名：macOS 使用 ad hoc 签名，尚未公证；Windows 未做 Authenticode 签名，系统可能提示未知发行者。', '',
              'Linux 需要桌面环境及 WebKitGTK/GTK 系统运行库；AppImage 可能需要 FUSE。Windows 缺少 WebView2 时安装器需要联网安装。Windows/Linux 模型运行使用 CPU，macOS 支持 CPU/MPS。', '',

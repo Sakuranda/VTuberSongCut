@@ -38,7 +38,7 @@ VTuber SongCut finds a specific performer's singing in recorded livestreams. Use
 
 Supports MP4, FLV, MKV, MOV, WebM, and common audio formats. Recordings, models, and outputs stay on the machine running the application.
 
-> Song titles and artists are currently edited manually, and lyrics are imported from local LRC files. Automatic song identification, online lyric lookup, and automatic word alignment are on the [roadmap](docs/ROADMAP.md). Word-level KTV highlighting requires existing word timestamps.
+> The [recording library](docs/TRUENAS.md) supports optional local transcript matching, online audio fingerprint lookup, Chinese chorus suggestions, and manual corrections. Import local LRC files for subtitles. Word-level KTV highlighting requires existing word timestamps.
 
 ## Quick Start
 

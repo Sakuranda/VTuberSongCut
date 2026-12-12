@@ -147,3 +147,44 @@ cd "$HOME/songcut"
 rm -f run/disabled
 ./start.sh
 ```
+
+## 识别歌名和命名 MP4
+
+打开「录播库 → 投稿设置」，开启「导出 MP4 后自动识别歌名」。选择「使用歌名、歌词和短日期」，也可以直接把标题模板改成 `【ii7】{title}{lyric}({short_date})`。短日期取录播文件名中的年月日，缺失时优先使用源文件修改时间。歌词为空时会一并去掉分隔符。投稿标题保留 `/`，文件名使用全角 `／`。
+
+在「待复核」中可以按识曲状态筛选，搜索歌名、歌手和候选，选择「复核投稿」查看证据。单次指纹、相互冲突的候选和限流会保留复核入口。点击「识别歌曲」重试，或直接填歌名和可选的歌手、歌词。保存歌曲信息会同步到原片段并更新标题。已经手动填写的标题不会被后台识曲改掉。修改切点后请先重新准备 MP4。
+
+- **识曲和封面相互独立**。识曲无需 Codex 登录。识别到的录音可能是伴奏、翻唱或背景音乐，歌手信息来自匹配版本。提交前仍要检查主播是否参与演唱、是否串歌、标题和切点。
+- **中文代表歌词**来自匹配歌词中重复出现的短句。曲库没有逐行热度排名。无可靠结果、英文或日文歌曲可留空。推荐句不生成字幕，KTV 字幕仍需导入歌词和时间信息。
+- **实体文件**可在 `service.env` 配置 `export SONGCUT_NAMED_EXPORTS=1`。工作台在 `data/named/` 为成片创建同一文件系统上的硬链接，重名时追加序号。历史文件保留，重新命名或重剪可能留下多个版本。硬链接共享文件内容，请通过工作台剪辑，避免直接在外部软件中原位覆盖。
+
+### 安装可选组件
+
+在工作台目录使用服务的 Python 环境。装好组件并更新配置后仅重启拾歌服务。
+
+```sh
+.venv/bin/python -m pip install './app/services/studio[songs]'
+```
+
+[ShazamIO](https://github.com/shazamio/ShazamIO) 在本机生成指纹，向 Shazam 的非官方查询接口发送指纹及必要的请求元数据。不同时间位置匹配同一版本后才自动采用。联网服务有请求限制，可能不可用。开启代表歌词时，可按歌名和歌手查询 [LRCLIB](https://lrclib.net/docs) 或 [AMLL](https://amll.dev/reference/http-api/native.html)。这两步都不发送视频或可播放的录音。
+
+如需优先比对本地中文歌词，可准备 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 兼容的本地模型目录、支持 FTS5 trigram 的 SQLite 和获准使用的歌词。每份 JSON 是一个数组，每项含 `title`、`artist`、`lyrics` 三个字符串，歌词按行分隔。索引包含歌词文本，仅在本地保存。
+
+```sh
+.venv/bin/python -m pip install './app/services/studio[transcription]'
+PYTHONPATH=app/services/studio .venv/bin/python -m studio.lyric_match --build data/lyrics.db songs.json
+```
+
+在 `service.env` 配置以下变量，按实际位置调整。多个索引在 Linux 下用冒号分隔。独立装入其他目录的转录依赖，可通过 `SONGCUT_SPEECH_PACKAGES` 仅传给听写子进程。
+
+```sh
+export SONGCUT_WHISPER_MODEL="$HOME/songcut/data/whisper-small"
+export SONGCUT_LYRIC_INDEX="$HOME/songcut/data/lyrics.db"
+export SONGCUT_SONG_IDLE_ONLY=1
+```
+
+新成片先以低优先级、单 CPU 线程听写两个短段。歌词证据充分时直接使用本地结果，未匹配时尝试指纹。空闲模式在任务开始前检查录播目录近期写入及系统压力，持续繁忙约 20 分钟后保留人工重试入口。此检查不会停止录播进程。
+
+### 历史曲名批量应用
+
+`scripts/apply_song_catalog.py` 读取已复核的 JSON 清单。顶层为 `template` 和 `rows`，每行包含录播库返回的 `id`、`revision`、`project_id`、`clip_id`、`source_name`、原稿件标题 `old_title`、未识别时的 `fallback` 和符合 `studio.song_titles.Song` 的 `song`。默认仅在事务内检查并回滚。指定 `--apply --backup <新备份文件>` 后，先备份 SQLite，再原子写入歌曲和标题，最后创建硬链接。任一稿件已修改、已手填标题、正在处理或源片段已变化时，整批元数据更新会取消。硬链接操作独立于数据库事务，失败时应检查命名目录和文件系统。脚本不执行投稿。
