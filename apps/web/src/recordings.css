@@ -127,6 +127,26 @@
 .nas-search {
   position: relative;
 }
+.nas-filters,
+.draft-download {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.nas-filters select {
+  flex: none;
+  color: var(--ink);
+}
+.nas-filters .nas-search {
+  flex: 1;
+  min-width: 0;
+}
+.draft-download {
+  padding: 6px;
+  font-size: 13px;
+  font-weight: 550;
+}
 .nas-search svg {
   position: absolute;
   top: 11px;
@@ -136,6 +156,7 @@
 .nas-search input {
   padding-left: 33px;
   width: clamp(180px, 22vw, 305px);
+  max-width: 100%;
 }
 .nas-row {
   display: grid;
@@ -178,7 +199,8 @@
 .nas-state small:not(:empty) {
   margin-top: 4px;
 }
-.nas-state span {
+.nas-state span,
+.song-editor [data-song] {
   display: inline-flex;
   align-items: center;
   color: var(--accent);
@@ -187,6 +209,17 @@
   font-weight: 550;
   padding: 3px 9px;
   border-radius: 6px;
+}
+.nas-state [data-song] {
+  margin-left: 6px;
+}
+[data-song]:is([data-song="pending"], [data-song="unknown"]) {
+  color: var(--muted);
+  background: #f0f4f8;
+}
+[data-song]:is([data-song="uncertain"], [data-song="error"]) {
+  color: #975406;
+  background: #fff2d7;
 }
 .nas-state span:is([data-state="review"], [data-state="submitted"]) {
   color: var(--success);
@@ -213,7 +246,11 @@
 }
 .publish-review,
 .publish-media,
+.publish-cover,
 .publish-fields,
+.publish-details,
+.song-editor,
+.song-settings,
 .publish-settings {
   display: grid;
   align-content: start;
@@ -233,10 +270,48 @@
 .publish-review form {
   min-width: 0;
 }
+.song-editor,
+.song-settings {
+  gap: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #f8faff;
+  padding: 14px;
+}
+.song-editor .section-head,
+.song-editor h3 {
+  flex-wrap: wrap;
+}
+.song-options summary {
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 550;
+}
+.song-options button {
+  width: 100%;
+  justify-content: space-between;
+  text-align: left;
+  padding: 8px 10px;
+  margin-top: 6px;
+}
+.song-options button > :last-child {
+  color: var(--accent);
+  flex: none;
+}
+.song-editor,
+.draft-filename {
+  overflow-wrap: anywhere;
+}
+.song-options small {
+  display: block;
+  color: var(--muted);
+  font-weight: 400;
+}
 .publish-review form .banner {
   margin: 12px 0 0;
 }
-.publish-media {
+.publish-media,
+.publish-cover {
   gap: 10px;
   overflow-wrap: anywhere;
 }
@@ -307,6 +382,7 @@
   }
   .nas-tools {
     padding: 14px 16px;
+    flex-wrap: wrap;
   }
   .nas-tools .segments button {
     padding-inline: 9px;
@@ -373,6 +449,15 @@
   .publish-review {
     grid-template-columns: minmax(0, 1fr);
   }
+  .publish-review {
+    gap: 12px;
+  }
+  .publish-media {
+    display: contents;
+  }
+  .publish-cover {
+    order: 1;
+  }
   .publish-media video {
     max-height: 240px;
   }
@@ -387,6 +472,19 @@
   }
 }
 @media (max-width: 565px) {
+  .nas-filters {
+    flex-wrap: wrap;
+  }
+  .nas-filters .nas-search,
+  .nas-filters select {
+    flex: 1 1 100%;
+  }
+  .song-editor .field-row {
+    flex-wrap: wrap;
+  }
+  .song-editor .field-row > * {
+    flex-basis: 100%;
+  }
   .is-nas .top-content nav button svg,
   .is-nas .brand > span {
     display: none;

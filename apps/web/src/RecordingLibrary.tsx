@@ -3,6 +3,7 @@ import { ConnectionPanel } from "./ConnectionPanel";
 import {
   CircleCheck,
   Clapperboard,
+  Download,
   FolderOpen,
   RefreshCw,
   Search,
@@ -15,7 +16,10 @@ import {
   activeDraft,
   activeRecording,
   draftStatus,
+  matchesDraft,
   rowStatus,
+  songState,
+  songStatus,
 } from "./recordings";
 import { usePolling } from "./usePolling";
 import { formatTimecode } from "./editing";
@@ -91,6 +95,7 @@ export function RecordingLibrary({
 }) {
   const { catalog, publishing, error, refresh } = library;
   const [filter, setFilter] = useState<Filter>("all");
+  const [songFilter, setSongFilter] = useState("");
   const [query, setQuery] = useState("");
   const [pending, setPending] = useState("");
   const [actionError, setActionError] = useState("");
@@ -102,6 +107,7 @@ export function RecordingLibrary({
   const processing = catalog.items.filter(activeRecording);
   const preparing = drafts.filter(activeDraft);
   const history = drafts.filter((d) => d.status === "submitted");
+  const showSongs = publishing?.song_available !== undefined;
   const tabs: [Filter, string, number][] = [
     ["all", "全部录播", catalog.items.length],
     ["review", "待复核", review.length],
@@ -120,11 +126,7 @@ export function RecordingLibrary({
         : filter === "history"
           ? history
           : []
-  ).filter((i) =>
-    [i.source_name, i.clip_title, i.title].some((s) =>
-      s.toLocaleLowerCase().includes(q),
-    ),
-  );
+  ).filter((i) => matchesDraft(i, q, filter === "review" ? songFilter : ""));
   async function action(id: string, open: boolean) {
     setPending(id);
     setActionError("");
@@ -190,18 +192,37 @@ export function RecordingLibrary({
               </button>
             ))}
           </div>
-          <label className="nas-search">
-            <Search size={16} />
-            <input
-              type="search"
-              aria-label="搜索录播或稿件"
-              value={query}
-              placeholder={
-                filter === "all" ? "搜索录播文件名" : "搜索标题或录播名"
-              }
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </label>
+          <div className="nas-filters">
+            {showSongs && filter === "review" && (
+              <select
+                aria-label="按识曲状态筛选"
+                value={songFilter}
+                onChange={(e) => setSongFilter(e.target.value)}
+              >
+                <option value="">全部识曲状态</option>
+                {Object.entries(songStatus).map(([key, label]) => (
+                  <option value={key} key={key}>
+                    {label}（{review.filter((d) => songState(d) === key).length}
+                    ）
+                  </option>
+                ))}
+              </select>
+            )}
+            <label className="nas-search">
+              <Search size={16} />
+              <input
+                type="search"
+                aria-label="搜索录播或稿件"
+                value={query}
+                placeholder={
+                  filter === "all"
+                    ? "搜索录播文件名"
+                    : "搜索歌名、歌手、标题或录播"
+                }
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </label>
+          </div>
         </div>
         {cards.map((d) => (
           <div className="nas-row" key={d.id}>
@@ -221,9 +242,30 @@ export function RecordingLibrary({
             </div>
             <div className="nas-state">
               <span data-state={d.status}>{draftStatus[d.status]}</span>
-              <small>{d.message}</small>
+              {showSongs && filter === "review" && (
+                <span data-song={songState(d)}>{songStatus[songState(d)]}</span>
+              )}
+              <small>
+                {d.status === "review" && d.song
+                  ? d.song.title
+                    ? [d.song.title, d.song.artist].filter(Boolean).join(" · ")
+                    : d.song.message || "可在复核时填写歌名"
+                  : d.message}
+              </small>
             </div>
             <div className="nas-actions">
+              {d.has_video && (
+                <a
+                  href={api.draftAsset(d, "video")}
+                  className="draft-download"
+                  download={d.filename || true}
+                  title={d.filename}
+                  aria-label={`下载 MP4 · ${d.filename || d.title}`}
+                >
+                  <Download size={15} />
+                  MP4
+                </a>
+              )}
               <button
                 className={d.status === "review" ? "primary" : ""}
                 disabled={blocked}
@@ -287,7 +329,7 @@ export function RecordingLibrary({
           <div className="nas-empty">
             <FolderOpen size={30} />
             <p>
-              {q
+              {q || (filter === "review" && songFilter)
                 ? "未找到匹配的内容"
                 : filter === "review"
                   ? "暂无待复核的稿件"
