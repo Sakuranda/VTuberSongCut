@@ -9,7 +9,7 @@ import type {
   Project,
 } from "./api";
 import type { FileUploadState } from "./UploadFeedback";
-import { normalizeProject, validateProject } from "./editing";
+import { modelForUpload, normalizeProject, validateProject } from "./editing";
 import { usePolling } from "./usePolling";
 
 export const jobRunning = (job: Job) =>
@@ -63,12 +63,11 @@ export function useRecording(active: boolean) {
   }
   function chooseModel(id: string | null) {
     try {
-      if (id) localStorage.setItem("songcut-model", id);
-      else localStorage.removeItem("songcut-model");
+      localStorage.setItem("songcut-model", id ?? "");
     } catch {
       /* Storage may be disabled in an embedded browser. */
     }
-    setPreferred(id);
+    setPreferred(id ?? "");
     if (!locked) edit({ detector_model_id: id });
   }
   function chooseDevice(next: DetectorDevice) {
@@ -225,7 +224,7 @@ export function useRecording(active: boolean) {
 
   function upload(file: File) {
     return guarded("导入录播", async () => {
-      await save();
+      const previous = await save();
       setUploadState({
         filename: file.name,
         phase: "uploading",
@@ -239,8 +238,14 @@ export function useRecording(active: boolean) {
         setJobs([]);
         accept(p);
         setUploadState(null);
-        if (preferred || device !== "auto")
-          edit({ detector_model_id: preferred, detector_device: device });
+        // A long upload can outlive a model installation or removal.
+        const catalog =
+          (preferred ?? previous?.detector_model_id)
+            ? await api.models().catch(() => null)
+            : null;
+        const model = modelForUpload(preferred, previous, catalog);
+        if (model || device !== "auto")
+          edit({ detector_model_id: model, detector_device: device });
       } catch (reason) {
         setUploadState(
           (state) =>

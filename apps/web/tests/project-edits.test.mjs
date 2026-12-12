@@ -16,8 +16,32 @@ async function sourceModule(path) {
   );
 }
 const { api, projectEdits } = await sourceModule("../src/api.ts");
-const { normalizeProject } = await sourceModule("../src/editing.ts");
+const { modelForUpload, normalizeProject } =
+  await sourceModule("../src/editing.ts");
 const legacy = { id: "recording", revision: 7, clips: [], duration_ms: 30000 };
+
+test("new recordings inherit the active model unless the user selected or cleared one", () => {
+  const previous = { ...legacy, detector_model_id: "active" };
+  const catalog = {
+    models: [
+      { id: "active", available: true },
+      { id: "chosen", available: true },
+      { id: "moved", available: false },
+    ],
+  };
+  assert.equal(modelForUpload(null, previous, catalog), "active");
+  assert.equal(modelForUpload("chosen", previous, catalog), "chosen");
+  assert.equal(modelForUpload("", previous, catalog), null);
+  assert.equal(modelForUpload("moved", previous, catalog), null);
+  assert.equal(modelForUpload("removed", previous, catalog), null);
+  assert.equal(modelForUpload(null, previous, null), null);
+  assert.equal(modelForUpload(null, legacy, catalog), null);
+  assert.equal(modelForUpload(null, null, catalog), null);
+  assert.equal(
+    modelForUpload(null, { ...previous, detector_model_id: "moved" }, catalog),
+    null,
+  );
+});
 
 test("old projects require an explicit model and default to automatic device", () => {
   const project = normalizeProject(legacy);

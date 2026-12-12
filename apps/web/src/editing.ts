@@ -1,4 +1,17 @@
-import type { Clip, ExportSettings, Project } from "./api";
+import type { Clip, ExportSettings, ModelCatalog, Project } from "./api";
+
+export function modelForUpload(
+  preferred: string | null,
+  previous: Project | null,
+  catalog: ModelCatalog | null,
+): string | null {
+  // A missing preference inherits the active project. An empty one opts out.
+  const id = preferred ?? previous?.detector_model_id;
+  return id &&
+    catalog?.models.some((model) => model.id === id && model.available)
+    ? id
+    : null;
+}
 
 export const DEFAULT_EXPORT_SETTINGS: ExportSettings = {
   video: true,
