@@ -37,6 +37,12 @@ test("new recordings inherit the active model unless the user selected or cleare
   assert.equal(modelForUpload(null, previous, null), null);
   assert.equal(modelForUpload(null, legacy, catalog), null);
   assert.equal(modelForUpload(null, null, catalog), null);
+  const configured = { ...catalog, default_model_id: "chosen" };
+  assert.equal(modelForUpload(null, null, configured), "chosen");
+  assert.equal(modelForUpload(null, previous, configured), "chosen");
+  assert.equal(modelForUpload("active", previous, configured), "active");
+  assert.equal(modelForUpload("", previous, configured), null);
+  assert.equal(modelForUpload(null, previous, { ...catalog, default_model_id: "moved" }), "active");
   assert.equal(
     modelForUpload(null, { ...previous, detector_model_id: "moved" }, catalog),
     null,

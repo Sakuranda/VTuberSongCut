@@ -30,8 +30,11 @@ export function modelForUpload(
   previous: Project | null,
   catalog: ModelCatalog | null,
 ): string | null {
-  // A missing preference inherits the active project. An empty one opts out.
-  const id = preferred ?? previous?.detector_model_id;
+  // An explicit selection or opt-out takes priority over the deployment default.
+  const configured = catalog?.models.find(
+    (model) => model.id === catalog.default_model_id && model.available,
+  );
+  const id = preferred ?? configured?.id ?? previous?.detector_model_id;
   return id &&
     catalog?.models.some((model) => model.id === id && model.available)
     ? id

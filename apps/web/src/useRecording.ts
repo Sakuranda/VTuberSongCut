@@ -243,10 +243,7 @@ export function useRecording(active: boolean) {
         accept(p);
         setUploadState(null);
         // A long upload can outlive a model installation or removal.
-        const catalog =
-          (preferred ?? previous?.detector_model_id)
-            ? await api.models().catch(() => null)
-            : null;
+        const catalog = await api.models().catch(() => null);
         const model = modelForUpload(preferred, previous, catalog);
         if (model || device !== "auto")
           edit({ detector_model_id: model, detector_device: device });

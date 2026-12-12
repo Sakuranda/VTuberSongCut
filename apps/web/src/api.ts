@@ -53,6 +53,7 @@ export interface ModelInfo {
 }
 export interface ModelCatalog {
   models: ModelInfo[];
+  default_model_id?: string | null;
   devices: { id: DetectorDevice; label: string; available: boolean }[];
   engine_ready: boolean;
   engine_error: string | null;

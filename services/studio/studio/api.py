@@ -273,7 +273,8 @@ def create_app(settings: Settings | None = None):
     def models():
         items = library.list()
         runtime = library.runtime()
-        return {"models": items, "devices": runtime["devices"], "engine_ready": runtime["engine_ready"],
+        return {"models": items, "default_model_id": recordings.model_id or None,
+                "devices": runtime["devices"], "engine_ready": runtime["engine_ready"],
                 "engine_error": runtime["engine_error"] or library.seed_error}
 
     @app.post("/api/models/upload", status_code=201)
