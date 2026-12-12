@@ -1,0 +1,302 @@
+"""HTTP review workflow with real SQLite, job workers and mock upload / cover services."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Event, RLock
+from time import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from fastapi import APIRouter
+from fastapi.testclient import TestClient
+import pytest
+
+from studio import publishing
+from studio.api import create_app
+from studio.biliup import BiliupSubmissionUnknown
+from studio.config import Settings
+from studio.domain import Clip, Project
+
+
+QUEUE = "/api/publishing"
+PREPARE = "/api/projects/show/clips/song/prepare"
+RECEIPT = {"message": "已排队", "task_id": "upload-1"}
+METADATA = {"title": "人工复核的标题", "tags": ["跟唱", "翻唱"], "tid": 31,
+            "account": "7", "description": "复核后的简介", "cover_prompt": "灯光",
+            "scheduled_at": int(time()) + 10800, "copyright": 2, "source": "https://live.bilibili.com/1"}
+
+
+def snapshot(ffmpeg, video, dest, duration):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"frame-" + video.read_bytes())
+
+
+def artwork(exe, frame, dest, prompt, title):
+    dest.write_bytes(b"art-" + frame.read_bytes())
+    return "画面中标注的歌名"
+
+
+def render(project, clips, folder, settings, *, merge, on_progress):
+    assert settings.video and settings.video_format == "mp4" and settings.video_codec == "h264"
+    assert not settings.audio and not merge
+    on_progress(.5)
+    target = folder / "output.mp4"
+    target.write_bytes(str(clips[0].start_ms).encode())
+    return [target]
+
+
+@pytest.fixture
+def local(tmp_path, monkeypatch):
+    folder = tmp_path / "recordings"
+    folder.mkdir()
+    monkeypatch.setenv("SONGCUT_SERVER", "0")
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(folder))
+    monkeypatch.setenv("SONGCUT_SOURCE_URL", METADATA["source"])
+    cfg = Settings(tmp_path, tmp_path / "data", tmp_path / "engine", tmp_path / "model")
+    status = {"ready": True, "codex": False, "message": "", "accounts": [{"id": "7", "name": "测试账号"}]}
+    submit = Mock(return_value=RECEIPT)
+    connections = SimpleNamespace(status=lambda: status, exe="mock-codex", router=APIRouter(),
+                                  lock=RLock(), close=lambda: None, bili=SimpleNamespace(submit=submit))
+    monkeypatch.setattr(publishing, "Connections", lambda data: connections)
+    snap, generate = Mock(side_effect=snapshot), Mock(side_effect=artwork)
+    monkeypatch.setattr(publishing.cover, "snapshot", snap)
+    monkeypatch.setattr(publishing.cover, "generate", generate)
+    clip = Clip(id="song", start_ms=62000, end_ms=142000, title="演唱片段 01", performer="主播")
+    project = Project(id="show", name="录播", source_name="ii7-20261005-233212.flv", source_file="show.flv",
+                      duration_ms=300000, clips=[clip])
+    video = tmp_path / "song.mp4"
+    video.write_bytes(b"export")
+
+    @contextmanager
+    def open_app():
+        app = create_app(cfg)
+        service = app.state.publishing
+        monkeypatch.setattr(service.media, "render_selection", render)
+        with TestClient(app) as client:
+            client.headers["x-studio-token"] = client.get("/api/session").json()["token"]
+            yield client
+
+    return SimpleNamespace(open=open_app, status=status, submit=submit, snapshot=snap, generate=generate,
+                           project=project, video=video)
+
+
+def draft(client):
+    reply = client.get(QUEUE)
+    assert reply.status_code == 200, reply.text
+    item, = reply.json()["items"]
+    return item
+
+
+def export(client, local):
+    client.app.state.studio.store.create(local.project)
+    client.app.state.recordings.on_export(local.project, local.project.clips[0], local.video)
+    return draft(client)
+
+
+def endpoint(item):
+    return f"{QUEUE}/{item['id']}"
+
+
+def act(client, item, operation="submit", **body):
+    return client.post(f"{endpoint(item)}/{operation}", json={"revision": item["revision"], **body})
+
+
+def save_clips(client, revision, clips):
+    reply = client.put("/api/projects/show", json={"revision": revision, "clips": clips})
+    assert reply.status_code == 200, reply.text
+    return reply.json()["revision"]
+
+
+def test_auto_export_applies_defaults_once_and_only_explicit_confirmation_queues(local):
+    with local.open() as c:
+        assert c.put(QUEUE + "/settings", json={"title_template": "{unknown}"}).status_code == 422
+        template = "{date} {performer} {title} {start} {source}"
+        settings = {**METADATA, "title_template": template, "auto_cover": False}
+        del settings["title"], settings["scheduled_at"]
+        assert c.put(QUEUE + "/settings", json=settings).json() == settings
+        local.status["codex"] = True
+        d = export(c, local)
+        assert d["title"] == "2026-10-05 主播 演唱片段 01 00:01:02 ii7-20261005-233212"
+        assert d["status"] == "review" and d["has_cover"] and d["has_video"]
+        assert not any(key.startswith("_") for key in d)
+        assert c.get(endpoint(d) + "/cover").content == b"frame-export"
+        assert c.get(endpoint(d) + "/video").content == b"export"
+        assert c.get(endpoint(d) + "/secret").status_code == 404
+        c.app.state.recordings.on_export(local.project, local.project.clips[0], local.video)
+        assert draft(c) == d
+        assert local.snapshot.call_count == 1 and local.snapshot.call_args.args[-1] == 80000
+        local.generate.assert_not_called()
+        for body in ({}, {"confirmed": False}, {"confirmed": 1}, {"confirmed": "true"}):
+            assert act(c, d, **body).status_code == 422
+        edit = {**METADATA, "revision": d["revision"]}
+        saved = c.put(endpoint(d), json=edit).json()
+        assert saved["revision"] > d["revision"]
+        assert c.put(endpoint(d), json=edit).status_code == 409
+        assert act(c, d, confirmed=True).status_code == 409
+        local.submit.assert_not_called()
+        result = act(c, saved, confirmed=True).json()
+        assert result["status"] == "submitted" and RECEIPT["task_id"] in result["message"]
+        assert local.submit.call_args.args[0] == local.video
+        assert local.submit.call_args.args[1].read_bytes() == b"frame-export"
+        assert local.submit.call_args.kwargs == {k: v for k, v in METADATA.items() if k != "cover_prompt"}
+        assert act(c, result, confirmed=True).status_code == 409
+        assert c.post(PREPARE, json={"revision": 0}).status_code == 409
+        save_clips(c, 0, [])
+        assert draft(c)["status"] == "submitted"
+        local.submit.assert_called_once()
+
+
+def test_trim_invalidates_previous_render_and_reprepare_keeps_custom_title(local):
+    with local.open() as c:
+        d = export(c, local)
+        saved = c.put(endpoint(d), json={**METADATA, "revision": d["revision"]}).json()
+        edited = local.project.clips[0].model_dump()
+        edited["start_ms"] = 60500
+        revision = save_clips(c, 0, [edited])
+        assert draft(c)["project_revision"] != revision
+        assert act(c, saved, confirmed=True).status_code == 409
+        assert c.post(PREPARE, json={"revision": 0}).status_code == 409
+        local.status["codex"] = True
+        job = c.post(PREPARE, json={"revision": revision}).json()
+        assert job["status"] == "preparing" and job["id"] == d["id"]
+        service = c.app.state.publishing
+        service.runner.pool.submit(lambda: None).result(timeout=5)
+        service.covers.submit(lambda: None).result(timeout=5)
+        fresh = draft(c)
+        assert fresh["status"] == "review" and fresh["start_ms"] == 60500
+        assert fresh["project_revision"] == revision
+        assert {k: fresh[k] for k in METADATA} == METADATA
+        assert c.get(endpoint(d) + "/video").content == b"60500"
+        assert c.get(endpoint(d) + "/cover").content == b"art-frame-60500"
+        assert local.generate.call_args.args[-2:] == ("灯光", METADATA["title"])
+        assert act(c, saved, confirmed=True).status_code == 409
+        local.submit.assert_not_called()
+
+
+def test_remove_hides_draft_and_undo_restores_it_without_another_export(local):
+    with local.open() as c:
+        d = export(c, local)
+        rev = save_clips(c, 0, [])
+        assert c.get(QUEUE).json()["items"] == []
+        assert act(c, d, confirmed=True).status_code == 409
+        assert c.post(PREPARE, json={"revision": rev}).status_code == 422
+        rev = save_clips(c, rev, [local.project.clips[0].model_dump()])
+        restored = draft(c)
+        assert restored["id"] == d["id"] and restored["project_revision"] == rev
+        assert restored["has_video"] and restored["has_cover"]
+        local.snapshot.assert_called_once()
+        local.submit.assert_not_called()
+
+
+def test_cover_generation_song_name_and_fallback_to_snapshot(local):
+    with local.open() as c:
+        d = export(c, local)
+        assert act(c, d, "cover").status_code == 422
+        local.status["codex"] = True
+        assert act(c, d, "cover").json()["status"] == "covering"
+        service = c.app.state.publishing
+        service.covers.submit(lambda: None).result(timeout=5)
+        art = draft(c)
+        assert "画面中标注的歌名" in art["title"]
+        assert c.get(endpoint(d) + "/cover").content == b"art-frame-export"
+        assert act(c, d, "frame").status_code == 409
+        frame = act(c, art, "frame").json()
+        assert frame["status"] == "review"
+        local.generate.side_effect = RuntimeError("fake internal error")
+        assert act(c, frame, "cover").json()["status"] == "covering"
+        service.covers.submit(lambda: None).result(timeout=5)
+        fallback = draft(c)
+        assert fallback["status"] == "review" and "fake internal error" not in fallback["message"]
+        assert c.get(endpoint(d) + "/cover").content == b"frame-export"
+        local.submit.assert_not_called()
+
+
+def test_snapshot_failure_keeps_video_for_manual_retry(local):
+    with local.open() as c:
+        local.snapshot.side_effect = RuntimeError("snapshot failure")
+        d = export(c, local)
+        assert d["status"] == "failed" and not d["has_cover"] and d["has_video"]
+        assert act(c, d, confirmed=True).status_code == 409
+        local.snapshot.side_effect = snapshot
+        recovered = act(c, d, "frame").json()
+        assert recovered["status"] == "review" and recovered["has_cover"]
+        local.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [BiliupSubmissionUnknown("未知回执"), ConnectionError("lost")])
+def test_unknown_result_never_requeues_even_after_restart(local, failure):
+    with local.open() as c:
+        d = export(c, local)
+        local.submit.side_effect = failure
+        result = act(c, d, confirmed=True).json()
+        assert result["status"] == "uncertain"
+        assert act(c, result, confirmed=True).status_code == 409
+    with local.open() as restarted:
+        saved = draft(restarted)
+        assert saved["status"] == "uncertain"
+        assert act(restarted, saved, confirmed=True).status_code == 409
+        restarted.app.state.recordings.on_export(local.project, local.project.clips[0], local.video)
+        assert draft(restarted) == saved
+        local.submit.assert_called_once()
+
+
+@pytest.mark.parametrize(("interrupted", "recovery"), [
+    ("preparing", "failed"), ("covering", "failed"), ("submitting", "uncertain"),
+])
+def test_restart_recovers_inflight_work_without_automatic_submission(local, interrupted, recovery):
+    with local.open() as c:
+        d = export(c, local)
+        with c.app.state.studio.store.connect() as db:
+            db.execute("UPDATE drafts SET data=json_set(data, '$.status', ?) WHERE id=?", (interrupted, d["id"]))
+    with local.open() as restarted:
+        saved = draft(restarted)
+        assert saved["status"] == recovery and saved["revision"] > d["revision"]
+        assert act(restarted, saved, confirmed=True).status_code == 409
+        local.submit.assert_not_called()
+
+
+def test_concurrent_approvals_cannot_duplicate_the_upload(local):
+    entered, release = Event(), Event()
+
+    def delayed_submit(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return RECEIPT
+
+    local.submit.side_effect = delayed_submit
+    with local.open() as c, ThreadPoolExecutor(max_workers=1) as pool:
+        d = export(c, local)
+        first = pool.submit(act, c, d, confirmed=True)
+        try:
+            assert entered.wait(5)
+            assert act(c, d, confirmed=True).status_code == 409
+            assert c.put(endpoint(d), json={**METADATA, "revision": d["revision"]}).status_code == 409
+        finally:
+            release.set()
+        assert first.result(timeout=5).json()["status"] == "submitted"
+        local.submit.assert_called_once()
+
+def test_known_preflight_failure_requires_a_new_approval(local):
+    local.submit.side_effect = [ValueError("请重新选择账号"), RECEIPT]
+    with local.open() as c:
+        d = export(c, local)
+        rejected = act(c, d, confirmed=True).json()
+        assert rejected["status"] == "review" and "选择账号" in rejected["message"]
+        assert rejected["revision"] > d["revision"]
+        assert act(c, d, confirmed=True).status_code == 409
+        updated = c.put(endpoint(d), json={**METADATA, "revision": rejected["revision"]}).json()
+        local.submit.assert_called_once()
+        assert act(c, updated, confirmed=True).json()["status"] == "submitted"
+        assert local.submit.call_count == 2
+
+
+def test_cover_generation_cannot_change_an_explicit_song_title(local):
+    local.project.clips[0].title = "人工标注的歌名"
+    local.status["codex"] = True
+    with local.open() as c:
+        export(c, local)
+        c.app.state.publishing.covers.submit(lambda: None).result(timeout=5)
+        d = draft(c)
+        assert d["status"] == "review"
+        assert "人工标注的歌名" in d["title"] and "画面中标注的歌名" not in d["title"]
+        local.generate.assert_called_once()
+        local.submit.assert_not_called()
