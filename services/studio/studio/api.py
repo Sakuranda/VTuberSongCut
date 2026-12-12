@@ -28,6 +28,7 @@ from .model_library import ModelLibrary, ModelInfo, MAX_MODEL_BYTES
 from .training import TrainingService, normalize_settings
 from .recordings import Recordings
 from .scene_filter import filter_clips
+from .suggestions import review_suggestions
 
 
 MEDIA_SUFFIXES = {".mp4", ".flv", ".mkv", ".mov", ".webm", ".avi", ".ts", ".m4v",
@@ -250,6 +251,12 @@ def create_app(settings: Settings | None = None):
     def project_waveform(ident: str) -> list[int]:
         project = store.get(ident)
         return waveform(media.ffmpeg, Path(project.source_file), project.duration_ms)
+
+    @app.post("/api/projects/{ident}/suggestions")
+    def suggestions(ident: str):
+        project = store.get(ident)
+        history = store.jobs(limit=None, project_id=ident)
+        return review_suggestions(project, history, config.data / "jobs")
 
     @app.get("/api/training/datasets/{dataset_id}/samples/{sample_id}/waveform")
     def training_waveform(dataset_id: str, sample_id: str) -> list[int]:
