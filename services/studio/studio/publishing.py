@@ -1,6 +1,6 @@
 """Persistent, revisioned review queue. Only the confirmed submit route contacts the upload API."""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from importlib.util import find_spec
 import json
 import logging
 import os
@@ -13,7 +13,9 @@ from fastapi.responses import FileResponse
 from pydantic import Field, StrictBool
 
 from . import cover
-from .adapters.media import export_stem
+from . import song_identification, song_lyrics
+from .song_titles import (DEFAULT_TITLE, PLACEHOLDERS, Song, SongEdit, apply_song,
+                          filename, link_video, render_title)
 from .biliup import BiliupSubmissionUnknown
 from .connections import Connections
 from .domain import Clip, Project, Record, uid
@@ -35,6 +37,8 @@ class Fields(Record):
 class Defaults(Fields):
     title_template: str = Field(default="【{performer}】{title}｜{date} 直播切片", min_length=1)
     auto_cover: bool = True
+    auto_identify: bool = False
+    include_lyrics: bool = True
 
 
 class Revision(Record):
@@ -50,21 +54,12 @@ class Submit(Revision):
     confirmed: StrictBool
 
 
-def render_title(template, project, clip, song=""):
-    date = re.search(r"(20\d\d)-?(\d\d)-?(\d\d)", project.source_name)
-    stamp = "-".join(date.groups()) if date else datetime.now().strftime("%Y-%m-%d")
-    seconds = clip.start_ms // 1000
-    values = {"performer": clip.performer or os.getenv("SONGCUT_PERFORMER", "主播"),
-              "title": song or clip.title, "date": stamp, "source": Path(project.source_name).stem,
-              "start": f"{seconds//3600:02d}:{seconds//60%60:02d}:{seconds%60:02d}"}
-    return re.sub(r"\{(performer|title|date|source|start)\}", lambda m: values[m[1]], template).strip()
-
-
 class Publishing:
     def __init__(self, config, store, media, runner):
         self.store, self.media, self.runner = store, media, runner
         self.folder = config.data / "publishing"
         self.connections = Connections(config.data)
+        self.songs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="song")
         self.covers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="covers")
         self.router = APIRouter(prefix="/api")
         for path, func, method in [
@@ -72,6 +67,8 @@ class Publishing:
             ("/publishing/settings", self.save_settings, "PUT"),
             ("/projects/{ident}/clips/{clip_id}/prepare", self.prepare, "POST"),
             ("/publishing/{ident}", self.edit, "PUT"),
+            ("/publishing/{ident}/identify", self.identify, "POST"),
+            ("/publishing/{ident}/song", self.edit_song, "PUT"),
             ("/publishing/{ident}/cover", self.generate, "POST"),
             ("/publishing/{ident}/frame", self.frame, "POST"),
             ("/publishing/{ident}/submit", self.submit, "POST"),
@@ -84,12 +81,16 @@ class Publishing:
                           data TEXT NOT NULL, UNIQUE(project_id, clip_id))""")
             for raw, in db.execute("SELECT data FROM drafts").fetchall():
                 d = json.loads(raw)
-                if d["status"] == "submitting":
+                if d.pop("_identifying", False):
+                    self._song_interrupted(d, "服务已重启，请重新识曲")
+                    self._write(db, d, d["status"], d["message"])
+                elif d["status"] == "submitting":
                     self._write(db, d, "uncertain", "提交期间服务重启，请先在 biliup 核对，避免重复投稿")
                 elif d["status"] in {"preparing", "covering"}:
                     self._write(db, d, "failed", "服务重启，请重新准备视频或封面")
 
     def close(self):
+        self.songs.shutdown(wait=True, cancel_futures=True)
         self.covers.shutdown(wait=True)
         self.connections.close()
 
@@ -99,12 +100,11 @@ class Publishing:
         return Defaults.model_validate_json(row[0]) if row else Defaults(source=os.getenv("SONGCUT_SOURCE_URL", ""))
 
     def save_settings(self, body: Defaults):
-        if not body.title_template.strip() or re.search(r"[{}]", re.sub(
-                r"\{(performer|title|date|source|start)\}", "", body.title_template)):
+        if not body.title_template.strip() or re.search(r"[{}]", PLACEHOLDERS.sub("", body.title_template)):
             raise ValueError("请使用标题模板下方列出的变量")
         with self.store.connect() as db:
             db.execute("INSERT OR REPLACE INTO publish_defaults VALUES (1,?)", (body.model_dump_json(),))
-        return body
+        return body.model_dump(exclude={"auto_identify", "include_lyrics"} - body.model_fields_set)
 
     @staticmethod
     def _read(db, ident, revision=None):
@@ -112,7 +112,7 @@ class Publishing:
         if not row:
             raise KeyError(ident)
         d = json.loads(row[0])
-        if revision is not None and (d["revision"] != revision or d["status"] not in {"review", "failed"}):
+        if revision is not None and (d["revision"] != revision or d.get("_identifying") or d["status"] not in {"review", "failed"}):
             raise ConflictError("稿件已变化或正在处理，请刷新复核队列")
         return d
 
@@ -131,7 +131,11 @@ class Publishing:
         project = project or self.store.get(d["project_id"])
         clip = Clip.model_validate(d["_clip"])
         result = {k: v for k, v in d.items() if not k.startswith("_")}
-        result.update(has_video=bool(d["_video"] and Path(d["_video"]).is_file()),
+        song = Song.model_validate(d.get("song") or {})
+        if d.get("_identifying"):
+            song.status, song.message = "recognizing", "正在比对音频指纹，请稍候"
+        result.update(song=song.model_dump(), filename=filename(d["title"]),
+                      has_video=bool(d["_video"] and Path(d["_video"]).is_file()),
                       has_cover=self._cover(d).is_file(), clip_title=clip.title,
                       start_ms=clip.start_ms, end_ms=clip.end_ms, source_name=project.source_name)
         if clip in project.clips:
@@ -147,7 +151,8 @@ class Publishing:
             project, d = Project.model_validate_json(data), json.loads(raw)
             if any(c.id == d["clip_id"] for c in project.clips) or d["status"] in {"submitted", "uncertain", "submitting"}:
                 items.append(self._view(d, project))
-        return {**self.connections.status(), "settings": self.settings(), "items": items}
+        return {**self.connections.status(), "settings": self.settings(), "items": items,
+                "song_available": find_spec("shazamio") is not None}
 
     def _cover(self, d):
         return self.folder / d["id"] / "cover.jpg"
@@ -159,9 +164,7 @@ class Publishing:
         if not path.is_file() or d["status"] == "preparing":
             raise KeyError(asset)
         if asset == "video":
-            clip = Clip.model_validate(d["_clip"])
-            clip.title = d["title"] or clip.title
-            name = export_stem("{title} - {start}", clip, "", 1, set()) + ".mp4"
+            name = filename(d["title"])
             return FileResponse(path, filename=name, content_disposition_type="inline")
         return FileResponse(path)
 
@@ -184,15 +187,20 @@ class Publishing:
                 d = json.loads(row[0])
                 if auto and d["status"] != "failed":
                     return None
-                if d["status"] not in {"review", "failed"}:
+                if d.get("_identifying") or d["status"] not in {"review", "failed"}:
                     raise ConflictError("稿件正在处理或已交给 biliup，请勿重复提交")
             else:
-                d = defaults.model_dump(exclude={"title_template", "auto_cover"})
+                d = defaults.model_dump(exclude={"title_template", "auto_cover", "auto_identify", "include_lyrics"})
                 d.update(id=uid(), revision=0, project_id=project.id, clip_id=clip.id,
                          _template=defaults.title_template, _custom_title=False, scheduled_at=None)
                 d["source"] = d["source"] or os.getenv("SONGCUT_SOURCE_URL", "")
+            song = Song.model_validate(d.get("song") or {})
+            if song.title and clip.title != song.title:
+                song = Song()
+                d.pop("song", None)
             if not d["_custom_title"]:
-                d["title"] = render_title(d["_template"], project, clip)
+                d["title"] = render_title(d["_template"], project, clip, lyric=song.lyric)
+            d["_auto_identify"] = defaults.auto_identify and DEFAULT_TITLE.fullmatch(clip.title) is not None
             d.update(project_revision=project.revision, _clip=clip.model_dump(), _video="", _auto=defaults.auto_cover)
             self._write(db, d, "preparing", "正在准备 MP4 和视频截图")
         return d
@@ -242,10 +250,88 @@ class Publishing:
             log.exception("Cannot prepare thumbnail for draft %s", d["id"])
             self._finish(d, "failed", "成片已保存，截图失败，请重新截取封面")
             return
-        if d["_auto"] and self.connections.status()["codex"]:
+        if d.get("_auto_identify"):
+            d["_identifying"] = True
+            self._finish(d, "review", "成片已保存，正在识别歌曲")
+            self.songs.submit(self._identify, d, True)
+        elif d["_auto"] and self.connections.status()["codex"]:
             self._start_cover(d)
         else:
             self._finish(d, "review", "已使用视频截图，请复核切点、标题和封面")
+            if d.get("song"):
+                self._named_copy(d)
+
+    def _named_copy(self, d):
+        if os.getenv("SONGCUT_NAMED_EXPORTS") == "1":
+            try:
+                link_video(self.folder.parent, d)
+            except (ValueError, OSError):
+                log.exception("Could not create named hard link for %s", d["id"])
+
+    def identify(self, ident: str, body: Revision):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            d = self._read(db, ident, body.revision)
+            if not Path(d["_video"]).is_file():
+                raise ValueError("请先准备成片")
+            d["_identifying"] = True
+            self._write(db, d, d["status"], d["message"])
+        view = self._view(d)
+        self.songs.submit(self._identify, d, False)
+        return view
+
+    def edit_song(self, ident: str, body: SongEdit):
+        if not body.title.strip():
+            raise ValueError("请输入原曲歌名")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            d = self._read(db, ident, body.revision)
+            song = Song(status="manual", title=body.title.strip(), artist=body.artist.strip(),
+                        lyric=body.lyric.strip(), lyric_source="手动填写" if body.lyric.strip() else "",
+                        candidates=(d.get("song") or {}).get("candidates", []), message="已按手动填写的歌名更新")
+            apply_song(db, d, song, manual=True)
+            self._write(db, d, d["status"], d["message"])
+        self._named_copy(d)
+        return self._view(d)
+
+    @staticmethod
+    def _song_interrupted(d, message):
+        song = Song.model_validate(d.get("song") or {})
+        if not song.title:
+            song.status = "error"
+        song.message = message
+        d["song"] = song.model_dump()
+
+    def _identify(self, initial, auto):
+        try:
+            clip = Clip.model_validate(initial["_clip"])
+            result = Song.model_validate(song_identification.identify(
+                Path(initial["_video"]), clip.end_ms - clip.start_ms, self.media.ffmpeg))
+            if not self.settings().include_lyrics:
+                result.lyric = result.lyric_source = ""
+            elif result.status == "matched" and not result.lyric:
+                result.lyric, result.lyric_source = song_lyrics.find_lyric(result.title, result.artist)
+        except Exception:
+            log.exception("Identification failed for %s", initial["id"])
+            result = Song(status="error", message="识曲暂不可用，可重试或手动填写")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            d = self._read(db, initial["id"])
+            if d["revision"] != initial["revision"] or not d.pop("_identifying", False):
+                return
+            try:
+                apply_song(db, d, result)
+            except ConflictError as exc:
+                self._song_interrupted(d, str(exc))
+                auto = False
+            self._write(db, d, d["status"], "请复核歌名、切点和封面" if auto else d["message"])
+        if d.get("song", {}).get("title"):
+            self._named_copy(d)
+        if auto and d["_auto"] and self.connections.status()["codex"]:
+            try:
+                self.generate(d["id"], Revision(revision=d["revision"]))
+            except ConflictError:
+                pass
 
     def _snapshot(self, d, dest):
         clip = d["_clip"]
@@ -285,7 +371,7 @@ class Publishing:
                 self._snapshot(d, frame)
                 name = cover.generate(self.connections.exe, frame, self._cover(d), d["cover_prompt"], d["title"])
             clip = Clip.model_validate(d["_clip"])
-            if name and not d["_custom_title"] and re.fullmatch(r"演唱片段 \d+|未命名歌曲", clip.title):
+            if name and not d.get("song") and not d["_custom_title"] and re.fullmatch(r"演唱片段 \d+|未命名歌曲", clip.title):
                 d["title"] = render_title(d["_template"], self.store.get(d["project_id"]), clip, name)
             self._finish(d, "review", "封面已生成，请检查图片和曲名")
         except Exception:

@@ -313,3 +313,96 @@ def test_busy_project_does_not_clear_a_reviewed_export(local):
             assert c.get(endpoint(d) + "/video").content == b"export"
         finally:
             release.set()
+
+
+def test_offline_name_updates_metadata_keeps_cut_and_download(local, monkeypatch):
+    from urllib.parse import unquote
+    from studio.song_titles import TITLE_FORMAT
+    with local.open() as c:
+        assert c.put(QUEUE + "/settings", json={"title_template": TITLE_FORMAT}).is_success
+        d = export(c, local)
+        endpoint_song = endpoint(d) + "/song"
+        assert c.put(endpoint_song, json={"revision": d["revision"], "title": " "}).status_code == 422
+        changed = c.put(endpoint_song, json={"revision": d["revision"], "title": "纸飞机",
+                        "artist": "原唱", "lyric": "风吹着纸飞机"}).json()
+        assert changed["title"] == "【主播】纸飞机 / 风吹着纸飞机(26.10.05)"
+        assert changed["song"]["status"] == "manual"
+        assert changed["filename"] == "【主播】纸飞机 ／ 风吹着纸飞机(26.10.05).mp4"
+        video = c.get(endpoint(d) + "/video")
+        assert changed["filename"] in unquote(video.headers["content-disposition"])
+        assert video.content == b"export"
+        p = c.get("/api/projects/show").json()
+        assert p["clips"][0]["title"] == "纸飞机" and p["clips"][0]["original_artist"] == "原唱"
+        assert p["clips"][0]["start_ms"] == 62000 and p["revision"] == changed["project_revision"]
+        assert c.put(endpoint_song, json={"revision": d["revision"], "title": "覆盖"}).status_code == 409
+        monkeypatch.setattr(publishing.song_identification, "identify",
+                            lambda *a: {"title": "新歌", "status": "matched"})
+        monkeypatch.setattr(publishing.song_lyrics, "find_lyric", lambda *a: ("", ""))
+        act(c, changed, "identify")
+        c.app.state.publishing.songs.submit(lambda: None).result(timeout=3)
+        assert draft(c)["title"] == changed["title"]
+        assert draft(c)["song"]["title"] == "纸飞机"
+        local.submit.assert_not_called()
+
+
+def test_auto_song_rejects_stale_and_overlapping_operations(local, monkeypatch):
+    from studio.song_titles import TITLE_FORMAT
+    entered, finish = Event(), Event()
+    def recognize(*args):
+        entered.set()
+        assert finish.wait(3)
+        return {"status": "matched", "title": "Song", "lyric": "未启用", "lyric_source": "provider"}
+    monkeypatch.setattr(publishing.song_identification, "identify", recognize)
+    with local.open() as c:
+        assert c.put(QUEUE + "/settings", json={"title_template": TITLE_FORMAT, "auto_identify": True,
+                                                "include_lyrics": False}).is_success
+        d = export(c, local)
+        assert entered.wait(2)
+        try:
+            assert d["song"]["status"] == "recognizing"
+            assert act(c, d, "identify").status_code == 409
+            assert act(c, d, confirmed=True).status_code == 409
+            clip = local.project.clips[0].model_dump()
+            clip["start_ms"] += 1000
+            save_clips(c, 0, [clip])
+        finally:
+            finish.set()
+        c.app.state.publishing.songs.submit(lambda: None).result(timeout=3)
+        assert draft(c)["song"]["status"] == "error"
+        assert c.get("/api/projects/show").json()["clips"][0]["start_ms"] == 63000
+        assert act(c, draft(c), confirmed=True).status_code == 409
+        assert c.post(PREPARE, json={"revision": 1}).is_success
+        svc = c.app.state.publishing
+        svc.runner.pool.submit(lambda: None).result(timeout=3)
+        svc.songs.submit(lambda: None).result(timeout=3)
+        d = draft(c)
+        assert d["title"] == "【主播】Song(26.10.05)" and not d["song"]["lyric"]
+        local.submit.assert_not_called()
+
+
+def test_ambiguous_song_keeps_title_and_never_guesses(local, monkeypatch):
+    with local.open() as c:
+        d = export(c, local)
+        user = c.put(endpoint(d), json={**METADATA, "revision": d["revision"]}).json()
+        monkeypatch.setattr(publishing.song_identification, "identify", lambda *a: dict(
+            status="uncertain", candidates=[dict(title="候选", provider="Shazam")]))
+        assert act(c, user, "identify").is_success
+        c.app.state.publishing.songs.submit(lambda: None).result(timeout=3)
+        item = draft(c)
+        assert item["song"]["candidates"][0]["title"] == "候选"
+        assert item["title"] == user["title"] and item["project_revision"] == 0
+
+
+def test_named_files_never_replace_older_versions(tmp_path):
+    from studio.song_titles import link_video, filename
+    d = {"title": "【ii7】a/b(26.11.23)", "_video": str(tmp_path/"first.mp4")}
+    (tmp_path/"first.mp4").write_bytes(b"one")
+    (tmp_path/"next.mp4").write_bytes(b"two")
+    first = link_video(tmp_path, d)
+    assert link_video(tmp_path, d) == first
+    assert first.name == "【ii7】a／b(26.11.23).mp4"
+    d["_video"] = str(tmp_path/"next.mp4")
+    second = link_video(tmp_path, d)
+    assert second != first and second.read_bytes() == b"two" and first.read_bytes() == b"one"
+    assert len(filename("歌"*120+"(26.12.12)").encode()) <= 255
+    assert filename("歌"*120+"(26.12.12)").endswith("(26.12.12).mp4")
