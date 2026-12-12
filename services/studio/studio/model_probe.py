@@ -91,6 +91,99 @@ def split_medleys(segments, source, threshold, min_song):
         yield left
 
 
+def _extension_bins(levels, confidence, forward):
+    """Look outwards from an existing cut, in 100 ms bins. Never create a song."""
+    import numpy as np
+
+    if len(levels) < 60:
+        return 0
+    side = levels[:, 1]
+    # A mono input, or padding that already reaches the pause, needs no extension.
+    if np.median(side[:30]) < -56:
+        return 0
+    # Ignore brief rests within a song. Allow one noisy bin during a 2 s pause.
+    pauses = np.flatnonzero(np.convolve(side < -65, np.ones(20), mode="valid") >= 19)
+    stop = int(pauses[0]) if len(pauses) else len(side)
+    if stop < 40 or np.mean(side[:stop] > -63) < .8:
+        return 0
+    p = confidence[:stop]
+    # Require four seconds of mostly low scores before ending a weaker passage.
+    low = np.flatnonzero(np.convolve(p < .35, np.ones(40), mode="valid") >= 36)
+    vocal_end = int(low[0]) if len(low) else stop
+
+    def prominent_centre(length):
+        mid = levels[:length, 0]
+        return np.median(mid) > -29 and np.median(mid - side[:length]) > 8
+
+    if len(pauses) and stop <= 900:
+        if vocal_end >= min(100, stop) and (not forward or stop <= 300):
+            # If a long intro includes prolonged low scores, look for a
+            # quieter spot near the vocal entry instead of including chatter.
+            if not forward and stop > 300:
+                dips = np.flatnonzero(np.convolve(p < .25, np.ones(50), mode="valid") >= 45)
+                if len(dips):
+                    base = int(dips[0])
+                    energy = levels[base:min(stop, base + 120)].mean(axis=1)
+                    return base + int(np.argmin(np.convolve(energy, np.ones(10), mode="valid"))) + 5
+            return stop
+        # Even a soft vocal tail may keep a strong centre channel and a
+        # sustained backing track. A short score dip alone cannot end it.
+        if forward and stop > 300 and np.median(p[:150]) >= .30:
+            sustained = np.min(np.convolve(p, np.ones(80) / 80, mode="valid")) >= .06
+            if sustained and prominent_centre(stop):
+                return stop
+    # With no reliable pause follow only a contiguous vocal continuation.
+    # Reject diffuse background music and weak, speech-like passages.
+    if forward and len(low) and 80 <= vocal_end <= 750 and prominent_centre(vocal_end):
+        return vocal_end
+    return 0
+
+
+def refine_boundaries(segments, source, probs, frame_rate, duration):
+    """Extend padding only into unused gaps, sharing each short gap's decode."""
+    import numpy as np
+
+    for left, right in zip([None, *segments], [*segments, None]):
+        a = left["cut_end"] if left else 0.
+        b = right["cut_start"] if right else duration
+        if b - a < 6:
+            continue
+        # Two seconds beyond the 90 s cap are used only to verify a pause.
+        bins = min(920, int((b - a) * 10))
+        offsets = (np.arange(bins) + .5) / 10
+        edges = []
+        for segment, times in ((left, a + offsets), (right, b - offsets)):
+            if not segment:
+                continue
+            indices = np.clip((times * frame_rate).astype(int), 0, len(probs) - 1)
+            confidence = probs[indices]
+            if np.median(confidence[:60]) >= .28:
+                edges.append((segment, confidence))
+        shared = None
+        if len(edges) == 2 and b - a <= 184:
+            shared = stereo_levels(source, a, b - a)
+        start, end = a, b
+        for segment, confidence in edges:
+            forward = segment is left
+            levels = shared
+            if levels is None:
+                levels = stereo_levels(source, a if forward else b - bins / 10, bins / 10)
+            if len(levels) < bins - 1:
+                continue
+            outward = levels[:bins] if forward else levels[::-1][:bins]
+            extra = _extension_bins(outward, confidence, forward) / 10
+            if forward:
+                start = round(a + extra, 2)
+            else:
+                end = round(b - extra, 2)
+        # Conflicting continuations without a clear shared pause are ambiguous.
+        if start <= end:
+            if left:
+                left["cut_end"] = start
+            if right:
+                right["cut_start"] = end
+
+
 def resegment(prefix, profile):
     """Use the installed AutoSlicer algorithm without running the neural net twice."""
     import numpy as np
@@ -113,6 +206,8 @@ def resegment(prefix, profile):
             middle = round((left["end"] + right["start"]) / 2, 2)
             boundary = min(left["cut_end"], max(right["cut_start"], middle))
             left["cut_end"] = right["cut_start"] = boundary
+    if os.getenv("SONGCUT_REFINE_BOUNDARIES") == "1" and data.get("input") and Path(data["input"]).is_file():
+        refine_boundaries(segments, data["input"], probs, config.frame_rate, data["duration_s"])
     data.update(segments=segments, songcut_postprocess=profile)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
