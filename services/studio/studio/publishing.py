@@ -198,17 +198,12 @@ class Publishing:
         clip = next((c for c in project.clips if c.id == clip_id), None)
         if not clip or not project.has_video:
             raise ValueError("请选择包含视频的片段")
-        d = self._begin(project, clip)
-        result = self._view(d, project)
-
         def render(job):
             folder = self.folder / d["id"]
             try:
                 folder.mkdir(parents=True, exist_ok=True)
-                settings = clip.export_settings.model_copy(update=dict(video=True, audio=False, video_format="mp4",
-                                                                     video_codec="h264", filename_template="video"))
                 with TemporaryDirectory(dir=folder) as tmp:
-                    video, = self.media.render_selection(project, [clip], Path(tmp), settings, merge=False,
+                    video = self.media.review_video(project, clip, Path(tmp),
                                 on_progress=lambda value: self.runner.update_progress(job, value))
                     video.replace(folder / "video.mp4")
                 self._ready(d, folder / "video.mp4")
@@ -216,11 +211,15 @@ class Publishing:
                 self._finish(d, "failed", "成片准备失败，请检查视频、字幕设置和磁盘空间后重试")
                 raise
             return []
-        try:
-            self.runner.submit(project.id, "prepare", render, project.revision)
-        except Exception:
-            self._finish(d, "failed", "原录播仍有处理任务，请稍后重新准备成片")
-            raise
+        # Acquire a slot before changing the existing review snapshot.
+        with self.runner.reserve(project.id):
+            d = self._begin(project, clip)
+            result = self._view(d, project)
+            try:
+                self.runner.submit(project.id, "prepare", render, project.revision)
+            except Exception:
+                self._finish(d, "failed", "无法启动成片任务，请稍后重试")
+                raise
         return result
 
     def on_export(self, project: Project, clip: Clip, path: Path):

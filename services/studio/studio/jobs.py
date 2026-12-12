@@ -1,7 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
-from threading import Lock
+from contextlib import contextmanager
+from threading import RLock
 from .domain import Job
 from .store import Store, ConflictError
 
@@ -19,13 +20,19 @@ class JobRunner:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="songcut")
         self.active: set[str] = set()
         self._jobs: dict[str, Job] = {}
-        self.lock = Lock()
+        self.lock = RLock()
         store.recover()
 
-    def submit(self, project_id: str, kind: str, operation, input_revision: int | None = None, model_info: dict | None = None) -> Job:
+    @contextmanager
+    def reserve(self, project_id: str):
+        """Keep project availability stable through draft creation and enqueue."""
         with self.lock:
             if project_id in self.active:
                 raise ConflictError("这个项目已有任务在处理，请稍后再试")
+            yield
+
+    def submit(self, project_id: str, kind: str, operation, input_revision: int | None = None, model_info: dict | None = None) -> Job:
+        with self.reserve(project_id):
             job = Job(project_id=project_id, kind=kind, input_revision=input_revision, **(model_info or {}))
             self.store.save_job(job)
             self.active.add(project_id)

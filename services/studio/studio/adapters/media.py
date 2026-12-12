@@ -225,6 +225,29 @@ class FFmpegMedia:
     def render(self, project: Project, clip: Clip, output: Path) -> list[Path]:
         return self.render_selection(project, [clip], output, clip.export_settings, merge=False)
 
+    def review_video(self, project: Project, clip: Clip, output: Path,
+                     on_progress: Callable[[float], None] | None = None) -> Path:
+        """Use an edit list for a plain cut, re-encode when requested or timing is off."""
+        settings = clip.export_settings.model_copy(update=dict(video=True, audio=False, video_format="mp4",
+                                                               video_codec="h264", filename_template="video"))
+        target = output / "clip.mp4"
+        if (not clip.subtitle.enabled and settings == ExportSettings(audio=False, filename_template="video")
+                and Path(project.source_file).is_file()):
+            try:
+                length = clip.end_ms - clip.start_ms
+                self.run(["-ss", f"{clip.start_ms}ms", "-i", project.source_file, "-t", f"{length}ms",
+                          "-map", "0:V:0", "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart", str(target)])
+                streams = self._probe_data(target)["streams"]
+                if ([s.get("codec_name") for s in streams] == ["h264", "aac"] and
+                        all(abs(float(s.get("start_time", "0"))) <= .1 and
+                            abs(float(s["duration"]) * 1000 - length) <= 150 for s in streams)):
+                    return target
+            except (RuntimeError, ValueError, KeyError):
+                pass
+            target.unlink(missing_ok=True)
+        video, = self.render_selection(project, [clip], output, settings, merge=False, on_progress=on_progress)
+        return video
+
     def render_selection(self, project: Project, clips: list[Clip], output: Path, settings: ExportSettings,
                          *, merge: bool, on_progress: Callable[[float], None] | None = None) -> list[Path]:
         """Render a chronological selection, with one encoder pass per output group."""

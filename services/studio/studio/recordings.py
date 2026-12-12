@@ -295,18 +295,6 @@ class Recordings:
         if output.is_file():
             return output
         with TemporaryDirectory(dir=folder) as tmp:
-            target = Path(tmp) / "clip.mp4"
-            # MP4 edit lists retain decoder pre-roll. Verify accurate timing before accepting a remux.
-            try:
-                length = clip.end_ms - clip.start_ms
-                self.media.run(["-ss", f"{clip.start_ms}ms", "-i", project.source_file, "-t", f"{length}ms",
-                                "-map", "0:V:0", "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart", str(target)])
-                probe = self.media._probe_data(target)
-                if [s.get("codec_name") for s in probe["streams"]] != ["h264", "aac"] or any(
-                        abs(float(s.get("start_time", "0"))) > .1 or abs(float(s["duration"])*1000 - length) > 150
-                        for s in probe["streams"]):
-                    raise ValueError("需要精确转码")
-            except (RuntimeError, ValueError, KeyError):
-                target, = self.media.render_selection(project, [clip], Path(tmp), ExportSettings(audio=False), merge=False)
+            target = self.media.review_video(project, clip, Path(tmp))
             target.replace(output)
         return output

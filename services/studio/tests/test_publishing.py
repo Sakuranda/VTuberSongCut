@@ -300,3 +300,16 @@ def test_cover_generation_cannot_change_an_explicit_song_title(local):
         assert "人工标注的歌名" in d["title"] and "画面中标注的歌名" not in d["title"]
         local.generate.assert_called_once()
         local.submit.assert_not_called()
+
+
+def test_busy_project_does_not_clear_a_reviewed_export(local):
+    with local.open() as c:
+        d = export(c, local)
+        release = Event()
+        c.app.state.publishing.runner.submit("show", "preview", lambda _: release.wait(5) and [])
+        try:
+            assert c.post(PREPARE, json={"revision": 0}).status_code == 409
+            assert draft(c) == d
+            assert c.get(endpoint(d) + "/video").content == b"export"
+        finally:
+            release.set()
