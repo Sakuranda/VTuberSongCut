@@ -228,6 +228,10 @@ export interface Publishing {
   settings: PublishDefaults;
   items: Draft[];
 }
+export interface Suggestions {
+  items: { start_ms: number; end_ms: number; listen_ms: number }[];
+  message: string;
+}
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -495,6 +499,11 @@ export const api = {
       }),
     }),
   detect: (id: string) => post<Job>(`/projects/${id}/detect`),
+  suggestions: (id: string, signal?: AbortSignal) =>
+    request<Suggestions>(`/projects/${encodeURIComponent(id)}/suggestions`, {
+      method: "POST",
+      signal,
+    }),
   preview: (id: string, force = false) =>
     post<Job>(`/projects/${id}/preview${force ? "?force=true" : ""}`),
   exportSelection: (
