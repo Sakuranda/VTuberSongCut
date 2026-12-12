@@ -21,7 +21,7 @@ from .service import Studio
 from .adapters.autoslicer import AutoSlicerDetector
 from .adapters.media import FFmpegMedia
 from .adapters.waveform import waveform
-from .model_library import ModelLibrary, ModelInfo, MAX_MODEL_BYTES, checksum
+from .model_library import ModelLibrary, ModelInfo, MAX_MODEL_BYTES
 from .training import TrainingService, normalize_settings
 
 
@@ -60,6 +60,7 @@ class DatasetRevision(Record):
 class StartTraining(Record):
     revision: int
     settings: dict = {}
+    mode: Literal["full", "segments"] = "full"
 
 
 def create_app(settings: Settings | None = None):
@@ -295,7 +296,7 @@ def create_app(settings: Settings | None = None):
                 shutil.copyfileobj(file.file, output, length=1024*1024)
             duration, _ = media.probe(path)
             return dataset_view(training.add_sample(dataset_id, path, Path(file.filename).name, duration,
-                                                   checksum(path), expected_revision=revision))
+                                                   expected_revision=revision))
         except Exception:
             shutil.rmtree(folder)
             raise
@@ -355,7 +356,7 @@ def create_app(settings: Settings | None = None):
                 raise ConflictError("正在检测录播，请等待检测完成后再训练")
             settings = normalize_settings(body.settings)
             library.resolve_device(settings["device"])
-            return training.start(dataset_id, settings, body.revision)
+            return training.start(dataset_id, settings, body.revision, mode=body.mode)
 
     @app.get("/api/training/jobs")
     def training_jobs():

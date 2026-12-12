@@ -13,7 +13,7 @@ import pytest
 
 from studio.config import Settings
 from studio.store import Store, ConflictError
-from studio.training import TrainingService, frame_labels, normalize_settings, validate_regions, validate_training_dataset
+from studio.training import TrainingService, frame_labels, normalize_settings, plan_segments, validate_regions, validate_training_dataset
 
 
 @pytest.fixture
@@ -50,7 +50,9 @@ def wait_finished(service, ident, timeout=10):
 def test_reviewed_rest_and_other_singing_are_binary_negatives():
     sample = dict(duration_ms=1600, reviewed=True, regions=[
         {"start_ms": 0, "end_ms": 640, "label": "target"},
-        {"start_ms": 640, "end_ms": 960, "label": "other"}])
+        {"start_ms": 640, "end_ms": 960, "label": "other"},
+        {"start_ms": 960, "end_ms": 1280, "label": "speech"},
+        {"start_ms": 1280, "end_ms": 1600, "label": "background"}])
     assert frame_labels(sample, 5) == [1, 1, 0, 0, 0]
     sample["regions"] = [{"start_ms": 160, "end_ms": 480, "label": "target"}]
     assert frame_labels(sample, 5) == [1, 0, 0, 0, 0]
@@ -100,6 +102,70 @@ def test_validation_requires_both_splits_positives_negatives_and_no_leakage(trai
     dataset["samples"][1]["split"] = "train"
     with pytest.raises(ValueError, match="验证集"):
         validate_training_dataset(dataset)
+
+
+def test_segments_preserve_whole_frames_and_disjoint_splits():
+    samples = [
+        dict(id="unused", duration_ms=10000, regions=[]),
+        dict(id="a", duration_ms=10000, regions=[
+            dict(start_ms=1, end_ms=2001, label="target"),
+            dict(start_ms=2100, end_ms=4600, label="other"),
+            dict(start_ms=5100, end_ms=7100, label="speech")]),
+        dict(id="b", duration_ms=10000, regions=[
+            dict(start_ms=0, end_ms=6400, label="target"),
+            dict(start_ms=6500, end_ms=10000, label="background")]),
+    ]
+    plan = plan_segments({"samples": samples})
+    expected = {(s["id"], t, int(r["label"] == "target"))
+                for s in samples for r in s["regions"] for t in range(0, s["duration_ms"], 320)
+                if r["start_ms"] <= t and t + 320 <= r["end_ms"]}
+    seen = set()
+    for item in plan:
+        assert item["start_ms"] % 320 == 0
+        for i in range(item["frames"]):
+            frame = (item["sample_id"], item["start_ms"] + i * 320, item["target"])
+            assert frame not in seen
+            seen.add(frame)
+    assert seen == expected
+    for target in (0, 1):
+        count = sum(row[2] == target for row in expected)
+        validation = sum(item["frames"] for item in plan if item["target"] == target and item["split"] == "validation")
+        assert validation == round(count / 5)
+
+
+@pytest.mark.parametrize("negative", ["speech", "background", "other"])
+def test_segments_allow_single_unreviewed_recording_and_require_explicit_negatives(training, tmp_path, monkeypatch, negative):
+    monkeypatch.setattr(training.pool, "submit", lambda *_: None)
+    source = tmp_path / "one.wav"
+    source.write_bytes(b"single source")
+    dataset = training.create_dataset("选段", "主播")
+    ident = dataset["id"]
+    dataset = training.add_sample(ident, source, source.name, 5000)
+    sample_id = dataset["samples"][0]["id"]
+    target = dict(start_ms=0, end_ms=2000, label="target")
+    with pytest.raises(ValueError, match="模式|选择"):
+        training.start(ident, mode="invalid")
+    training.update_sample(ident, sample_id, dict(regions=[target]))
+    with pytest.raises(ValueError, match="非目标"):
+        training.start(ident, mode="segments")
+    rest = dict(start_ms=3000, end_ms=4999, label=negative)
+    training.update_sample(ident, sample_id, dict(regions=[target, rest]))
+    with pytest.raises(ValueError, match="至少 2 秒"):
+        training.start(ident, mode="segments")
+    rest["end_ms"] = 5000
+    dataset = training.update_sample(ident, sample_id, dict(regions=[target, rest]))
+    with pytest.raises(ValueError, match="确认"):
+        training.start(ident)
+    with pytest.raises(ConflictError):
+        training.start(ident, expected_revision=dataset["revision"] - 1, mode="segments")
+    job = training.start(ident, mode="segments")
+    assert job["mode"] == "segments"
+    snapshot = json.loads((Path(job["directory"]) / "snapshot.json").read_text(encoding="utf-8"))
+    assert not snapshot["dataset"]["samples"][0]["reviewed"]
+    assert snapshot["mode"] == "segments"
+    train_frames = sum(item["frames"] for item in snapshot["segments"] if item["split"] == "train")
+    assert job["settings"]["window_s"] == train_frames * .32
+    assert training.cancel(job["id"])["status"] == "cancelled"
 
 
 def test_start_uses_immutable_snapshot_and_cancelled_queue_never_trains(training, tmp_path, monkeypatch):

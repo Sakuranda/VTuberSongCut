@@ -58,7 +58,7 @@ export interface ModelCatalog {
 export interface TrainingRegion {
   start_ms: number;
   end_ms: number;
-  label: "target" | "other";
+  label: "target" | "other" | "speech" | "background";
 }
 export interface TrainingSample {
   id: string;
@@ -88,6 +88,7 @@ export interface TrainingSettings {
   warmup: number;
 }
 export interface TrainingJob {
+  mode?: "full" | "segments";
   id: string;
   dataset_id: string;
   dataset_revision: number;
@@ -319,11 +320,19 @@ export const api = {
     ),
   trainingMedia: (dataset: string, sample: string) =>
     `/api/training/datasets/${dataset}/samples/${sample}/media`,
+  trainingWaveform: (dataset: string, sample: string) =>
+    `/api/training/datasets/${dataset}/samples/${sample}/waveform`,
+  waveform: (id: string) => `/api/projects/${id}/waveform`,
   trainingPreview: (dataset: string, sample: string) =>
     post<Job>(`/training/datasets/${dataset}/samples/${sample}/preview`),
-  startTraining: (dataset: TrainingDataset, settings: TrainingSettings) =>
+  startTraining: (
+    dataset: TrainingDataset,
+    settings: TrainingSettings,
+    mode: "full" | "segments" = "full",
+  ) =>
     post<TrainingJob>(`/training/datasets/${dataset.id}/train`, {
       revision: dataset.revision,
+      mode,
       settings,
     }),
   trainingJobs: (signal?: AbortSignal) =>

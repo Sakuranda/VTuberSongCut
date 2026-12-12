@@ -20,33 +20,91 @@ def atomic_json(path, value):
     temporary.replace(path)
 
 
-def main(snapshot_path):
-    snapshot_path = Path(snapshot_path).resolve()
-    directory = snapshot_path.parent
-    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
-    upstream = Path(snapshot["upstream"])
-    if not (upstream / "src/train.py").is_file():
-        raise RuntimeError("找不到原版训练入口，请先完成 AutoSlicer 安装")
-    sys.path.insert(0, str(upstream / "src"))
-    import numpy as np
+def verify_source(sample):
+    source = Path(sample["path"])
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != sample["sha256"]:
+        raise RuntimeError(f"素材已变化，请重新上传并复核：{sample['name']}")
+    return source
+
+
+def segment_features(sample, start_ms, frames, frontend):
+    """Seek before decode and compute log-mel independently across split boundaries."""
     import torch
+    cfg = frontend.cfg
+    output_ms = int(1000 / cfg.output_frame_rate)
+    command = [os.environ.get("AUTOSLICER_FFMPEG") or "ffmpeg", "-nostdin", "-v", "error",
+               "-ss", f"{start_ms}ms", "-i", sample["path"], "-t", f"{frames * output_ms}ms",
+               "-map", "0:a:0", "-ac", "1", "-ar", str(cfg.sample_rate), "-f", "f32le", "-"]
+    audio = subprocess.run(command, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    location = f"「{sample['name']}」从 {start_ms / 1000:g} 秒开始的选段"
+    if audio.returncode:
+        raise RuntimeError(f"{location}无法读取音轨：" + audio.stderr.decode("utf-8", "replace")[-500:])
+    steps = frames * cfg.time_pool
+    # STFT centers are one hop apart, with reflection padding at both ends.
+    if len(audio.stdout) < (steps - 1) * cfg.hop_length * 4:
+        raise RuntimeError(f"{location}音轨长度不足，请缩短标注后重试")
+    waveform = torch.frombuffer(bytearray(audio.stdout), dtype=torch.float32)
+    mel = frontend(waveform)[0, :, :steps].to(torch.float16)
+    if not torch.isfinite(mel).all():
+        raise RuntimeError(f"{location}音频特征无效")
+    return mel.numpy()
+
+
+def prepare_segments(directory, samples, plan):
+    import numpy as np
+    from features import LogMel
+    frontend = LogMel()
+    cfg = frontend.cfg
+    by_id = {sample["id"]: sample for sample in samples}
+    verified = set()
+    manifests = {}
+    total = sum(item["frames"] for item in plan)
+    done = 0
+    for split in ("train", "validation"):
+        items = [item for item in plan if item["split"] == split]
+        count = sum(item["frames"] for item in items)
+        mel_path = directory / "features" / f"{split}.mel.npy"
+        label_path = directory / "features" / f"{split}.labels.npy"
+        mel = np.lib.format.open_memmap(mel_path, mode="w+", dtype=np.float16, shape=(cfg.n_mels, count * cfg.time_pool))
+        labels = np.empty(count, dtype=np.float32)
+        offset = 0
+        for item in items:
+            sample = by_id[item["sample_id"]]
+            if sample["id"] not in verified:
+                atomic_json(directory / "progress.json", dict(stage="preparing", message=f"校验录播：{sample['name']}",
+                                                              progress=.2 * done / total))
+                verify_source(sample)
+                verified.add(sample["id"])
+            # Cap raw audio and STFT working memory even for a very long selection.
+            chunk = int(64 * cfg.output_frame_rate)
+            for first in range(0, item["frames"], chunk):
+                start_ms = item["start_ms"] + first * int(1000 / cfg.output_frame_rate)
+                frames = min(chunk, item["frames"] - first)
+                atomic_json(directory / "progress.json", dict(stage="preparing", message=f"提取选段特征：{sample['name']}",
+                                                              progress=.2 * done / total))
+                mel[:, offset * cfg.time_pool:(offset + frames) * cfg.time_pool] = segment_features(
+                    sample, start_ms, frames, frontend)
+                labels[offset:offset + frames] = item["target"]
+                offset += frames
+                done += frames
+        mel.flush()
+        np.save(label_path, labels)
+        manifests[split] = [dict(mel=str(mel_path), label=str(label_path), vod=split)]
+    return manifests
+
+
+def prepare_full(directory, samples):
+    import numpy as np
     from features import extract_logmel_file
-    # A modest thread count avoids oversubscription during local CPU training.
-    torch.set_num_threads(min(4, os.cpu_count() or 1))
-    config, dataset = snapshot["settings"], snapshot["dataset"]
     manifests = {"train": [], "validation": []}
     cache = directory / "features"
-    cache.mkdir(exist_ok=True)
-    samples = dataset["samples"]
     for index, sample in enumerate(samples):
         atomic_json(directory / "progress.json", dict(stage="preparing", message=f"提取特征 {index + 1}/{len(samples)}：{sample['name']}", progress=.2 * index / len(samples)))
-        source = Path(sample["path"])
-        digest = hashlib.sha256()
-        with source.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != sample["sha256"]:
-            raise RuntimeError(f"素材已变化，请重新上传并复核：{sample['name']}")
+        source = verify_source(sample)
         if not sample["reviewed"]:
             raise RuntimeError("训练快照含未复核素材")
         # CPU features are reproducible across CPU/MPS/CUDA training devices.
@@ -67,6 +125,28 @@ def main(snapshot_path):
         np.save(mel_path, mel)
         np.save(label_path, labels)
         manifests[sample["split"]].append(dict(mel=str(mel_path), label=str(label_path), vod=sample["id"]))
+    return manifests
+
+
+def main(snapshot_path):
+    snapshot_path = Path(snapshot_path).resolve()
+    directory = snapshot_path.parent
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    upstream = Path(snapshot["upstream"])
+    if not (upstream / "src/train.py").is_file():
+        raise RuntimeError("找不到原版训练入口，请先完成 AutoSlicer 安装")
+    sys.path.insert(0, str(upstream / "src"))
+    import numpy as np
+    import torch
+    # A modest thread count avoids oversubscription during local CPU training.
+    torch.set_num_threads(min(4, os.cpu_count() or 1))
+    config, dataset = snapshot["settings"], snapshot["dataset"]
+    (directory / "features").mkdir(exist_ok=True)
+    samples = dataset["samples"]
+    if snapshot.get("mode", "full") == "segments":
+        manifests = prepare_segments(directory, samples, snapshot["segments"])
+    else:
+        manifests = prepare_full(directory, samples)
     for split, items in manifests.items():
         all_labels = np.concatenate([np.load(item["label"]) for item in items])
         if not (np.any(all_labels == 1) and np.any(all_labels == 0)):

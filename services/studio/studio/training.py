@@ -20,6 +20,7 @@ from .store import ConflictError
 from .runtime import worker_command
 
 OUT_FPS = 3.125
+FRAME_MS = int(1000 / OUT_FPS)
 SCOPE = "target-vs-rest"
 DEFAULT_SETTINGS = {"device": "auto", "steps": 2000, "batch_size": 2, "num_workers": 0,
                     "window_s": 32.0, "val_every": 100, "lr": 0.0003, "seed": 42, "warmup": 100}
@@ -47,8 +48,8 @@ def validate_regions(regions, duration_ms):
         start, end, label = region.get("start_ms"), region.get("end_ms"), region.get("label")
         if type(start) is not int or type(end) is not int or not 0 <= start < end <= duration_ms:
             raise ValueError("标注起止时间必须位于素材范围内，且结束晚于开始")
-        if label not in ("target", "other"):
-            raise ValueError("标注类型必须是目标演唱或其他人演唱")
+        if label not in ("target", "other", "speech", "background"):
+            raise ValueError("请选择主播演唱、其他人演唱、说话或背景声")
         result.append({"start_ms": start, "end_ms": end, "label": label})
     result.sort(key=lambda region: (region["start_ms"], region["end_ms"]))
     if any(left["end_ms"] > right["start_ms"] for left, right in zip(result, result[1:])):
@@ -89,6 +90,40 @@ def validate_training_dataset(dataset):
         labels = [label for sample in selected for label in frame_labels(sample, int(sample["duration_ms"] * OUT_FPS / 1000))]
         if 1.0 not in labels or 0.0 not in labels:
             raise ValueError(f"{title}必须同时包含目标演唱和非目标演唱（标注至少覆盖一个 0.32 秒帧）")
+
+
+def plan_segments(dataset):
+    """Keep whole source frames only, reserving the last fifth of each binary class.
+
+    One cut per class preserves longer uninterrupted examples when possible.
+    Gaps, unlabelled files and partial edge frames are never added to either split.
+    """
+    regions = []
+    counts = [0, 0]
+    for sample in dataset["samples"]:
+        for region in validate_regions(sample["regions"], sample["duration_ms"]):
+            start, end = region["start_ms"], region["end_ms"]
+            if end - start < 2000:
+                raise ValueError(f"选段训练每段至少 2 秒，请延长或删除「{sample['name']}」中从 {start / 1000:g} 秒开始的标注")
+            first = (start + FRAME_MS - 1) // FRAME_MS
+            frames = end // FRAME_MS - first
+            target = int(region["label"] == "target")
+            regions.append((sample["id"], first, frames, target))
+            counts[target] += frames
+    if not all(counts):
+        raise ValueError("请至少标一段主播演唱和一段非目标声音（说话、背景声或其他人演唱），每段至少 2 秒")
+
+    remaining = [n - round(n / 5) for n in counts]
+    plan = []
+    for sample_id, first, frames, target in regions:
+        train = min(frames, remaining[target])
+        remaining[target] -= train
+        for split, size in (("train", train), ("validation", frames - train)):
+            if size:
+                plan.append(dict(sample_id=sample_id, start_ms=first * FRAME_MS, frames=size,
+                                 target=target, split=split))
+                first += size
+    return plan
 
 
 def normalize_settings(settings):
@@ -226,7 +261,7 @@ class TrainingService:
             raise KeyError(ident)
         return json.loads(row[0])
 
-    def start(self, dataset_id, settings=None, expected_revision=None):
+    def start(self, dataset_id, settings=None, expected_revision=None, *, mode="full"):
         with self.lock:
             if self.closed:
                 raise ConflictError("训练服务正在关闭")
@@ -235,17 +270,28 @@ class TrainingService:
             dataset = self.get_dataset(dataset_id)
             if expected_revision is not None and dataset["revision"] != expected_revision:
                 raise ConflictError("数据集已更新，请重新载入后再开始训练")
-            validate_training_dataset(dataset)
             values = normalize_settings(settings or {})
+            if mode == "full":
+                validate_training_dataset(dataset)
+                segments = None
+                reason = "完整复核：主播演唱为正例，其余为负例，使用独立录播验证"
+            elif mode == "segments":
+                segments = plan_segments(dataset)
+                # Short clips would otherwise be padded with negative silence by VODWindows.
+                train_frames = sum(item["frames"] for item in segments if item["split"] == "train")
+                values["window_s"] = min(values["window_s"], train_frames / OUT_FPS)
+                reason = "选段训练：只使用已标片段，主播演唱为正例，其余为负例，各留约 20% 作同批验证"
+            else:
+                raise ValueError("请选择选段训练或完整复核训练")
             ident = uuid4().hex
             directory = self.root / "jobs" / ident
             directory.mkdir(parents=True)
             snapshot = dict(dataset=dataset, settings=values, upstream=str(self.settings.upstream.resolve()),
-                            job_id=ident, scope=SCOPE, scope_reason="二分类：目标演唱为 1，其他人演唱及已复核的其余区间为 0；与原版二分类验证一致")
+                            job_id=ident, mode=mode, segments=segments, scope=SCOPE, scope_reason=reason)
             (directory / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
             job = dict(id=ident, dataset_id=dataset_id, dataset_revision=dataset["revision"], status="queued", stage="queued",
                        message="等待准备训练数据", progress=0.0, step=0, total_steps=values["steps"], settings=values,
-                       history=[], log_tail="", checkpoint_path=None, model=None, error=None, scope=SCOPE,
+                       history=[], log_tail="", checkpoint_path=None, model=None, error=None, scope=SCOPE, mode=mode,
                        created_at=now(), updated_at=now(), directory=str(directory), pid=None)
             self._save_job(job)
             self.pool.submit(self._run, ident)
@@ -301,7 +347,7 @@ class TrainingService:
                 # Desktop installs carry a bundled FFmpeg, even when absent from PATH.
                 try:
                     import imageio_ffmpeg
-                    environment.setdefault("AUTOSLICER_FFMPEG", imageio_ffmpeg.get_ffmpeg_exe())
+                    environment.setdefault("AUTOSLICER_FFMPEG", environment.get("SONGCUT_FFMPEG") or imageio_ffmpeg.get_ffmpeg_exe())
                 except ImportError:
                     pass
                 options = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
@@ -331,7 +377,7 @@ class TrainingService:
                     snapshot = json.loads((directory / "snapshot.json").read_text(encoding="utf-8"))
                     metadata = dict(target_name=snapshot["dataset"]["target_name"], dataset_id=job["dataset_id"],
                                     revision=job["dataset_revision"], job_id=ident, metrics=result["metrics"],
-                                    scope=SCOPE, classes=1, settings=job["settings"])
+                                    scope=SCOPE, classes=1, mode=job["mode"], settings=job["settings"])
                     if self.register_model:
                         model = self.register_model(checkpoint, metadata)
                         job["model"] = model.model_dump() if hasattr(model, "model_dump") else model

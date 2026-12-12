@@ -1955,6 +1955,15 @@
             "type": "object",
             "title": "Settings",
             "default": {}
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "full",
+              "segments"
+            ],
+            "title": "Mode",
+            "default": "full"
           }
         },
         "additionalProperties": false,
