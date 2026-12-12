@@ -89,9 +89,7 @@ export function deviceLink(value: string) {
       !url.port &&
       !url.username &&
       !url.password &&
-      ["auth.openai.com", "openai.com", "platform.openai.com"].includes(
-        url.hostname,
-      )
+      ["auth.openai.com", "chatgpt.com"].includes(url.hostname)
     )
       return url.href;
   } catch {

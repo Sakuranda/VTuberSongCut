@@ -115,7 +115,7 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
             </>
           ) : (
             <button
-              disabled={!!busy || !codex?.installed}
+              disabled={!!busy || !codex?.installed || codex.connected}
               onClick={() =>
                 void connect("start", () => api.codexLogin("start"))
               }
@@ -123,7 +123,7 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
               {busy === "start"
                 ? "请求设备码…"
                 : codex?.connected
-                  ? "重新登录 Codex"
+                  ? "已登录 Codex"
                   : "登录 Codex"}
             </button>
           )}

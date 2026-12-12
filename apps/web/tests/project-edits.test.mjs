@@ -287,6 +287,8 @@ test("review handles local scheduling and labels without duplicates", () => {
 test("device login links must be public OpenAI HTTPS addresses", () => {
   const url = "https://auth.openai.com/codex/device";
   assert.equal(deviceLink(url), url);
+  const alt = "https://chatgpt.com/codex/device";
+  assert.equal(deviceLink(alt), alt);
   for (const bad of [
     "",
     "http://auth.openai.com",

@@ -35,6 +35,15 @@ function CommonFields({
   defaults?: boolean;
 }) {
   const [copy, setCopy] = useState(values.copyright);
+  const [tags, setTags] = useState(values.tags.join("，"));
+  const selected = splitTags(tags);
+  const suggestions = [
+    ...new Set([
+      ...values.tags,
+      ...data.settings.tags,
+      ...data.items.slice(0, 20).flatMap((d) => d.tags),
+    ]),
+  ].slice(0, 10);
   return (
     <>
       <div className="field-row">
@@ -91,14 +100,38 @@ function CommonFields({
           />
         </label>
       )}
-      <label className="field">
-        标签
-        <input
-          name="tags"
-          defaultValue={values.tags.join("，")}
-          placeholder="用逗号分隔多个标签"
-        />
-      </label>
+      <div>
+        <label className="field">
+          标签
+          <input
+            name="tags"
+            value={tags}
+            onChange={(e) => setTags(e.target.value)}
+            placeholder="用逗号分隔多个标签"
+          />
+        </label>
+        {suggestions.length > 0 && (
+          <div className="tag-options" role="group" aria-label="常用标签">
+            {suggestions.map((tag) => (
+              <label key={tag}>
+                <input
+                  type="checkbox"
+                  checked={selected.includes(tag)}
+                  onChange={(e) =>
+                    setTags(
+                      (e.target.checked
+                        ? [...selected, tag]
+                        : selected.filter((t) => t !== tag)
+                      ).join("，"),
+                    )
+                  }
+                />
+                {tag}
+              </label>
+            ))}
+          </div>
+        )}
+      </div>
       <label className="field">
         简介
         <textarea
@@ -331,7 +364,7 @@ export function DraftReview({
     !!clip &&
     !readOnly &&
     (stale || !draft.has_video || draft.status === "failed");
-  const canCover = !readOnly && draft.has_video && !stale;
+  const canCover = !!clip && !readOnly && draft.has_video && !stale;
   return (
     <Modal title="复核投稿" onClose={close}>
       <div className="dialog-body publish-review">
@@ -373,6 +406,12 @@ export function DraftReview({
               </button>
             )}
           </div>
+          {!finalDraft(draft) && (
+            <p className="hint">
+              保留专门演唱和跟唱翻唱的片段。遇到游戏时随口哼唱，可返回剪辑台按
+              Delete 移除。
+            </p>
+          )}
           <h3>投稿封面</h3>
           {draft.has_cover ? (
             <a

@@ -267,7 +267,7 @@
 .publish-media .section-head a {
   font-size: 13px;
 }
-.publish-media .nas-actions + h3 {
+.publish-media h3:not(.section-head h3) {
   margin-top: 6px;
 }
 .publish-fields {
@@ -435,4 +435,34 @@
   gap: 6px;
   font-size: 13px;
   font-weight: 550;
+}
+
+.tag-options {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.tag-options label {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #f3f6fa;
+  color: var(--muted);
+  font-size: 12px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.tag-options label:has(:checked) {
+  color: var(--accent);
+  background: var(--soft);
+}
+.tag-options input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  flex: none;
 }
