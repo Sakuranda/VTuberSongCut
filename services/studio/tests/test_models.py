@@ -1,10 +1,13 @@
+import json
 from pathlib import Path
+import shutil
 import pytest
 from fastapi.testclient import TestClient
 from studio.api import create_app
 from studio.config import Settings
 from studio.store import Store
 from studio.model_library import ModelLibrary, checksum
+from studio.model_probe import validate_postprocess
 
 
 @pytest.fixture
@@ -15,8 +18,11 @@ def setup(tmp_path, monkeypatch):
     def probe(self, checkpoint=None):
         if checkpoint and checkpoint.read_bytes() == b"invalid":
             raise ValueError("模型校验失败")
-        return {"architecture": "crnn", "classes": 1, "devices": [{"id": "auto", "available": True, "label": "自动"},
-                 {"id": "cpu", "available": True, "label": "CPU"}], "automatic_device": "cpu"}
+        result = {"architecture": "crnn", "classes": 1, "devices": [{"id": "auto", "available": True, "label": "自动"},
+                  {"id": "cpu", "available": True, "label": "CPU"}], "automatic_device": "cpu"}
+        if checkpoint and checkpoint.read_bytes() == b"model two":
+            result["songcut_postprocess"] = {"merge_gap_s": 12, "max_gap_s": 12}
+        return result
     monkeypatch.setattr(ModelLibrary, "probe", probe)
     return config
 
@@ -63,7 +69,7 @@ def test_selection_is_explicit_and_project_scoped(setup, monkeypatch):
     monkeypatch.setattr(FFmpegMedia, "probe", lambda *args: (60_000, True))
     monkeypatch.setattr(FFmpegMedia, "source_fps", lambda *args: 25)
     calls = []
-    monkeypatch.setattr(AutoSlicerDetector, "detect", lambda self, *args: calls.append((self.checkpoint, self.device)) or [])
+    monkeypatch.setattr(AutoSlicerDetector, "detect", lambda self, *args: calls.append(self) or [])
     app = create_app(setup)
     with TestClient(app) as client:
         auth = {"X-Studio-Token": client.get("/api/session").json()["token"]}
@@ -81,7 +87,51 @@ def test_selection_is_explicit_and_project_scoped(setup, monkeypatch):
         assert job['model_id'] == second['id'] and job['model_name'] == '主播乙'
         assert job['model_sha256'] == second['sha256'] and job['device'] == 'cpu'
         assert client.get('/api/models/' + model['id'] + '/download').content == b'model one'
-    assert len(calls) == 1 and calls[0][0].name == second['sha256'] + '.pt'
+    assert len(calls) == 1 and calls[0].checkpoint.name == second['sha256'] + '.pt'
+    assert model["metadata"] == {}
+    assert calls[0].postprocess == second["metadata"]["songcut_postprocess"] == {"merge_gap_s": 12, "max_gap_s": 12}
+
+
+@pytest.mark.parametrize("profile", [
+    None, [], {"frame_rate": 4}, {"on_threshold": 1.1}, {"off_threshold": .75},
+    {"median_s": float("nan")}, {"min_song_s": float("inf")}, {"merge_gap_s": -1},
+    {"pad_after_s": "5"}, {"max_gap_s": True}, {"pad_before_s": 100000},
+])
+def test_invalid_cut_profile_is_rejected(profile):
+    with pytest.raises(ValueError, match="切歌"):
+        validate_postprocess(profile)
+
+
+def test_resegment_uses_upstream_and_shares_overlapping_padding(setup, tmp_path):
+    from studio.adapters.autoslicer import AutoSlicerDetector
+    pytest.importorskip("numpy")
+    pytest.importorskip("scipy.ndimage")
+    upstream = Path(__file__).resolve().parents[3] / "upstream/AutoSlicer-v2/src/postprocess.py"
+    if not upstream.is_file():
+        pytest.skip("original AutoSlicer is not installed")
+    shutil.copyfile(upstream, setup.upstream / "src/postprocess.py")
+    (setup.upstream / "src/infer.py").write_text("""
+import json, sys
+import numpy as np
+from pathlib import Path
+from postprocess import probs_to_segments
+out = Path(sys.argv[sys.argv.index('--out-dir') + 1])
+probs = np.r_[np.ones(200), np.zeros(25), np.ones(200)]
+np.save(out / 'vod.probs.npy', probs)
+data = dict(duration_s=136, segments=probs_to_segments(probs, total_duration_s=136))
+(out / 'vod.segments.json').write_text(json.dumps(data))
+""", encoding="utf-8")
+    setup.checkpoint.write_bytes(b"stub")
+    detector = AutoSlicerDetector(setup.upstream, setup.checkpoint)
+    source, output = tmp_path / "vod.wav", tmp_path / "output"
+    assert len(detector.detect(source, output, 136000)) == 1
+    detector.postprocess = {"merge_gap_s": 6, "max_gap_s": 6}
+    left, right = detector.detect(source, output, 136000)
+    assert left.start_ms == 0 and right.end_ms == 136000
+    assert left.end_ms == right.start_ms == 68000
+    data = json.loads((output / "vod.segments.json").read_text(encoding="utf-8"))
+    assert data["songcut_postprocess"] == detector.postprocess
+    assert data["segments"][1]["cut_start"] == 68
 
 
 def test_training_http_rejects_duplicates_stale_annotation_and_unreviewed_start(setup, monkeypatch):

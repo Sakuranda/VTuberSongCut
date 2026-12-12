@@ -1,16 +1,59 @@
-"""Isolated model-environment probe. Never enable unrestricted checkpoint loading."""
+"""Isolated model checks and segmentation. Never enable unrestricted checkpoint loading."""
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
+
+
+def validate_postprocess(profile):
+    """Accept only numeric overrides, keeping the checkpoint's frame grid fixed."""
+    limits = {"on_threshold": 1, "off_threshold": 1, "median_s": 60,
+              "min_blip_s": 600, "max_gap_s": 600, "merge_gap_s": 600,
+              "min_song_s": 600, "pad_before_s": 600, "pad_after_s": 600}
+    if not isinstance(profile, dict) or profile.keys() - limits.keys():
+        raise ValueError("模型含不支持的切歌参数")
+    for key, value in profile.items():
+        if type(value) not in (int, float) or not 0 <= value <= limits[key] or not math.isfinite(value):
+            raise ValueError(f"切歌参数 {key} 必须是 0 到 {limits[key]} 之间的数值")
+    if profile.get("off_threshold", .4) > profile.get("on_threshold", .6):
+        raise ValueError("切歌结束阈值不能高于开始阈值")
+    return profile
+
+
+def resegment(prefix, profile):
+    """Use the installed AutoSlicer algorithm without running the neural net twice."""
+    import numpy as np
+    from postprocess import PostProcessConfig, probs_to_segments
+
+    path = Path(prefix + ".segments.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    probs = np.load(prefix + ".probs.npy", allow_pickle=False)
+    if probs.ndim != 1 or not len(probs) or not np.isfinite(probs).all():
+        raise ValueError("演唱概率无效，无法切歌")
+    config = PostProcessConfig(**validate_postprocess(profile))
+    segments = probs_to_segments(probs, config, total_duration_s=data["duration_s"])
+    for left, right in zip(segments, segments[1:]):
+        if left["cut_end"] > right["cut_start"]:
+            # Share only the overlapping padding. Keep both vocal cores intact.
+            middle = round((left["end"] + right["start"]) / 2, 2)
+            boundary = min(left["cut_end"], max(right["cut_start"], middle))
+            left["cut_end"] = right["cut_start"] = boundary
+    data.update(segments=segments, songcut_postprocess=profile)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repository", required=True)
     parser.add_argument("--checkpoint")
+    parser.add_argument("--resegment", nargs=2, metavar=("OUTPUT_PREFIX", "PROFILE_JSON"))
     args = parser.parse_args()
     sys.path.insert(0, str(Path(args.repository) / "src"))
+    if args.resegment:
+        prefix, profile = args.resegment
+        resegment(prefix, json.loads(profile))
+        return
     import torch
     from devices import resolve_device
     from models import build_model
@@ -24,6 +67,8 @@ def main():
         checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         if not isinstance(checkpoint, dict) or not isinstance(checkpoint.get("args"), dict):
             raise ValueError("需要包含 args 和 model 的 AutoSlicer 训练检查点")
+        if "songcut_postprocess" in checkpoint:
+            result["songcut_postprocess"] = validate_postprocess(checkpoint["songcut_postprocess"])
         config = checkpoint["args"]
         architecture = config.get("model")
         if architecture not in {"crnn", "tcn"} or config.get("input_type", "mel") != "mel":

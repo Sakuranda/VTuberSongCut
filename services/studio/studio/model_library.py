@@ -147,12 +147,20 @@ class ModelLibrary:
             with self.store.connect() as db:
                 existing = db.execute("SELECT path, info FROM models WHERE id=?", (sha,)).fetchone()
             if existing and Path(existing[0]).is_file() and checksum(Path(existing[0])) == sha:
-                return ModelInfo.model_validate_json(existing[1])
-            staging.replace(destination)
-            info = ModelInfo(id=sha, name=name.strip()[:100] or path.stem, filename=path.name,
-                             sha256=sha, size_bytes=destination.stat().st_size,
-                             architecture=details["architecture"], classes=details["classes"], origin=origin,
-                             metadata=metadata or {})
+                info = ModelInfo.model_validate_json(existing[1])
+                if info.metadata.get("songcut_postprocess") == details.get("songcut_postprocess"):
+                    return info
+                # Reimport can recover a profile missed by an earlier app version.
+                destination = Path(existing[0])
+            else:
+                staging.replace(destination)
+                info = ModelInfo(id=sha, name=name.strip()[:100] or path.stem, filename=path.name,
+                                 sha256=sha, size_bytes=destination.stat().st_size,
+                                 architecture=details["architecture"], classes=details["classes"], origin=origin,
+                                 metadata=metadata or {})
+            info.metadata.pop("songcut_postprocess", None)
+            if "songcut_postprocess" in details:
+                info.metadata["songcut_postprocess"] = details["songcut_postprocess"]
             with self.store.connect() as db:
                 db.execute("INSERT INTO models VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path, info=excluded.info",
                            (sha, str(destination), info.model_dump_json()))

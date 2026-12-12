@@ -7,10 +7,12 @@ from ..runtime import worker_command
 
 
 class AutoSlicerDetector:
-    def __init__(self, repository: Path, checkpoint: Path, device: str = "auto", python: str | None = None, ffmpeg: str = "ffmpeg"):
+    def __init__(self, repository: Path, checkpoint: Path, device: str = "auto", python: str | None = None,
+                 ffmpeg: str = "ffmpeg", *, postprocess: dict | None = None):
         self.repository, self.checkpoint, self.device = repository, checkpoint, device
         self.python = python
         self.ffmpeg = ffmpeg
+        self.postprocess = postprocess
 
     def detect(self, source: Path, output: Path, duration_ms: int) -> list[Clip]:
         if not (self.repository / "src/infer.py").is_file():
@@ -24,10 +26,16 @@ class AutoSlicerDetector:
         environment = os.environ.copy()
         environment["AUTOSLICER_FFMPEG"] = self.ffmpeg
         environment["PYTHONUTF8"] = "1"
+        commands = [(command, "检测")]
+        if self.postprocess:
+            args = ["--resegment", str(output / source.stem), json.dumps(self.postprocess, allow_nan=False)]
+            commands.append((worker_command("probe", args, repository=self.repository, python=self.python), "切歌"))
         with (output / "detector.log").open("w", encoding="utf-8") as log:
-            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=6*3600, env=environment, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-        if result.returncode:
-            raise RuntimeError("检测失败，请查看任务目录中的 detector.log")
+            for command, stage in commands:
+                result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=6*3600, env=environment,
+                                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                if result.returncode:
+                    raise RuntimeError(f"{stage}失败，请查看任务目录中的 detector.log")
         data = json.loads((output / f"{source.stem}.segments.json").read_text(encoding="utf-8"))
         clips = []
         for segment in data["segments"]:

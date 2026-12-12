@@ -190,7 +190,8 @@ def create_app(settings: Settings | None = None):
                 raise ConflictError("模型正在训练，请等待完成或取消训练后再检测")
             info, checkpoint = library.resolve(project.detector_model_id)
             device = library.resolve_device(project.detector_device)
-            detector = AutoSlicerDetector(config.upstream, checkpoint, device, config.model_python, media.ffmpeg)
+            detector = AutoSlicerDetector(config.upstream, checkpoint, device, config.model_python, media.ffmpeg,
+                                          postprocess=info.metadata.get("songcut_postprocess"))
             return studio.detect(ident, detector, {"model_id": info.id, "model_name": info.name,
                                                    "model_sha256": info.sha256, "device": device})
 
