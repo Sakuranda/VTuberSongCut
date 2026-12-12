@@ -1,5 +1,30 @@
 import type { Clip, ExportSettings, ModelCatalog, Project } from "./api";
 
+// randomUUID is unavailable over a LAN HTTP connection. getRandomValues also
+// works on a self-hosted workbench without HTTPS.
+export function newClipId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+export function trimShortcut(
+  key: string,
+  shift: boolean,
+  clip: Pick<Clip, "start_ms" | "end_ms">,
+  duration: number,
+) {
+  if (!["a", "s", "d", "f"].includes(key)) return null;
+  const edge = key === "a" || key === "s" ? "start_ms" : "end_ms";
+  const delta = (key === "a" || key === "d" ? -1 : 1) * (shift ? 5000 : 1000);
+  const min = edge === "start_ms" ? 0 : clip.start_ms + 1;
+  const max = edge === "start_ms" ? clip.end_ms - 1 : duration;
+  return {
+    edge,
+    at: Math.max(min, Math.min(max, clip[edge] + delta)),
+  } as const;
+}
+
 export function modelForUpload(
   preferred: string | null,
   previous: Project | null,

@@ -174,3 +174,24 @@ test("selected render uses the saved project revision, selected clip IDs and out
     globalThis.fetch = old;
   }
 });
+
+test("clip IDs work on LAN without crypto.randomUUID", async () => {
+  const { newClipId } = await sourceModule("../src/editing.ts");
+  const ids = new Set(Array.from({ length: 64 }, newClipId));
+  assert.equal(ids.size, 64);
+  for (const id of ids) assert.match(id, /^[\da-f]{32}$/);
+});
+test("trim shortcuts clamp each edge without crossing or leaving the recording", async () => {
+  const { trimShortcut } = await sourceModule("../src/editing.ts");
+  const run = (key, shift = false) =>
+    trimShortcut(key, shift, { start_ms: 2000, end_ms: 4500 }, 6000);
+  assert.deepEqual(run("a"), { edge: "start_ms", at: 1000 });
+  assert.deepEqual(run("s"), { edge: "start_ms", at: 3000 });
+  assert.deepEqual(run("d"), { edge: "end_ms", at: 3500 });
+  assert.deepEqual(run("f"), { edge: "end_ms", at: 5500 });
+  assert.equal(run("a", true).at, 0);
+  assert.equal(run("s", true).at, 4499);
+  assert.equal(run("d", true).at, 2001);
+  assert.equal(run("f", true).at, 6000);
+  assert.equal(run("i"), null);
+});

@@ -19,7 +19,9 @@ import {
   DEFAULT_EXPORT_SETTINGS,
   editingFps,
   formatTimecode as fmt,
+  newClipId,
   stepFrames,
+  trimShortcut,
 } from "./editing";
 import { RangeTimeline } from "./RangeTimeline";
 import { TimecodeInput } from "./TimecodeInput";
@@ -135,7 +137,7 @@ export function RecordingEditor({
   ) {
     if (locked || invalidTime || end <= start) return;
     const item: Clip = {
-      id: crypto.randomUUID().replaceAll("-", ""),
+      id: newClipId(),
       start_ms: start,
       end_ms: end,
       title: "",
@@ -171,10 +173,14 @@ export function RecordingEditor({
     patch({ [edge]: next });
   }
   function remove() {
-    if (!clip) return;
+    if (!clip || locked || invalidTime) return;
+    const index = clips.findIndex((item) => item.id === clip.id);
+    const next = clips[index + 1] ?? clips[index - 1];
     setRemoved(clip);
     onEdit(project.clips.filter((item) => item.id !== clip.id));
-    onSelect(clips.find((item) => item.id !== clip.id)?.id || "");
+    onSelect(next?.id ?? "");
+    seek(next?.start_ms ?? clip.start_ms);
+    media.current?.focus({ preventScroll: true });
   }
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
@@ -193,6 +199,27 @@ export function RecordingEditor({
       )
         return;
       const key = e.key.toLowerCase();
+      if (clip && !locked && !invalidTime && !draft) {
+        if (key === "delete" || key === "backspace") {
+          e.preventDefault();
+          if (!e.repeat) remove();
+          return;
+        }
+        const trim = trimShortcut(key, e.shiftKey, clip, duration);
+        if (trim) {
+          e.preventDefault();
+          boundary(trim.edge, trim.at);
+          seek(trim.at);
+          return;
+        }
+        if (key === "arrowup" || key === "arrowdown") {
+          e.preventDefault();
+          const index = clips.findIndex((item) => item.id === clip.id);
+          const next = clips[index + (key === "arrowup" ? -1 : 1)];
+          if (next) choose(next.id);
+          return;
+        }
+      }
       if (!["arrowleft", "arrowright", "i", "o", " ", "k", "p"].includes(key))
         return;
       e.preventDefault();
@@ -236,11 +263,13 @@ export function RecordingEditor({
         {removed && (
           <button
             className="text-action undo"
-            disabled={locked}
+            disabled={locked || invalidTime}
             onClick={() => {
               onEdit([...project.clips, removed]);
               onSelect(removed.id);
               setRemoved(null);
+              seek(removed.start_ms);
+              media.current?.focus({ preventScroll: true });
             }}
           >
             <Undo2 size={14} />
@@ -447,8 +476,10 @@ export function RecordingEditor({
         <div className="shortcuts">
           <Keyboard size={16} />
           <span>空格 播放 · P 试听</span>
-          <span>← → 逐帧</span>
-          <span>Shift 加速 10 帧</span>
+          <span>← → 逐帧 · Shift 每次 10 帧</span>
+          <span>↑ ↓ 切换片段 · Delete 移除</span>
+          <span>A / S 移动入点 · D / F 移动出点</span>
+          <span>每次前移 / 后移 1 秒 · Shift 每次 5 秒</span>
           <span>
             {project.preview_file ? "兼容预览" : "原始素材"} · {+fps.toFixed(3)}{" "}
             fps
