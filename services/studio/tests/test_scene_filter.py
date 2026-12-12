@@ -1,0 +1,80 @@
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+from studio import scene_filter
+from studio.domain import Clip
+
+
+def test_scene_check_is_opt_in(tmp_path, monkeypatch):
+    clips = [Clip(start_ms=0, end_ms=2000)]
+    monkeypatch.delenv("SONGCUT_SCENE_MODEL", raising=False)
+    monkeypatch.setattr(scene_filter, "_frame", lambda *_: pytest.fail("unexpected decode"))
+    source = tmp_path / "a.flv"
+    assert scene_filter.filter_clips(source, clips) == clips
+    path = tmp_path / "scene.npz"
+    monkeypatch.setenv("SONGCUT_SCENE_MODEL", str(path))
+    assert scene_filter.filter_clips(source, clips) == clips
+    path.write_bytes(b"corrupt")
+    assert scene_filter.filter_clips(source, clips) == clips
+
+
+@pytest.fixture
+def samples(tmp_path, monkeypatch):
+    np = pytest.importorskip("numpy")
+    # Synthetic templates only. The private broadcaster samples stay out of Git.
+    frame = np.random.default_rng(1).integers(0, 256, (198, 352), dtype=np.uint8)
+    path = tmp_path / "scene.npz"
+    np.savez(path, avatar=frame[146:181, 272:302], map=frame[13:39, 322:348],
+             bar=frame[163:175, 137:214], score=frame[35:52, 119:180], roster=frame[130:184, 245:281])
+    monkeypatch.setenv("SONGCUT_SCENE_MODEL", str(path))
+    blank = np.zeros_like(frame)
+    avatar = blank.copy()
+    avatar[146:181, 272:302] = frame[146:181, 272:302]
+    game = avatar.copy()
+    game[13:39, 322:348] = frame[13:39, 322:348]
+    match = blank.copy()
+    match[35:52, 119:180] = frame[35:52, 119:180]
+    match[130:184, 245:281] = frame[130:184, 245:281]
+    return blank, avatar, game, match
+
+
+def test_votes_retain_covers_and_require_game_interface(samples, monkeypatch):
+    blank, avatar, game, match = samples
+    clips = [Clip(start_ms=i, end_ms=i+1000) for i in range(0, 5000, 1000)]
+    frames = iter([blank]*5 + [avatar]*5 + [game, avatar, avatar, blank, blank]
+                  + [match]*3 + [blank]*2 + [game]*2 + [blank]*3)
+    times = []
+
+    def sample(ffmpeg, source, timestamp):
+        times.append(timestamp)
+        return next(frames)
+
+    monkeypatch.setattr(scene_filter, "_frame", sample)
+    assert scene_filter.filter_clips(Path("a.flv"), clips) == [clips[0], clips[1], clips[4]]
+    assert times == list(range(100, 5000, 200))
+
+
+def test_decode_failure_keeps_clip_and_checks_next(samples, monkeypatch):
+    _, _, game, _ = samples
+    clips = [Clip(start_ms=i, end_ms=i+1000) for i in (0, 1000)]
+
+    def sample(ffmpeg, source, timestamp):
+        if timestamp == 900:
+            raise subprocess.TimeoutExpired("ffmpeg", 20)
+        return game
+
+    monkeypatch.setattr(scene_filter, "_frame", sample)
+    assert scene_filter.filter_clips(Path("a.flv"), clips) == [clips[0]]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
+def test_real_ffmpeg_frame(tmp_path):
+    pytest.importorskip("numpy")
+    source = tmp_path / "clip.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=160x120:color=white",
+                    "-t", "1", "-c:v", "mpeg4", str(source)], check=True)
+    frame = scene_filter._frame("ffmpeg", source, 250)
+    assert frame.shape == (198, 352) and frame.mean() > 240

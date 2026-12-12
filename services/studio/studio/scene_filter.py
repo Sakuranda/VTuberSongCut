@@ -1,0 +1,104 @@
+"""Conservative local game-UI matching for automatically detected songs.
+
+The optional NPZ contains five grayscale template patches taken from the
+median of aligned 352x198 game frames. Only the overlay regions are matched,
+so the top-left timestamp and game scenery are never inputs.
+"""
+import logging
+import os
+from pathlib import Path
+import subprocess
+
+from .domain import Clip
+
+logger = logging.getLogger(__name__)
+
+
+def _match(frame, template, bounds, scales=(1,)):
+    """Normalized patch correlation, allowing small layout and exposure changes."""
+    import numpy as np
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    x1, y1, x2, y2 = bounds
+    area = frame[y1:y2, x1:x2].astype(np.float32)
+    h, w = template.shape
+    score = 0.0
+    for scale in scales:
+        rows, cols = round(h * scale), round(w * scale)
+        iy = np.arange(rows) * h // rows
+        ix = np.arange(cols) * w // cols
+        patch = template[np.ix_(iy, ix)].astype(np.float32)
+        patch -= patch.mean()
+        windows = sliding_window_view(area, patch.shape)
+        corr = np.einsum("ijkl,kl->ij", windows, patch) / patch.size
+        denom = np.maximum(windows.std(axis=(2, 3)), 10) * max(patch.std(), 10)
+        score = max(score, float((corr / denom).max()))
+    return score
+
+
+def _scores(frame, model):
+    return (
+        _match(frame, model["avatar"], (260, 136, 326, 198), (.75, .85, 1)),
+        _match(frame, model["map"], (316, 5, 352, 50)),
+        _match(frame, model["bar"], (127, 157, 225, 184)),
+        _match(frame, model["score"], (111, 29, 188, 58)),
+        _match(frame, model["roster"], (239, 119, 288, 193)),
+    )
+
+
+def _gameplay(scores):
+    # A small corner avatar can also accompany a cover. Require corroborating
+    # HUD evidence, allowing for cutscenes and momentarily hidden menus.
+    avatar_votes = hud_votes = match_votes = 0
+    for avatar, radar, bar, score, roster in scores:
+        if avatar >= .81:
+            avatar_votes += 1
+            if radar >= .80 or bar >= .65:
+                hud_votes += 1
+        if score >= .70 and roster >= .45:
+            match_votes += 1
+    return (avatar_votes >= 3 and hud_votes >= 1) or match_votes >= 3
+
+
+def _frame(ffmpeg, source, timestamp):
+    import numpy as np
+
+    result = subprocess.run([
+        ffmpeg, "-nostdin", "-v", "error", "-threads", "1", "-ss", f"{timestamp}ms",
+        "-i", str(source), "-an", "-map", "0:V:0", "-frames:v", "1", "-filter_threads", "1",
+        "-vf", "scale=352:198", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1",
+    ], capture_output=True, check=True, timeout=20)
+    return np.frombuffer(result.stdout, dtype=np.uint8).reshape(198, 352)
+
+
+def filter_clips(source: Path, clips: list[Clip]) -> list[Clip]:
+    """Veto clear game scenes only. Missing models or failed sampling retain candidates."""
+    path = os.getenv("SONGCUT_SCENE_MODEL")
+    if not clips or not path or not Path(path).is_file():
+        return clips
+    try:
+        import numpy as np
+        import imageio_ffmpeg
+
+        ffmpeg = os.getenv("SONGCUT_FFMPEG") or imageio_ffmpeg.get_ffmpeg_exe()
+        with np.load(path, allow_pickle=False) as data:
+            model = {k: data[k] for k in ("avatar", "map", "bar", "score", "roster")}
+    except Exception:
+        logger.warning("Scene model unavailable, keeping all clips", exc_info=True)
+        return clips
+
+    keep = []
+    for clip in clips:
+        duration = clip.end_ms - clip.start_ms
+        try:
+            scores = []
+            for pct in (10, 30, 50, 70, 90):
+                timestamp = clip.start_ms + duration * pct // 100
+                scores.append(_scores(_frame(ffmpeg, source, timestamp), model))
+            if _gameplay(scores):
+                logger.info("Filtered gameplay in %s at %d–%d ms", source.name, clip.start_ms, clip.end_ms)
+                continue
+        except Exception:
+            logger.warning("Cannot check game UI in %s, keeping clip %s", source, clip.id, exc_info=True)
+        keep.append(clip)
+    return keep
