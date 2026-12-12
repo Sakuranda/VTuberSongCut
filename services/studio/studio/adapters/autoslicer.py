@@ -2,8 +2,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from ..domain import Clip, ExportSettings
-from ..runtime import worker_command
+from ..runtime import frozen, worker_command
 
 
 class AutoSlicerDetector:
@@ -20,12 +21,19 @@ class AutoSlicerDetector:
         if not self.checkpoint.is_file():
             raise RuntimeError("缺少声线模型，请先下载官方模型或配置模型路径")
         output.mkdir(parents=True, exist_ok=True)
-        command = worker_command("infer", ["--input", str(source),
-                   "--checkpoint", str(self.checkpoint), "--out-dir", str(output), "--device", self.device], repository=self.repository, python=self.python)
         # Separate interpreter keeps upstream's flat module names out of the application.
         environment = os.environ.copy()
         environment["AUTOSLICER_FFMPEG"] = self.ffmpeg
         environment["PYTHONUTF8"] = "1"
+        args = ["--input", str(source), "--checkpoint", str(self.checkpoint),
+                "--out-dir", str(output), "--device", self.device]
+        if not frozen() and environment.get("SONGCUT_STREAM_INFER") == "1":
+            script = Path(__file__).resolve().parents[1] / "stream_infer.py"
+            command = [self.python or sys.executable, "-u", str(script), "--repository", str(self.repository), *args]
+            environment.update(OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", OPENBLAS_NUM_THREADS="1",
+                               VECLIB_MAXIMUM_THREADS="2", MALLOC_ARENA_MAX="2")
+        else:
+            command = worker_command("infer", args, repository=self.repository, python=self.python)
         commands = [(command, "检测")]
         if self.postprocess:
             args = ["--resegment", str(output / source.stem), json.dumps(self.postprocess, allow_nan=False)]
