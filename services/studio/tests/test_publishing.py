@@ -335,7 +335,7 @@ def test_offline_name_updates_metadata_keeps_cut_and_download(local, monkeypatch
         assert p["clips"][0]["title"] == "纸飞机" and p["clips"][0]["original_artist"] == "原唱"
         assert p["clips"][0]["start_ms"] == 62000 and p["revision"] == changed["project_revision"]
         assert c.put(endpoint_song, json={"revision": d["revision"], "title": "覆盖"}).status_code == 409
-        monkeypatch.setattr(publishing.song_identification, "identify",
+        monkeypatch.setattr(publishing.song_search.song_identification, "identify",
                             lambda *a: {"title": "新歌", "status": "matched"})
         monkeypatch.setattr(publishing.song_lyrics, "find_lyric", lambda *a: ("", ""))
         act(c, changed, "identify")
@@ -352,7 +352,7 @@ def test_auto_song_rejects_stale_and_overlapping_operations(local, monkeypatch):
         entered.set()
         assert finish.wait(3)
         return {"status": "matched", "title": "Song", "lyric": "未启用", "lyric_source": "provider"}
-    monkeypatch.setattr(publishing.song_identification, "identify", recognize)
+    monkeypatch.setattr(publishing.song_search.song_identification, "identify", recognize)
     with local.open() as c:
         assert c.put(QUEUE + "/settings", json={"title_template": TITLE_FORMAT, "auto_identify": True,
                                                 "include_lyrics": False}).is_success
@@ -384,7 +384,7 @@ def test_ambiguous_song_keeps_title_and_never_guesses(local, monkeypatch):
     with local.open() as c:
         d = export(c, local)
         user = c.put(endpoint(d), json={**METADATA, "revision": d["revision"]}).json()
-        monkeypatch.setattr(publishing.song_identification, "identify", lambda *a: dict(
+        monkeypatch.setattr(publishing.song_search.song_identification, "identify", lambda *a: dict(
             status="uncertain", candidates=[dict(title="候选", provider="Shazam")]))
         assert act(c, user, "identify").is_success
         c.app.state.publishing.songs.submit(lambda: None).result(timeout=3)
@@ -406,3 +406,26 @@ def test_named_files_never_replace_older_versions(tmp_path):
     assert second != first and second.read_bytes() == b"two" and first.read_bytes() == b"one"
     assert len(filename("歌"*120+"(26.12.12)").encode()) <= 255
     assert filename("歌"*120+"(26.12.12)").endswith("(26.12.12).mp4")
+
+
+def test_batch_naming_is_revision_pinned_and_atomic(local, monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]/"scripts"))
+    from apply_song_catalog import apply_catalog
+    with local.open() as c:
+        d = export(c, local)
+        row = dict(id=d["id"], revision=d["revision"], old_title=d["title"], clip_id="song",
+                   project_id="show", source_name=local.project.source_name, fallback="未识别 01",
+                   song=dict(status="matched", title="短歌"))
+        template = "【ii7】{title}{lyric}({short_date})"
+        with c.app.state.studio.store.connect() as db:
+            result = apply_catalog(db, [row], template)
+            assert result[0]["title"] == "【ii7】短歌(26.10.05)"
+            assert draft(c) == d
+            with pytest.raises(KeyError):
+                apply_catalog(db, [row, dict(row, id="missing")], template, commit=True)
+            assert draft(c) == d
+            apply_catalog(db, [row], template, commit=True)
+            assert draft(c)["title"] == result[0]["title"]
+            with pytest.raises(publishing.ConflictError):
+                apply_catalog(db, [row], template, commit=True)

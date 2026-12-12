@@ -272,7 +272,7 @@ export function PublishSettings({ data, onClose }: Props) {
                   为中文歌曲推荐一句代表歌词
                 </label>
                 <p className="hint">
-                  本地提取音频指纹后联网识曲。歌词无热度排名，英文和日文歌曲省略歌词。
+                  优先使用已配置的本地歌词库，必要时发送音频指纹联网查询。英文、日文歌曲省略歌词。
                   {!template.includes("{lyric}") &&
                     "要在标题中显示歌词，请加入 {lyric}。"}
                   {!data.song_available && "当前识曲服务不可用。"}
@@ -457,8 +457,10 @@ export function DraftReview({
         else setError("无法打开原始录播，请检查剪辑工作区的提示。");
         return;
       }
-      if (action === "prepare" && project)
-        current = await api.prepareDraft(project, draft.clip_id);
+      if (action === "prepare" && project) {
+        const revision = songEdits ? current.project_revision : project.revision;
+        current = await api.prepareDraft({ ...project, revision }, draft.clip_id);
+      }
       if (action === "identify") current = await api.identifySong(current);
       if (action === "frame" || action === "cover")
         current = await api.generateCover(current, action);

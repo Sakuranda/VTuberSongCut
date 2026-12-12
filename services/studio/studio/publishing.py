@@ -1,6 +1,7 @@
 """Persistent, revisioned review queue. Only the confirmed submit route contacts the upload API."""
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
+from threading import Event
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ from fastapi.responses import FileResponse
 from pydantic import Field, StrictBool
 
 from . import cover
-from . import song_identification, song_lyrics
+from . import song_search, song_lyrics
 from .song_titles import (DEFAULT_TITLE, PLACEHOLDERS, Song, SongEdit, apply_song,
                           filename, link_video, render_title)
 from .biliup import BiliupSubmissionUnknown
@@ -59,6 +60,7 @@ class Publishing:
         self.store, self.media, self.runner = store, media, runner
         self.folder = config.data / "publishing"
         self.connections = Connections(config.data)
+        self.stopping = Event()
         self.songs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="song")
         self.covers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="covers")
         self.router = APIRouter(prefix="/api")
@@ -90,6 +92,7 @@ class Publishing:
                     self._write(db, d, "failed", "服务重启，请重新准备视频或封面")
 
     def close(self):
+        self.stopping.set()
         self.songs.shutdown(wait=True, cancel_futures=True)
         self.covers.shutdown(wait=True)
         self.connections.close()
@@ -133,7 +136,7 @@ class Publishing:
         result = {k: v for k, v in d.items() if not k.startswith("_")}
         song = Song.model_validate(d.get("song") or {})
         if d.get("_identifying"):
-            song.status, song.message = "recognizing", "正在比对音频指纹，请稍候"
+            song.status, song.message = "recognizing", "正在排队识曲或比对歌曲，请稍候"
         result.update(song=song.model_dump(), filename=filename(d["title"]),
                       has_video=bool(d["_video"] and Path(d["_video"]).is_file()),
                       has_cover=self._cover(d).is_file(), clip_title=clip.title,
@@ -152,7 +155,7 @@ class Publishing:
             if any(c.id == d["clip_id"] for c in project.clips) or d["status"] in {"submitted", "uncertain", "submitting"}:
                 items.append(self._view(d, project))
         return {**self.connections.status(), "settings": self.settings(), "items": items,
-                "song_available": find_spec("shazamio") is not None}
+                "song_available": song_search.local_enabled() or find_spec("shazamio") is not None}
 
     def _cover(self, d):
         return self.folder / d["id"] / "cover.jpg"
@@ -172,10 +175,13 @@ class Publishing:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)
-            if d["title"] != body.title:
+            title_changed = d["title"] != body.title
+            if title_changed:
                 d["_custom_title"] = True
             d.update(body.model_dump(exclude={"revision"}))
             self._write(db, d, d["status"], "已保存修改" if d["status"] == "review" else d["message"])
+        if title_changed:
+            self._named_copy(d)
         return self._view(d)
 
     def _begin(self, project, clip, auto=False):
@@ -305,8 +311,8 @@ class Publishing:
     def _identify(self, initial, auto):
         try:
             clip = Clip.model_validate(initial["_clip"])
-            result = Song.model_validate(song_identification.identify(
-                Path(initial["_video"]), clip.end_ms - clip.start_ms, self.media.ffmpeg))
+            result = Song.model_validate(song_search.identify(
+                Path(initial["_video"]), clip.end_ms - clip.start_ms, self.media.ffmpeg, stopping=self.stopping))
             if not self.settings().include_lyrics:
                 result.lyric = result.lyric_source = ""
             elif result.status == "matched" and not result.lyric:
@@ -325,8 +331,7 @@ class Publishing:
                 self._song_interrupted(d, str(exc))
                 auto = False
             self._write(db, d, d["status"], "请复核歌名、切点和封面" if auto else d["message"])
-        if d.get("song", {}).get("title"):
-            self._named_copy(d)
+        self._named_copy(d)
         if auto and d["_auto"] and self.connections.status()["codex"]:
             try:
                 self.generate(d["id"], Revision(revision=d["revision"]))

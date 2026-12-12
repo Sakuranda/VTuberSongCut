@@ -52,8 +52,8 @@ export function SongEditor({
         {song?.message && <p>{song.message}</p>}
         {!finalDraft(draft) &&
           (available
-            ? "本地提取音频指纹，联网查询歌名。"
-            : "联网识曲暂不可用，可以手动填写。")}
+            ? "可用本地听写比对歌词，或联网查询音频指纹。"
+            : "自动识曲暂不可用，可以手动填写。")}
       </div>
       {candidates.length > 0 && (
         <details open={status === "uncertain"} className="song-options">
