@@ -80,7 +80,18 @@ curl -fsS http://127.0.0.1:8765/api/health
 ssh -N -L 8765:127.0.0.1:8765 user@nas
 ```
 
-若使用内网地址或 HTTPS 反向代理，设置 `SONGCUT_SERVER=1`、`SONGCUT_SERVER_USERNAME` 和至少 16 个字符的 `SONGCUT_SERVER_PASSWORD`。`SONGCUT_HOST` 填实际监听地址，`SONGCUT_PUBLIC_ORIGIN` 与浏览器地址的协议、主机和端口完全一致，例如 `https://songs.example.com`。反向代理保留原始 Host、Authorization 和媒体 Range 请求。凭据通过加密网络、HTTPS 或 SSH 隧道传输。
+如果由 Tailscale 或可信局域网控制访问，可以直接打开工作台，无需再输入工作台用户名和密码。在 `service.env` 中配置单个 NAS 私网地址，示例中的 IP 请换成自己的地址。移除原有的 `SONGCUT_SERVER_USERNAME` 和 `SONGCUT_SERVER_PASSWORD`。如果保留 `SONGCUT_PUBLIC_ORIGIN`，其地址和端口必须与监听地址一致。
+
+```sh
+export SONGCUT_SERVER=1
+export SONGCUT_TRUSTED_LAN=1
+export SONGCUT_HOST=100.100.100.101
+export SONGCUT_PORT=8765
+```
+
+重启后访问 `http://100.100.100.101:8765/`。所有可以访问该端口的人都能查看素材、修改剪辑、管理连接和确认投稿。请将访问范围限定到可信设备。biliup、B 站投稿与 Codex 仍使用各自的登录状态。
+
+需要工作台登录或使用 HTTPS 反向代理时，关闭 `SONGCUT_TRUSTED_LAN`，设置 `SONGCUT_SERVER=1`、`SONGCUT_SERVER_USERNAME` 和至少 16 个字符的 `SONGCUT_SERVER_PASSWORD`。`SONGCUT_HOST` 填实际监听地址，`SONGCUT_PUBLIC_ORIGIN` 与浏览器地址的协议、主机和端口完全一致，例如 `https://songs.example.com`。反向代理保留原始 Host、Authorization 和媒体 Range 请求。凭据通过加密网络、HTTPS 或 SSH 隧道传输。
 
 ## 核对自动剪辑
 
