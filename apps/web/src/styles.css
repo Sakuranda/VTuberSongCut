@@ -1338,3 +1338,12 @@ progress {
     padding-inline: 4px;
   }
 }
+
+@media (max-width: 440px) {
+  .studio-dialog footer {
+    flex-wrap: wrap;
+  }
+  .studio-dialog footer span {
+    width: 100%;
+  }
+}

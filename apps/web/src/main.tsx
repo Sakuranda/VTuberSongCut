@@ -14,7 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./api";
-import type { Clip, ModelCatalog, ModelInfo } from "./api";
+import type { Clip, ExportSettings, ModelCatalog, ModelInfo } from "./api";
 import { RecordingEditor } from "./RecordingEditor";
 import { UploadFeedback } from "./UploadFeedback";
 import { ModelSelector, ModelManager } from "./ModelControls";
@@ -91,6 +91,14 @@ function App() {
   }
   function update(clips: Clip[]) {
     studio.edit({ clips });
+  }
+  function setOutput(clips: Clip[], settings: ExportSettings) {
+    if (!project) return;
+    update(
+      project.clips.map((item) =>
+        clips.includes(item) ? { ...item, export_settings: settings } : item,
+      ),
+    );
   }
   function showDialog(next: "export" | "jobs") {
     document.querySelector<HTMLVideoElement>(".cut-stage video")?.pause();
@@ -341,15 +349,13 @@ function App() {
                   project={project}
                   clip={clip}
                   onClose={() => setDialog(null)}
+                  onSave={(clips, settings) => {
+                    setOutput(clips, settings);
+                    setDialog(null);
+                    void studio.save();
+                  }}
                   onExport={(clips, mode, settings, remember) => {
-                    if (remember)
-                      update(
-                        project.clips.map((item) =>
-                          clips.includes(item)
-                            ? { ...item, export_settings: settings }
-                            : item,
-                        ),
-                      );
+                    if (remember) setOutput(clips, settings);
                     setDialog(null);
                     void studio.run("export", { clips, mode, settings });
                   }}

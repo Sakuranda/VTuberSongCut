@@ -27,6 +27,7 @@ interface Props {
   onSelect: (id: string) => void;
   onSeek: (ms: number) => void;
   onRange: (start: number, end: number, kind: "draw" | "trim") => void;
+  onCancel?: () => void;
   onCommit?: (start: number, end: number, kind: "draw" | "trim") => void;
   disabled?: boolean;
   waveformUrl?: string;
@@ -111,6 +112,7 @@ export function RangeTimeline({
   onSeek,
   onRange,
   onCommit,
+  onCancel,
   disabled,
   waveformUrl,
   color = "#2664e8",
@@ -142,7 +144,13 @@ export function RangeTimeline({
   }, [now]);
   function time(ev: PointerEvent) {
     const rect = track.current!.getBoundingClientRect();
-    const value = left + ((ev.clientX - rect.left) * size) / rect.width;
+    const d = drag.current;
+    // Keep the grab offset inside the handle. On a long recording even a
+    // six-pixel jump can move a cut by several minutes.
+    const value =
+      d && d.kind !== "draw"
+        ? d.from + ((ev.clientX - d.x) * size) / rect.width
+        : left + ((ev.clientX - rect.left) * size) / rect.width;
     if (value >= duration) return duration;
     return clamp(
       fps ? snapToFrame(value, fps) : Math.round(value),
@@ -163,12 +171,20 @@ export function RangeTimeline({
     setHover(ms);
     if (!d || disabled) return;
     if (d.kind !== "draw") {
+      if (!d.moved && ev.clientX === d.x) {
+        if (commit) onSeek(d.from);
+        return;
+      }
+      d.moved = true;
       trim(d.kind, ms, commit);
       return;
     }
     if (Math.abs(ev.clientX - d.x) > 3) d.moved = true;
     if (!d.moved || ms === d.from) {
-      if (commit) onSeek(ms);
+      if (commit) {
+        onCancel?.();
+        onSeek(ms);
+      }
       return;
     }
     const a = Math.min(ms, d.from),
@@ -181,6 +197,7 @@ export function RangeTimeline({
   }
   function arrows(event: KeyboardEvent, edge?: "start" | "end") {
     if (
+      event.defaultPrevented ||
       !["ArrowLeft", "ArrowRight"].includes(event.key) ||
       event.altKey ||
       event.ctrlKey ||
@@ -260,7 +277,9 @@ export function RangeTimeline({
           const edge = (e.target as HTMLElement).closest<HTMLElement>(
             "[data-edge]",
           )?.dataset.edge;
-          if (!edge) e.currentTarget.focus({ preventScroll: true });
+          (edge ? (e.target as HTMLElement) : e.currentTarget).focus({
+            preventScroll: true,
+          });
           if (disabled) {
             onSeek(time(e));
             return;
@@ -268,7 +287,7 @@ export function RangeTimeline({
           e.currentTarget.setPointerCapture(e.pointerId);
           drag.current = {
             kind: edge === "start" || edge === "end" ? edge : "draw",
-            from: time(e),
+            from: edge === "start" ? start : edge === "end" ? end : time(e),
             x: e.clientX,
             moved: false,
           };
@@ -281,6 +300,7 @@ export function RangeTimeline({
           setHover(null);
         }}
         onLostPointerCapture={() => {
+          if (drag.current) onCancel?.();
           drag.current = null;
         }}
         onPointerLeave={() => setHover(null)}
@@ -315,7 +335,14 @@ export function RangeTimeline({
                     aria-valuemax={i ? duration : end - 1}
                     aria-valuenow={at}
                     aria-valuetext={formatTimecode(at)}
-                    style={{ left: pct(at), background: color }}
+                    style={{
+                      left: pct(at),
+                      background: color,
+                      ...((end - start) / size < 0.06 && {
+                        height: "50%",
+                        top: i ? "50%" : "0",
+                      }),
+                    }}
                     onKeyDown={(e) => arrows(e, edge)}
                   >
                     {i ? "O" : "I"}

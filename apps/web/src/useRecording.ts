@@ -28,10 +28,15 @@ export function useRecording(active: boolean) {
   const [pollError, setPollError] = useState(false);
   const [invalidTime, setInvalidTime] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [uploadState, setUploadState] = useState<FileUploadState | null>(null);
-  const [preferred, setPreferred] = useState<string | null>(() =>
-    localStorage.getItem("songcut-model"),
-  );
+  const [preferred, setPreferred] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem("songcut-model");
+    } catch {
+      return null;
+    }
+  });
   const [device, setDevice] = useState<DetectorDevice>("auto");
   const pending = useRef<Promise<void> | null>(null);
   const current = useRef<Project | null>(null);
@@ -51,14 +56,18 @@ export function useRecording(active: boolean) {
     apply(p);
     setProjects((list) => [p, ...list.filter((other) => other.id !== p.id)]);
     setConflict(false);
-    setInvalidTime(false);
+    setSaveFailed(false);
   }
   function edit(patch: Partial<Project>) {
     if (current.current) apply({ ...current.current, ...patch });
   }
   function chooseModel(id: string | null) {
-    if (id) localStorage.setItem("songcut-model", id);
-    else localStorage.removeItem("songcut-model");
+    try {
+      if (id) localStorage.setItem("songcut-model", id);
+      else localStorage.removeItem("songcut-model");
+    } catch {
+      /* Storage may be disabled in an embedded browser. */
+    }
     setPreferred(id);
     if (!locked) edit({ detector_model_id: id });
   }
@@ -77,6 +86,7 @@ export function useRecording(active: boolean) {
     if (!draft || draft === baseline.current) return draft;
     const issue = validateProject(draft);
     if (issue) throw new Error(issue);
+    setSaveFailed(false);
     setSaving(true);
     // A late response must never overwrite changes made while saving.
     const task = api
@@ -90,6 +100,7 @@ export function useRecording(active: boolean) {
         }
       })
       .catch((reason) => {
+        setSaveFailed(true);
         if (reason instanceof ApiError && reason.status === 409)
           setConflict(true);
         throw reason;
@@ -108,6 +119,7 @@ export function useRecording(active: boolean) {
       locked ||
       invalidTime ||
       conflict ||
+      saveFailed ||
       saving ||
       !project ||
       validateProject(project)
@@ -115,7 +127,7 @@ export function useRecording(active: boolean) {
       return;
     const timer = setTimeout(() => void save().catch(fail), 950);
     return () => clearTimeout(timer);
-  }, [project, dirty, locked, invalidTime, conflict]);
+  }, [project, dirty, locked, invalidTime, conflict, saving, saveFailed]);
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => {
       if (
@@ -151,6 +163,7 @@ export function useRecording(active: boolean) {
       const history = await api.jobs(id);
       const fresh = await api.project(id);
       setJobs(history);
+      setInvalidTime(false);
       accept(fresh);
       setUploadState(null);
     });

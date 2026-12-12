@@ -51,6 +51,7 @@ export function RecordingEditor({
   const [now, setNow] = useState(0);
   const [mediaError, setMediaError] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [audition, setAudition] = useState(false);
   const [draft, setDraft] = useState<[number, number] | null>(null);
   const [removed, setRemoved] = useState<Clip | null>(null);
   const [invalid, setInvalid] = useState<Record<string, boolean>>({});
@@ -108,6 +109,7 @@ export function RecordingEditor({
     if (selected && clip) {
       player.currentTime = clip.start_ms / 1000;
       endAt.current = clip.end_ms;
+      setAudition(true);
     } else endAt.current = null;
     void player.play().catch((e) => {
       if (e.name !== "AbortError")
@@ -253,10 +255,10 @@ export function RecordingEditor({
               onClick={() => choose(c.id)}
             >
               <span>{String(i + 1).padStart(2, "0")}</span>
-              <div>
+              <div title={fmt(c.start_ms) + " – " + fmt(c.end_ms)}>
                 <strong>{title(c)}</strong>
                 <code>
-                  {short(c.start_ms)} – {short(c.end_ms)}
+                  {fmt(c.start_ms).slice(0, -2)} – {fmt(c.end_ms).slice(0, -2)}
                 </code>
               </div>
             </button>
@@ -280,6 +282,7 @@ export function RecordingEditor({
             onPlay={() => setPlaying(true)}
             onPause={() => {
               setPlaying(false);
+              setAudition(false);
               endAt.current = null;
             }}
             onTimeUpdate={(e) =>
@@ -294,18 +297,21 @@ export function RecordingEditor({
               音频素材
             </div>
           )}
-          {clip?.subtitle.enabled && lyric && (
-            <div
-              className="lyrics-preview"
-              style={{
-                color: clip.subtitle.color,
-                bottom: Math.max(52, clip.subtitle.margin_bottom / 2),
-                fontSize: Math.min(30, clip.subtitle.font_size / 2),
-              }}
-            >
-              {lyric.text}
-            </div>
-          )}
+          {clip?.subtitle.enabled &&
+            lyric &&
+            now >= clip.start_ms &&
+            now < clip.end_ms && (
+              <div
+                className="lyrics-preview"
+                style={{
+                  color: clip.subtitle.color,
+                  bottom: Math.max(52, clip.subtitle.margin_bottom / 2),
+                  fontSize: Math.min(30, clip.subtitle.font_size / 2),
+                }}
+              >
+                {lyric.text}
+              </div>
+            )}
           {mediaError && (
             <div className="media-error">
               <strong>这份录播暂时无法直接播放</strong>
@@ -336,7 +342,7 @@ export function RecordingEditor({
           </code>
           <button disabled={mediaError || !clip} onClick={() => play(true)}>
             <Headphones size={15} />
-            试听片段
+            {audition ? "停止试听" : "试听片段"}
           </button>
           <button disabled={locked || invalidTime} onClick={() => add()}>
             <Plus size={15} />
@@ -359,6 +365,7 @@ export function RecordingEditor({
             setDraft([a, b]);
             media.current?.pause();
           }}
+          onCancel={() => setDraft(null)}
           onCommit={(a, b, kind) => {
             setDraft(null);
             if (kind === "draw") add(a, b);
@@ -439,7 +446,7 @@ export function RecordingEditor({
         )}
         <div className="shortcuts">
           <Keyboard size={16} />
-          <span>空格 播放</span>
+          <span>空格 播放 · P 试听</span>
           <span>← → 逐帧</span>
           <span>Shift 加速 10 帧</span>
           <span>

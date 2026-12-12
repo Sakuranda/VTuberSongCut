@@ -51,10 +51,12 @@ export function ExportDialog({
   clip,
   onClose,
   onExport,
+  onSave,
 }: {
   project: Project;
   clip: Clip;
   onClose: () => void;
+  onSave: (clips: Clip[], settings: ExportSettings) => void;
   onExport: (
     clips: Clip[],
     mode: "merge" | "separate",
@@ -70,7 +72,7 @@ export function ExportDialog({
     video: project.has_video && clip.export_settings.video,
     audio: !project.has_video || clip.export_settings.audio,
   });
-  const [advanced, setAdvanced] = useState(false);
+  const [remember, setRemember] = useState(false);
   const clips = all.filter((item) => checked.includes(item.id));
   const total = clips.reduce((ms, item) => ms + item.end_ms - item.start_ms, 0);
   const merge = mode === "merge" && clips.length > 1;
@@ -79,11 +81,12 @@ export function ExportDialog({
     merge ? clips.slice(0, 1) : clips,
     settings.filename_template,
   );
+  const invalidSettings = validateProject({
+    ...project,
+    clips: [{ ...clip, export_settings: settings }],
+  });
   const issue =
-    validateProject({
-      ...project,
-      clips: [{ ...clip, export_settings: settings }],
-    }) ||
+    invalidSettings ||
     (settings.video &&
     clips.some((item) => item.subtitle.enabled && !item.lyrics.length)
       ? "有片段已打开字幕却没有歌词。请导入歌词或关闭字幕。"
@@ -138,8 +141,7 @@ export function ExportDialog({
                 <span>
                   <strong>{c.title || "未命名歌曲 " + (i + 1)}</strong>
                   <code>
-                    {format(c.start_ms).slice(0, -4)} –{" "}
-                    {format(c.end_ms).slice(0, -4)}
+                    {format(c.start_ms)} – {format(c.end_ms)}
                   </code>
                 </span>
               </label>
@@ -227,8 +229,8 @@ export function ExportDialog({
             <label className="apply-settings">
               <input
                 type="checkbox"
-                checked={advanced}
-                onChange={(e) => setAdvanced(e.target.checked)}
+                checked={remember}
+                onChange={(e) => setRemember(e.target.checked)}
               />
               将这些导出设置保存到所有勾选片段
             </label>
@@ -237,9 +239,15 @@ export function ExportDialog({
       </div>
       <footer>
         <span>
-          {clips.length} 段 · {format(total).slice(0, -4)}
+          {clips.length} 段 · {format(total).slice(0, -2)}
         </span>
-        <button onClick={onClose}>取消</button>
+        <button
+          disabled={!clips.length || !!invalidSettings}
+          title="保存到勾选的片段，不立即导出"
+          onClick={() => onSave(clips, settings)}
+        >
+          仅保存设置
+        </button>
         <button
           className="primary"
           disabled={!clips.length || !!issue}
@@ -248,7 +256,7 @@ export function ExportDialog({
               clips,
               merge ? "merge" : "separate",
               settings,
-              clips.length === 1 || advanced,
+              clips.length === 1 || remember,
             );
           }}
         >

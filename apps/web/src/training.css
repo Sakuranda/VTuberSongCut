@@ -803,3 +803,23 @@
     padding: 9px;
   }
 }
+
+.train-jobs {
+  scroll-margin-block: 24px;
+}
+.train-metrics {
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  margin: 10px 0;
+}
+.train-metrics b {
+  display: block;
+  font-size: 15px;
+  color: var(--ink);
+}
+.train-mode button[aria-pressed="true"] {
+  box-shadow:
+    0 1px 4px #24324920,
+    inset 0 0 0 1px #bfd5ff;
+}

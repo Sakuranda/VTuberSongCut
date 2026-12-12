@@ -84,7 +84,7 @@ export function TrainingRun({
   if (pending) reasons.unshift("还有未提交的选区，请先添加、更新或清空。");
   const device = catalog?.devices.find((item) => item.id === settings.device);
   if (device && !device.available)
-    reasons.push("所选设备不可用，请换一台设备。");
+    reasons.push("所选设备不可用，请在训练设置中选择自动或 CPU。");
   if (invalid)
     reasons.push(
       `${invalid.label}应为 ${invalid.min}–${invalid.max}${invalid.step === 1 ? " 的整数" : ""}。`,
@@ -242,6 +242,10 @@ export function TrainingProgress({
   onUseModel: (model: ModelInfo) => void;
 }) {
   const latest = job.history.at(-1);
+  const percent = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value)
+      ? (value * 100).toFixed(1) + "%"
+      : "—";
   const running = job.status === "running" || job.status === "queued";
   const model = job.model;
   return (
@@ -281,7 +285,22 @@ export function TrainingProgress({
       {latest && (
         <details>
           <summary>第 {latest.step} 步验证结果</summary>
-          <pre>{JSON.stringify(latest, null, 2)}</pre>
+          <div className="train-metrics">
+            <div>
+              精确率 <b>{percent(latest.frame_precision)}</b>
+            </div>
+            <div>
+              召回率 <b>{percent(latest.frame_recall)}</b>
+            </div>
+            <div>
+              帧级 F1 <b>{percent(latest.frame_f1)}</b>
+            </div>
+          </div>
+          <p>精确率低时容易误切，召回率低时容易漏歌。这些数值按时间帧统计。</p>
+          <details>
+            <summary>原始指标</summary>
+            <pre>{JSON.stringify(latest, null, 2)}</pre>
+          </details>
           <p>
             {job.mode === "segments"
               ? "来自同批选段留出的约 20%，分数仅供参考。"

@@ -81,6 +81,7 @@ export function TrainingWorkspace({
   const upload = useRef<HTMLInputElement>(null);
   const loaded = useRef(false);
   const working = useRef(false);
+  const progress = useRef<HTMLElement>(null);
   const knownModels = useRef(new Set<string>());
   const dirty =
     !!sample &&
@@ -295,6 +296,9 @@ export function TrainingWorkspace({
       const saved = await saveChanges(dataset);
       const job = await api.startTraining(saved, settings, mode);
       setJobs((list) => [job, ...list.filter((item) => item.id !== job.id)]);
+      requestAnimationFrame(() =>
+        progress.current?.scrollIntoView({ block: "nearest" }),
+      );
     });
   }
   function cancel(id: string) {
@@ -522,7 +526,7 @@ export function TrainingWorkspace({
               </p>
             )}
             {currentJobs.length > 0 && (
-              <section className="panel train-jobs">
+              <section className="panel train-jobs" ref={progress}>
                 <TrainingProgress
                   job={currentJobs[0]}
                   disabled={!!busy}
