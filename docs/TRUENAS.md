@@ -1,0 +1,124 @@
+# TrueNAS 上的录播剪辑台
+
+适用于有持久用户目录、`flock`、`setsid` 和用户定时任务的 Linux 环境。biliup 继续负责录制。拾歌读取同一目录，检测演唱、导出 MP4 并建立待审稿件。**只有人在网页点「确认投稿到 B 站」才会把稿件交给 biliup。**
+
+## 准备用户目录
+
+用运行工作台的普通账户操作，确保 `$HOME` 位于持久存储，允许执行文件。安装布局如下。
+
+| 路径（相对 `$HOME/songcut`） | 用途 |
+| --- | --- |
+| `app/` | 项目源码、已构建的 `apps/web/dist/` 和 `upstream/AutoSlicer-v2/` |
+| `bin/`、`.venv/` | FFmpeg、FFprobe、可选的 Codex CLI 和 Python 虚拟环境 |
+| `data/` | 数据库、模型、预览、导出、投稿草稿和登录资料 |
+| `cache/`、`run/` | 缓存、服务日志、PID 和进程锁 |
+| `service.env`、`start.sh` | 用户配置和定时任务入口 |
+
+将本仓库放在 `$HOME/songcut/app`。可先在开发机的项目根目录构建前端并准备检测引擎，再将这两个产物目录随源码复制到 NAS。它们通常被 Git 忽略。不要把开发机的虚拟环境、凭据或整个 `var/` 复制过去。
+
+```sh
+(cd apps/web && npm ci && npm run build)
+# 仅在还没有 upstream/AutoSlicer-v2 时运行
+python3 scripts/setup_model.py --skip-checkpoint
+```
+
+NAS 上准备 Python 3.11 或 3.12、FFmpeg 和 FFprobe。可将适配该机器的工具放到 `bin/`，也可使用系统已有的可执行文件。以下 CPU 依赖与仓库 Docker 构建使用相同的版本范围。
+
+```sh
+cd "$HOME/songcut"
+umask 077
+mkdir -p bin cache run data/models
+python3 -m venv .venv
+.venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1 torchaudio==2.5.1
+.venv/bin/python -m pip install ./app/services/studio 'numpy>=1.26,<3' 'scipy>=1.12,<2' 'requests>=2.32,<3' 'tensorboard>=2.18,<3'
+install -m 700 app/deploy/truenas/start.sh ./start.sh
+if [ ! -e service.env ]; then
+  install -m 600 app/deploy/truenas/service.env.example ./service.env
+fi
+export PATH="$HOME/songcut/.venv/bin:$HOME/songcut/bin:$PATH"
+command -v flock setsid nohup ffmpeg ffprobe
+test -f app/apps/web/dist/index.html && test -f app/upstream/AutoSlicer-v2/src/infer.py
+```
+
+## 注册主播模型，连接录播目录
+
+[配置示例](../deploy/truenas/service.env.example) 使用 POSIX shell 的 `export` 语法。文件由部署账户自行维护，权限设为 `0600`。更新时保留已有配置。初次部署可先只配置 `SONGCUT_RECORDINGS`，检查历史录播是否完整。
+
+1. 将 `SONGCUT_RECORDINGS` 设为 NAS 上 biliup 的实际录播目录，例如 `/mnt/pool/recordings/biliup`。目录扫描和剪辑只需读取权限。预览与导出保存在 `data/`，应留出足够空间。
+2. 把训练好的兼容 `.pt` 或 `.pth` 文件放在当前账户能读取的位置。可通过工作台导入模型，也可使用下面的注册命令。命令会验证模型、复制到模型库并输出完整的 SHA-256 模型 ID。重复注册相同内容会复用模型。
+3. 将输出的 64 位 ID 填入 `SONGCUT_AUTO_MODEL_ID`。用 `SONGCUT_AUTO_PATTERN='ii7*'` 选择自动处理的文件名，保留引号。清空模型 ID 可关闭自动处理。
+4. 有配套的游戏画面模板时，复制到 `data/models/scene.npz` 并启用 `SONGCUT_SCENE_MODEL`。该模板需与主播及其游戏界面匹配。模板和主播权重均需自行提供。
+
+```sh
+cd "$HOME/songcut"
+sh app/deploy/truenas/register-model.sh "$HOME/models/voice.pt" "主播演唱模型"
+```
+
+`SONGCUT_STREAM_INFER=1` 启用分段解码和有上下文的 CPU 推理，适合内存紧张的 NAS。大规模训练可在开发机完成再注册新权重。切换模型后，历史稿件仍保留原有切点。
+
+## 启动、访问与自动恢复
+
+在部署账户的 `crontab -e` 中新增一行，保留已有任务。也可以在 NAS 定时任务中选择同一用户，每分钟执行同一条命令。确保任务环境中的 `HOME` 指向该用户目录。
+
+```cron
+* * * * * "$HOME/songcut/start.sh"
+```
+
+首次可手动运行一次。脚本在后台启动 API，几秒后检查日志与健康接口。
+
+```sh
+"$HOME/songcut/start.sh"
+tail -n 50 "$HOME/songcut/run/studio.log"
+curl -fsS http://127.0.0.1:8765/api/health
+```
+
+[启动脚本](../deploy/truenas/start.sh) 用 `flock` 非阻塞检查 `run/studio.lock`。已有实例时立即退出。后台监督进程脱离终端，独占锁并把实际 API 进程号写入 `run/studio.pid`。API 和后续任务不会继承锁。服务退出后，下一次定时任务会恢复启动。若进程还在但服务无响应，需检查日志并人工重启。
+
+默认仅监听 NAS 的回环地址。可在电脑上运行下方命令，然后打开 [本机工作台](http://127.0.0.1:8765)。
+
+```sh
+ssh -N -L 8765:127.0.0.1:8765 user@nas
+```
+
+若使用内网地址或 HTTPS 反向代理，设置 `SONGCUT_SERVER=1`、`SONGCUT_SERVER_USERNAME` 和至少 16 个字符的 `SONGCUT_SERVER_PASSWORD`。`SONGCUT_HOST` 填实际监听地址，`SONGCUT_PUBLIC_ORIGIN` 与浏览器地址的协议、主机和端口完全一致，例如 `https://songs.example.com`。反向代理保留原始 Host、Authorization 和媒体 Range 请求。凭据通过加密网络、HTTPS 或 SSH 隧道传输。
+
+## 核对自动剪辑
+
+- 首次索引只建立历史清单。旧录播可用「打开剪辑」手动编辑，或用「检测并导出」进入队列。索引会忽略隐藏文件、符号链接、尚未改名的 `.part` 文件和 `songcut-publish-` 投稿副本。
+- 默认每 15 秒扫描一次。新增且匹配的非空文件在大小和修改时间稳定 90 秒后入队。长时间断流可能提前触发，可增大 `SONGCUT_STABLE_SECONDS`。新录播之间串行处理，避免与训练争用内存。
+- 自动流程先检测演唱，再按需从每段分散取 5 帧检查游戏界面。只有证据充分时才排除。新游戏、无界面的过场、模板缺失或解码失败都可能留待人工判断。复核时保留专唱和跟唱，删除游戏中的随口哼唱。
+- 自动 MP4 位于 `data/exports/<项目 ID>/<片段 ID>.mp4`。中途重启会继续未完成任务。失败可在录播列表中「重试处理」，先检查 `data/jobs/<任务 ID>/detector.log` 和磁盘余量。不要移动仍需剪辑的原始录播。
+
+## 配置投稿并人工复核
+
+1. `SONGCUT_BILIUP_URL` 填从 NAS 可访问的 biliup 网页根地址，不附登录信息和 `/v1`。将 `SONGCUT_BILIUP_WORKDIR` 设为同一录播目录在 biliup 容器内的绝对路径，例如 `/opt`。提交时工作台需要在共享目录创建 MP4 和封面副本，biliup 进程须有权读取这两个文件。
+2. 在工作台连接 biliup 网页账户。该账户需要文件查看、模板编辑、账号管理和投稿权限。B 站账号在 biliup 中添加并登录。网页连接资料保存在 `data/biliup-login.json`，限制该文件访问权限。
+3. `SONGCUT_PERFORMER` 提供默认主播名，`SONGCUT_SOURCE_URL` 提供首次配置时的稿件来源。「投稿设置」可配置账号、分区、标签、来源、封面提示词及标题模板，如 `【{performer}】{title} · {date}`。
+4. 可选安装 Codex CLI，放到 `bin/` 或设置 `SONGCUT_CODEX`，在工作台完成设备授权。初始设置启用自动封面，连接后 Codex 会收到片段截图、标题和提示词。如希望仅在本机处理素材，先在「投稿设置」关闭自动生成封面，复核时选「使用视频截图」。
+5. 从「待复核」打开稿件，播放成片并检查切点，必要时调整后重新导出。核对歌名、稿件类型、来源、封面、账号与标签。定时时间使用浏览器显示的时区，允许 2 小时至 15 天后，留空则即时提交。保存稿件并人工确认后才调用 biliup 投稿。
+6. 「已提交」表示已交给 biliup 排队，最终结果从其上传队列查看。若请求超时或回执不明确，先按 `songcut-publish-` 文件名核对队列，避免重复投稿。排队和结果未明时保留共享目录中的投稿副本。
+
+## 暂停、更新和备份
+
+先等正在处理的导出和投稿结束。暂停自动启动，再检查进程号与命令行。
+
+```sh
+cd "$HOME/songcut"
+touch run/disabled
+ps -p "$(cat run/studio.pid)" -o pid,args
+```
+
+确认进程为本工作台的 `python -m studio.api` 后执行以下命令。若 PID 文件不存在且锁已释放，服务已停止。
+
+```sh
+kill -TERM "$(cat run/studio.pid)"
+flock -w 120 run/studio.lock true
+```
+
+等锁释放后备份 `data/`、`service.env` 和原始录播。记录当前应用的 Git 版本，以便恢复对应的前后端。更新 `app/`、前端产物和依赖时保留用户目录与数据路径。不要删除正在使用的锁文件。日志按需在停机期间归档。完成后恢复自动启动。
+
+```sh
+cd "$HOME/songcut"
+rm -f run/disabled
+./start.sh
+```
