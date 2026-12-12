@@ -1,0 +1,212 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from threading import Lock
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from studio.adapters.autoslicer import AutoSlicerDetector
+from studio.adapters.media import FFmpegMedia
+from studio.config import Settings
+from studio.domain import Clip
+from studio.jobs import JobRunner
+from studio.recordings import Recordings
+from studio.service import Studio
+from studio.store import ConflictError, Store
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    folder = tmp_path / "recordings"
+    folder.mkdir()
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(folder))
+    monkeypatch.setenv("SONGCUT_AUTO_MODEL_ID", "voice")
+    cfg = Settings(tmp_path, tmp_path / "data", tmp_path / "engine", tmp_path / "voice.pt")
+    store = Store(cfg.data / "studio.sqlite3")
+    media = SimpleNamespace(ffmpeg="ffmpeg", probe=lambda p: (90000, True), source_fps=lambda p: 30)
+    lib = SimpleNamespace(resolve=lambda name: (SimpleNamespace(metadata={}), cfg.checkpoint))
+    training = SimpleNamespace(jobs=lambda: [])
+    runner = JobRunner(store)
+    studio = Studio(cfg.data, store, runner, None, media)
+    args = cfg, store, lib, media, studio, training, Lock(), None
+    try:
+        yield Recordings(*args), args
+    finally:
+        runner.close()
+
+
+def put(path, data=b"clip"):
+    path.write_bytes(data)
+    os.utime(path, (1000, 1000))
+    return path
+
+
+def test_unconfigured_service_does_not_scan_or_start(setup, monkeypatch):
+    _, args = setup
+    monkeypatch.delenv("SONGCUT_RECORDINGS")
+    service = Recordings(*args)
+    service.start()
+    assert not service.thread.is_alive()
+    assert not service.listing()["enabled"] and not service.listing()["auto"]
+    with pytest.raises(KeyError):
+        service.open("any")
+    service.close()
+
+
+def test_baseline_and_growth_with_restart(setup, monkeypatch):
+    service, args = setup
+    put(service.root / "songcut-publish-ready.mp4")
+    put(service.root / "ii7-1.flv.part")
+    put(service.root / "ii7-0.flv")
+    (service.root / "outside.mp4").symlink_to(put(service.root.parent / "outside.mp4"))
+    (service.root / "clips").mkdir()
+    put(service.root / "clips" / "other.mp4")
+    t = 2000
+    monkeypatch.setattr("studio.recordings.time", SimpleNamespace(time=lambda: t))
+    service.scan()
+    assert sorted((r["name"], r["status"]) for r in service.listing()["items"]) == [
+        ("clips/other.mp4", "ready"), ("ii7-0.flv", "ready")]
+    path = put(service.root / "ii7-1.flv")
+    put(service.root / "someone.mp4")
+    service.scan()
+    first = next(i for i in service.listing()["items"] if i["name"] == path.name)
+    assert first["status"] == "recording"
+    with pytest.raises(ConflictError):
+        service.open(first["id"])
+    t += 80
+    put(path, b"still writing")
+    service.scan()
+    service = Recordings(*args)
+    t += 20
+    service.scan()
+    states = {r["name"]: r["status"] for r in service.listing()["items"]}
+    assert states["ii7-1.flv"] == "recording" and states["someone.mp4"] == "ready"
+    t += 71
+    service.scan()
+    assert [r["name"] for r in service.listing()["items"] if r["status"] == "queued"] == [path.name]
+    path.unlink()
+    service.scan()
+    assert path.name not in [r["name"] for r in service.listing()["items"]]
+
+
+def test_http_open_and_queue_are_idempotent(setup):
+    service, _ = setup
+    path = put(service.root / "ii7.mp4")
+    service.scan()
+    app = FastAPI()
+    app.include_router(service.router)
+    with TestClient(app) as client:
+        row, = client.get("/api/recordings").json()["items"]
+        prefix = "/api/recordings/" + row["id"]
+        project = client.post(prefix + "/open").json()
+        assert client.post(prefix + "/open").json() == project
+        assert project["source_file"] == str(path) and project["detector_model_id"] == "voice"
+        assert client.post(prefix + "/process").json()["status"] == "queued"
+        assert client.post(prefix + "/process").json()["status"] == "queued"
+    assert len(service.store.projects()) == 1
+    put(path, b"new content")
+    with pytest.raises(ConflictError):
+        service.open(row["id"])
+
+
+def test_detect_and_resume_failed_draft_without_overwriting_edits(setup, monkeypatch):
+    service, args = setup
+    put(service.root / "ii7.mp4")
+    service.scan()
+    row, = service.listing()["items"]
+    ident = row["id"]
+    project = service.open(ident)
+    manual = Clip(start_ms=0, end_ms=2500, title="手动")
+    project.clips = [manual]
+    service.store.save(project, 0)
+    seen = []
+    def detect(*args):
+        seen.append("detect")
+        return [Clip(start_ms=i, end_ms=i+1000, detection="autoslicer") for i in [2000, 4000, 6000, 8000]]
+    def broken(project, clip, output):
+        seen.append(clip.start_ms)
+        if clip.start_ms == 6000:
+            raise RuntimeError("模拟草稿失败")
+    monkeypatch.setattr(AutoSlicerDetector, "detect", detect)
+    monkeypatch.setattr(Recordings, "_export", lambda self, project, clip: Path(clip.id))
+    service.filter_clips = lambda path, clips: clips[:-1]
+    service.on_export = broken
+    service.process(ident)
+    with pytest.raises(RuntimeError, match="草稿失败"):
+        service._run(ident, "job")
+    assert seen == ["detect", 4000, 6000]
+    assert service._item(ident)["status"] == "failed"
+    assert service.store.get(ident).clips[0] == manual
+    assert service.process(ident)["status"] == "queued"
+    service._status(ident, "exporting", "模拟重启")
+    reboot = Recordings(*args)
+    reboot.scan()
+    assert reboot._item(ident)["status"] == "queued"
+    reboot.on_export = lambda p, c, f: seen.append(c.start_ms)
+    reboot._run(ident, "restart")
+    assert seen == ["detect", 4000, 6000, 6000]
+    assert reboot.process(ident)["status"] == "review"
+    assert reboot._item(ident)["clips"] == 3
+
+
+def test_filtered_empty_and_processing_interlock(setup, monkeypatch):
+    service, _ = setup
+    put(service.root / "ii7.mp4")
+    service.scan()
+    ident = service.listing()["items"][0]["id"]
+    service.process(ident)
+    service.training.jobs = lambda: [{"status": "running"}]
+    service._dispatch()
+    assert not service.store.jobs()
+    service.training.jobs = lambda: []
+    service.filter_clips = lambda path, clips: []
+    monkeypatch.setattr(AutoSlicerDetector, "detect", lambda *_: [Clip(start_ms=0, end_ms=1000)])
+    service._dispatch()
+    service.studio.runner.close()
+    job, = service.store.jobs()
+    assert job.status == "succeeded"
+    assert service._item(ident)["status"] == "empty"
+    assert not (service.config.data / "exports").exists()
+
+
+def test_delete_during_export_does_not_publish_or_resurrect_clip(setup, monkeypatch):
+    service, _ = setup
+    put(service.root / "ii7.mp4")
+    service.scan()
+    ident = service.listing()["items"][0]["id"]
+    monkeypatch.setattr(AutoSlicerDetector, "detect", lambda *_: [Clip(start_ms=0, end_ms=1000)])
+    def delete_clip(project, clip):
+        project.clips.remove(clip)
+        service.store.save(project, project.revision)
+        return Path("ignored")
+    monkeypatch.setattr(service, "_export", delete_clip)
+    service.on_export = lambda *_: pytest.fail("Should not publish a deleted clip")
+    service._run(ident, "test")
+    assert service.store.get(ident).clips == []
+    assert service._item(ident)["clips"] == 0
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="requires media tools")
+def test_mp4_copy_real_video_and_unsupported_codec_fallback(setup, monkeypatch):
+    service, _ = setup
+    media = service.media = FFmpegMedia()
+    monkeypatch.setattr(media, "ffmpeg", shutil.which("ffmpeg"))
+    for codec in ["libx264", "mpeg4"]:
+        path = service.root / f"ii7-{codec}.mp4"
+        subprocess.run([media.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=size=160x120:rate=30",
+                        "-f", "lavfi", "-i", "sine=frequency=500", "-t", "3", "-c:v", codec, "-c:a", "aac",
+                        str(path)], check=True)
+        os.utime(path, (1000, 1000))
+        duration, _ = media.probe(path)
+        project = SimpleNamespace(id=codec, has_video=True, duration_ms=duration, source_name=path.name,
+                                  source_file=str(path), source_fps=30)
+        clip = Clip(start_ms=711, end_ms=2391)
+        output = service._export(project, clip)
+        assert output == service.config.data / "exports" / codec / (clip.id + ".mp4")
+        probe = media._probe_data(output)
+        assert [s["codec_name"] for s in probe["streams"]] == ["h264", "aac"]
+        assert abs(float(probe["format"]["duration"]) - 1.68) < .15
