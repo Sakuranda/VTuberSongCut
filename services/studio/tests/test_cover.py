@@ -1,0 +1,124 @@
+"""Exercise the actual image conversion with synthetic media and a fake Codex CLI."""
+import os
+import subprocess
+import sys
+import tempfile
+from textwrap import dedent
+
+import imageio_ffmpeg
+import pytest
+
+from studio import cover
+
+
+@pytest.fixture
+def ffmpeg(monkeypatch):
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    monkeypatch.setenv("SONGCUT_FFMPEG", exe)
+    return exe
+
+
+def encode(exe, path, source):
+    subprocess.run([exe, "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source,
+                    "-frames:v", "1", str(path)], check=True)
+
+
+def pixels(ffmpeg, image):
+    assert image.read_bytes().startswith(b"\xff\xd8\xff")
+    assert image.stat().st_size <= 1024 * 1024
+    rgb = subprocess.check_output(
+        [ffmpeg, "-nostdin", "-v", "error", "-i", str(image), "-frames:v", "1",
+         "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+    assert len(rgb) == 1280 * 720 * 3
+    return rgb
+
+
+def fake_cli(tmp_path, monkeypatch, script):
+    if os.name != "posix":
+        pytest.skip("executable test scripts require POSIX")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("SONGCUT_TEST_SECRET", "test-only")
+    exe = tmp_path / "mock codex"
+    exe.write_text(f"#!{sys.executable}\n" + dedent("""
+        import os, sys, shutil, time
+        from pathlib import Path
+        args = sys.argv[1:]
+        work = Path.cwd()
+        assert args == ["exec", "--skip-git-repo-check", "--ephemeral", "--sandbox",
+                        "workspace-write", "-C", str(work), "-i", str(work / "frame.jpg"),
+                        "-o", str(work / "reply.json"), "-"]
+        assert "SONGCUT_TEST_SECRET" not in os.environ
+        assert (work / "frame.jpg").is_file()
+        prompt = sys.stdin.buffer.read().decode("utf-8")
+    """) + dedent(script), encoding="utf-8")
+    exe.chmod(0o700)
+    return str(exe)
+
+
+def test_snapshot_uses_the_middle_of_the_export(tmp_path, ffmpeg):
+    video, dest = tmp_path / "clip.mp4", tmp_path / "frame.jpg"
+    subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=red:s=320x180:d=0.5[r];color=c=blue:s=320x180:d=1.5[b];[r][b]concat=n=2",
+                    str(video)], check=True)
+    cover.snapshot(ffmpeg, video, dest, 2000)
+    assert pixels(ffmpeg, dest)[2] > 230
+
+
+def test_snapshot_keeps_entire_portrait_frame_and_retries_short_clips(tmp_path, ffmpeg):
+    video, dest = tmp_path / "片段.mp4", tmp_path / "reviews" / "frame.jpg"
+    encode(ffmpeg, video, "color=c=red:s=160x240:d=0.1")
+    cover.snapshot(ffmpeg, video, dest, 60000)
+    rgb = pixels(ffmpeg, dest)
+    assert rgb[0] < 10
+    assert rgb[(360 * 1280 + 640) * 3] > 230
+    before = dest.read_bytes()
+    with pytest.raises(RuntimeError):
+        cover.snapshot(ffmpeg, tmp_path / "missing.mp4", dest, 100)
+    assert dest.read_bytes() == before
+
+
+@pytest.mark.parametrize(("reply", "expected"), [
+    ('{"song_title": "静夜"}', "静夜"), ("not valid JSON", ""), ('{"song_title": ""}', ""),
+])
+def test_codex_generates_cover_in_private_workspace(tmp_path, ffmpeg, monkeypatch, reply, expected):
+    frame, dest = tmp_path / "unused-in-prompt.jpg", tmp_path / "cover.jpg"
+    encode(ffmpeg, frame, "color=c=red:s=160x240")
+    art = tmp_path / "fake result.png"
+    encode(ffmpeg, art, "color=c=blue:s=320x200")
+    exe = fake_cli(tmp_path, monkeypatch, f"""
+        assert "海边" in prompt and "《静夜》" in prompt and "imagegen" in prompt
+        assert "unused-in-prompt" not in prompt
+        shutil.copyfile({str(art)!r}, "cover.png")
+        Path("reply.json").write_text({reply!r}, encoding="utf-8")
+    """)
+    assert cover.generate(exe, frame, dest, "海边", "《静夜》") == expected
+    assert pixels(ffmpeg, dest)[2] > 230
+    assert not list(tmp_path.glob("songcut-cover-*"))
+
+
+@pytest.mark.parametrize("script", [
+    'print("not-for-client", file=sys.stderr); sys.exit(1)',
+    'Path("cover.png").symlink_to("frame.jpg")',
+    'Path("cover.png").write_text("not-an-image")',
+    'Path("reply.json").write_text("{}")',
+])
+def test_failed_generation_never_replaces_existing_cover_or_echoes_stderr(tmp_path, monkeypatch, script):
+    frame, dest = tmp_path / "frame.jpg", tmp_path / "cover.jpg"
+    frame.write_bytes(b"sample")
+    dest.write_bytes(b"previous")
+    exe = fake_cli(tmp_path, monkeypatch, script)
+    with pytest.raises(RuntimeError) as error:
+        cover.generate(exe, frame, dest, "", "")
+    assert "not-for-client" not in str(error.value)
+    assert dest.read_bytes() == b"previous"
+    assert not list(tmp_path.glob("songcut-cover-*"))
+
+
+def test_timeout_cleans_up_the_generation(tmp_path, monkeypatch):
+    monkeypatch.setattr(cover, "_CODEX_TIMEOUT", .4)
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"sample")
+    exe = fake_cli(tmp_path, monkeypatch, "time.sleep(30)")
+    with pytest.raises(RuntimeError, match="超时"):
+        cover.generate(exe, frame, tmp_path / "cover.jpg", "", "")
+    assert not list(tmp_path.glob("songcut-cover-*"))
