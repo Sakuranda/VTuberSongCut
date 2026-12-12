@@ -33,6 +33,7 @@
 | 精细调整切点 | 放大波形、拖选并试听，使用时间戳、I/O 快捷键和方向键微调 |
 | 多种歌词样式 | 导入 LRC，使用单行、经典双行或左右双行 KTV 布局 |
 | 灵活导出 | 多段分别保存或合并，自定义文件名，支持 MP4、MOV、MKV 和 MP3 |
+| TrueNAS 录播库 | 自动检测 biliup 的新录播并导出 MP4，支持在线剪辑、封面生成、人工复核和定时投稿 |
 | 视频和音频参数 | 可选 H.264 / HEVC、分辨率、帧率、画质和码率 |
 | 两种使用方式 | 个人电脑桌面应用，或通过浏览器访问自托管服务器 |
 
@@ -123,6 +124,7 @@ git clone https://github.com/Sakuranda/VTuberSongCut.git && cd VTuberSongCut
 - [常见问题](docs/FAQ.md) — 模型选择、标注快捷键、剪辑和导出命名
 - [模型使用说明](docs/MODELS.md) — 模型来源、格式及 AutoSlicer 使用方法
 - [服务器部署](docs/DEPLOYMENT.md) — Docker、域名与数据持久化
+- [TrueNAS 与 biliup](docs/TRUENAS.md) — 自动切片、账号连接、复核和投稿
 - [发行维护](docs/RELEASING.md) — 自动构建与发布流程
 - [架构设计](docs/ARCHITECTURE.md) · [路线图](docs/ROADMAP.md)
 
