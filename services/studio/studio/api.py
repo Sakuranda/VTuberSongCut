@@ -10,6 +10,8 @@ from threading import Lock
 from typing import Literal
 from uuid import uuid4
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Form
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -143,6 +145,13 @@ def create_app(settings: Settings | None = None):
     @app.exception_handler(ValueError)
     async def invalid(request, error):
         return JSONResponse({"detail": str(error)}, status_code=422)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation(request, error):
+        # Do not echo a raw credential from a malformed login form.
+        if request.url.path.rstrip("/") == "/api/connections/biliup":
+            return JSONResponse({"detail": "请检查 biliup 网页用户名和密码"}, status_code=422)
+        return await request_validation_exception_handler(request, error)
 
     @app.get("/api/health")
     def health():

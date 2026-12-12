@@ -37,7 +37,7 @@ class Connections:
         self.message = self.code = self.url = ""
         self.cache_until = 0
         self.router = APIRouter(prefix="/api/connections")
-        self.router.add_api_route("", self.view, methods=["GET"])
+        self.router.add_api_route("", self.refresh, methods=["GET"])
         self.router.add_api_route("/biliup", self.login, methods=["PUT"])
         self.router.add_api_route("/codex/start", self.start, methods=["POST"])
         self.router.add_api_route("/codex/cancel", self.cancel, methods=["POST"])
@@ -64,6 +64,12 @@ class Connections:
                          ("已连接 Codex" if status["codex"] else "等待设备授权" if self.exe else "服务器未安装 Codex"))
             return dict(codex=codex, biliup=dict(configured=self.file.is_file() or bool(os.getenv("SONGCUT_BILIUP_USERNAME")
                         or os.getenv("SONGCUT_BILIUP_COOKIE_FILE")), connected=self.bili.connected, message=status["message"]))
+
+    def refresh(self):
+        with self.lock:
+            if not self.pending:
+                self.cache_until = 0
+        return self.view()
 
     def login(self, body: Login):
         values = dict(username=body.username.strip(), password=body.password.get_secret_value())
