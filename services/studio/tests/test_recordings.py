@@ -237,3 +237,12 @@ def test_start_of_recording_does_not_seek_past_first_flv_keyframe(tmp_path, monk
         {"codec_name": "h264", "duration": "5.0"}, {"codec_name": "aac", "duration": "5.0"}]})
     media.review_video(SimpleNamespace(source_file=str(source)), Clip(start_ms=0, end_ms=5000), tmp_path)
     assert calls[0][:2] == ["-i", str(source)] and "-ss" not in calls[0]
+
+
+def test_subtitle_sidecar_does_not_replace_review_mp4(tmp_path, monkeypatch):
+    media = FFmpegMedia()
+    clip = Clip(start_ms=0, end_ms=12000)
+    clip.subtitle.enabled = True
+    movie = tmp_path / "video.mp4"
+    monkeypatch.setattr(media, "render_selection", lambda *a, **kw: [tmp_path / "lyrics.ass", movie])
+    assert media.review_video(SimpleNamespace(source_file="song.flv"), clip, tmp_path) == movie

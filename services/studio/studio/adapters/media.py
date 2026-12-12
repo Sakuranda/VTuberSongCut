@@ -247,7 +247,8 @@ class FFmpegMedia:
             except (RuntimeError, ValueError, KeyError):
                 pass
             target.unlink(missing_ok=True)
-        video, = self.render_selection(project, [clip], output, settings, merge=False, on_progress=on_progress)
+        files = self.render_selection(project, [clip], output, settings, merge=False, on_progress=on_progress)
+        video, = (path for path in files if path.suffix == ".mp4")
         return video
 
     def render_selection(self, project: Project, clips: list[Clip], output: Path, settings: ExportSettings,
