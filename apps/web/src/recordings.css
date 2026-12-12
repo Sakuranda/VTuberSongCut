@@ -1,0 +1,438 @@
+.nas-workspace {
+  max-width: 1330px;
+  margin: 12px auto;
+  display: grid;
+  gap: 18px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.nas-top,
+.nas-top p,
+.nas-actions,
+.nas-tools,
+.nas-file,
+.nas-connections summary,
+.connection-footer,
+.nas-connections summary strong,
+.publish-check,
+.publish-media .section-head a,
+.connection-grid form,
+.device-link a {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.nas-top,
+.nas-tools,
+.connection-footer {
+  justify-content: space-between;
+  gap: 16px;
+}
+.nas-top p,
+.nas-state small,
+.nas-file small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.nas-top p {
+  margin-top: 5px;
+  flex-wrap: wrap;
+}
+.nas-actions {
+  flex-wrap: wrap;
+}
+.nas-actions button,
+.connection-grid button {
+  white-space: nowrap;
+}
+.nas-connections {
+  padding: 0 20px;
+}
+.nas-connections summary {
+  list-style: none;
+  gap: 24px;
+  padding: 15px 0;
+  color: var(--muted);
+}
+.nas-connections summary::-webkit-details-marker {
+  display: none;
+}
+.nas-connections summary strong {
+  color: var(--ink);
+}
+.nas-connections summary strong svg,
+.nas-file > svg {
+  color: var(--accent);
+}
+.nas-connections summary > svg {
+  margin-left: auto;
+}
+.nas-connections[open] summary > svg {
+  transform: rotate(180deg);
+}
+.connection-grid {
+  border-top: 1px solid var(--line);
+  padding: 18px 0;
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+  gap: 20px;
+}
+.connection-grid section {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+  justify-items: start;
+  gap: 12px;
+}
+.connection-grid form {
+  align-items: flex-end;
+  flex-wrap: wrap;
+  width: 100%;
+}
+.connection-grid form label {
+  flex: 1;
+  min-width: 125px;
+}
+.connection-footer {
+  padding-bottom: 14px;
+}
+.device-link {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+.device-link code {
+  font-size: 17px;
+  user-select: all;
+  color: var(--ink);
+  background: var(--soft);
+  padding: 3px 9px;
+  border-radius: 5px;
+}
+.nas-tools {
+  padding: 16px 20px;
+}
+.nas-tools .segments {
+  width: auto;
+}
+.nas-tools .segments button {
+  flex: none;
+  white-space: nowrap;
+  padding: 5px 14px;
+}
+.nas-tools .segments span {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.nas-search {
+  position: relative;
+}
+.nas-search svg {
+  position: absolute;
+  top: 11px;
+  left: 10px;
+  color: var(--muted);
+}
+.nas-search input {
+  padding-left: 33px;
+  width: clamp(180px, 22vw, 305px);
+}
+.nas-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(140px, 24%) 240px;
+  align-items: center;
+  gap: 16px;
+  padding: 17px 20px;
+  border-top: 1px solid var(--line);
+}
+.nas-row:hover {
+  background: #fafcff;
+}
+.nas-row .nas-actions {
+  justify-content: end;
+}
+.nas-file {
+  gap: 13px;
+}
+.nas-file > div,
+.nas-file,
+.nas-state {
+  min-width: 0;
+}
+.nas-file small,
+.nas-file strong,
+.nas-state small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.nas-file strong {
+  font-weight: 600;
+}
+.nas-file img {
+  border-radius: 6px;
+  width: 80px;
+  aspect-ratio: 16/9;
+  object-fit: cover;
+}
+.nas-file small,
+.nas-state small:not(:empty) {
+  margin-top: 4px;
+}
+.nas-state span {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  background: var(--soft);
+  font-size: 12px;
+  font-weight: 550;
+  padding: 3px 9px;
+  border-radius: 6px;
+}
+.nas-state span:is([data-state="review"], [data-state="submitted"]) {
+  color: var(--success);
+  background: #e8f8f0;
+}
+.nas-state span:is([data-state="empty"], [data-state="ready"]) {
+  color: var(--muted);
+  background: #f0f4f8;
+}
+.nas-state span:is([data-state="failed"], [data-state="uncertain"]) {
+  color: var(--danger);
+  background: #fff0f1;
+}
+.nas-empty {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  padding: 80px 12px;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+}
+.nas-workspace .banner {
+  margin: 0;
+}
+.publish-review,
+.publish-media,
+.publish-fields,
+.publish-settings {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: 14px;
+}
+.studio-dialog:has(.publish-review) {
+  width: min(1020px, 95vw);
+}
+.studio-dialog:has(.publish-settings) {
+  width: min(700px, 94vw);
+}
+.publish-review {
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+  gap: 25px;
+}
+.publish-review form {
+  min-width: 0;
+}
+.publish-review form .banner {
+  margin: 12px 0 0;
+}
+.publish-media {
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.publish-media video,
+.publish-media img,
+.publish-poster {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16/9;
+  object-fit: contain;
+  border-radius: 8px;
+  background: #161d2d;
+}
+.publish-media img {
+  max-height: 165px;
+  background: #eef2f8;
+}
+.publish-poster {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  background: #f4f7fb;
+  aspect-ratio: unset;
+  min-height: 110px;
+  border: 1px dashed var(--line);
+  font-size: 13px;
+}
+.publish-media .section-head a {
+  font-size: 13px;
+}
+.publish-media .nas-actions + h3 {
+  margin-top: 6px;
+}
+.publish-fields {
+  border: none;
+  padding: 0;
+}
+.publish-fields .field-row > :first-child {
+  flex: 1.5;
+}
+.publish-fields textarea {
+  resize: vertical;
+}
+.publish-check {
+  font-size: 13px;
+  cursor: pointer;
+}
+.publish-error,
+.studio-dialog footer span.publish-error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.studio-dialog footer.review-footer {
+  flex-wrap: wrap;
+}
+.studio-dialog .review-footer span {
+  flex: 1 1 245px;
+}
+@media (max-width: 1020px) {
+  .is-nas .brand small,
+  .is-nas .app-info .connection {
+    display: none;
+  }
+  .nas-row {
+    grid-template-columns: minmax(0, 1fr) minmax(100px, 20%) 229px;
+    gap: 12px;
+    padding: 14px 16px;
+  }
+  .nas-tools {
+    padding: 14px 16px;
+  }
+  .nas-tools .segments button {
+    padding-inline: 9px;
+  }
+}
+@media (max-width: 780px) {
+  .nas-workspace {
+    margin-top: 0;
+    gap: 12px;
+  }
+  .nas-top,
+  .nas-tools {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .nas-top p {
+    display: block;
+  }
+  .nas-top .connection {
+    display: inline-flex;
+    padding-left: 3px;
+  }
+  .nas-top h1 {
+    font-size: 21px;
+  }
+  .nas-tools {
+    padding: 12px;
+  }
+  .nas-tools .segments button {
+    flex: 1;
+    padding-inline: 3px;
+  }
+  .nas-search input {
+    width: 100%;
+  }
+  .nas-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+    padding: 14px;
+  }
+  .nas-file {
+    grid-column: 1/-1;
+    gap: 10px;
+  }
+  .nas-state:has(small:not(:empty)) {
+    grid-column: 1/-1;
+  }
+  .nas-state:has(small:not(:empty)) + .nas-actions {
+    grid-column: 1/-1;
+    justify-content: start;
+  }
+  .nas-actions button {
+    padding-inline: 9px;
+  }
+  .nas-connections {
+    padding: 0 13px;
+  }
+  .nas-connections summary {
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .connection-grid,
+  .publish-review {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .publish-media video {
+    max-height: 240px;
+  }
+  .publish-fields .field-row {
+    flex-wrap: wrap;
+  }
+  .publish-fields .field-row > :first-child {
+    flex-basis: 100%;
+  }
+  .is-nas + .app-main .project-tools {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 565px) {
+  .is-nas .top-content nav button svg,
+  .is-nas .brand > span {
+    display: none;
+  }
+  .is-nas .top-content nav {
+    gap: 4px;
+  }
+  .is-nas .top-content {
+    gap: 4px;
+    padding-inline: 9px;
+  }
+  .is-nas + .app-main .project-tools > button {
+    padding-inline: 7px;
+  }
+  .nas-tools .segments button {
+    display: grid;
+    gap: 2px;
+    justify-items: center;
+    font-size: 12px;
+  }
+  .nas-connections summary {
+    gap: 7px;
+    justify-content: space-between;
+  }
+  .nas-connections summary strong {
+    font-size: 13px;
+  }
+  .nas-connections summary .connection {
+    font-size: 11px;
+    gap: 5px;
+  }
+  .nas-connections summary > svg {
+    margin-left: 0;
+  }
+  .studio-dialog footer.review-footer {
+    gap: 8px;
+  }
+  .studio-dialog .review-footer span {
+    flex-basis: 100%;
+  }
+}
+
+.biliup-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 550;
+}

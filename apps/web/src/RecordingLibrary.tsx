@@ -1,0 +1,305 @@
+import { useState } from "react";
+import { ConnectionPanel } from "./ConnectionPanel";
+import {
+  CircleCheck,
+  Clapperboard,
+  FolderOpen,
+  RefreshCw,
+  Search,
+  Settings2,
+  Video,
+} from "lucide-react";
+import { api, ApiError } from "./api";
+import type { Draft, Publishing, RecordingLibrary as Library } from "./api";
+import {
+  activeDraft,
+  activeRecording,
+  draftStatus,
+  rowStatus,
+} from "./recordings";
+import { usePolling } from "./usePolling";
+import { formatTimecode } from "./editing";
+
+const date = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+export const errorText = (err: unknown) =>
+  err instanceof Error ? err.message : "无法完成操作，请重试。";
+
+export function useLibrary(active: boolean) {
+  const [catalog, setCatalog] = useState<Library | null>(null);
+  const [publishing, setPublishing] = useState<Publishing | null>(null);
+  const [count, setCount] = useState(0);
+  const [error, setError] = useState("");
+  function refresh() {
+    setCount((n) => n + 1);
+  }
+  usePolling(
+    async (signal) => {
+      let received = false;
+      try {
+        const library = await api.recordings(signal);
+        if (signal.aborted) return;
+        received = true;
+        setCatalog(library);
+        if (!library.enabled) return false;
+        const data = await api.publishing(signal);
+        if (signal.aborted) return;
+        setPublishing(data);
+        setError("");
+      } catch (err) {
+        if (signal.aborted) return;
+        if (
+          err instanceof ApiError &&
+          err.status === 404 &&
+          !catalog &&
+          !received
+        ) {
+          setCatalog({ enabled: false, auto: false, items: [] });
+          return false;
+        }
+        setError(errorText(err));
+      }
+    },
+    !catalog || (active && catalog.enabled),
+    5000,
+    String(count),
+  );
+  return { catalog, publishing, error, refresh, setPublishing };
+}
+
+type Filter = "all" | "review" | "busy" | "history";
+export function RecordingLibrary({
+  library,
+  blocked,
+  onOpen,
+  onReview,
+  onSettings,
+  openError,
+}: {
+  library: ReturnType<typeof useLibrary>;
+  blocked: boolean;
+  onOpen: (id: string) => Promise<void>;
+  onReview: (d: Draft) => void;
+  onSettings: () => void;
+  openError: string;
+}) {
+  const { catalog, publishing, error, refresh } = library;
+  const [filter, setFilter] = useState<Filter>("all");
+  const [query, setQuery] = useState("");
+  const [pending, setPending] = useState("");
+  const [actionError, setActionError] = useState("");
+  if (!catalog?.enabled) return null;
+  const drafts = publishing?.items ?? [];
+  const review = drafts.filter(
+    (d) => !activeDraft(d) && d.status !== "submitted",
+  );
+  const processing = catalog.items.filter(activeRecording);
+  const preparing = drafts.filter(activeDraft);
+  const history = drafts.filter((d) => d.status === "submitted");
+  const tabs: [Filter, string, number][] = [
+    ["all", "全部录播", catalog.items.length],
+    ["review", "待复核", review.length],
+    ["busy", "处理中", processing.length + preparing.length],
+    ["history", "已提交", history.length],
+  ];
+  const q = query.toLocaleLowerCase().trim();
+  const rows = (
+    filter === "all" ? catalog.items : filter === "busy" ? processing : []
+  ).filter((i) => i.name.toLocaleLowerCase().includes(q));
+  const cards = (
+    filter === "review"
+      ? review
+      : filter === "busy"
+        ? preparing
+        : filter === "history"
+          ? history
+          : []
+  ).filter((i) =>
+    [i.source_name, i.clip_title, i.title].some((s) =>
+      s.toLocaleLowerCase().includes(q),
+    ),
+  );
+  async function action(id: string, open: boolean) {
+    setPending(id);
+    setActionError("");
+    try {
+      if (open) await onOpen(id);
+      else await api.processRecording(id);
+      refresh();
+    } catch (err) {
+      setActionError(errorText(err));
+    } finally {
+      setPending("");
+    }
+  }
+  return (
+    <section className="nas-workspace" aria-label="录播库">
+      <div className="nas-top">
+        <div>
+          <h1>录播库</h1>
+          <p>
+            <span className="connection" data-online={catalog.auto}>
+              {catalog.auto ? "自动切片已开启" : "手动处理"}
+            </span>{" "}
+            · {catalog.auto ? "匹配的录播完成后自动检测并导出 MP4。" : ""}
+            每次投稿都需人工确认。
+          </p>
+        </div>
+        <div className="nas-actions">
+          <button onClick={refresh}>
+            <RefreshCw size={15} />
+            刷新
+          </button>
+          <button disabled={!publishing} onClick={onSettings}>
+            <Settings2 size={15} />
+            投稿设置
+          </button>
+        </div>
+      </div>
+      <ConnectionPanel onChange={refresh} />
+      {(actionError || openError || catalog.error || error) && (
+        <div className="banner error" role="alert">
+          {actionError || openError || catalog.error || error}
+          <button
+            onClick={() => {
+              setActionError("");
+              refresh();
+            }}
+          >
+            刷新
+          </button>
+        </div>
+      )}
+      <div className="panel nas-list">
+        <div className="nas-tools">
+          <div className="segments">
+            {tabs.map(([key, label, total]) => (
+              <button
+                key={key}
+                aria-pressed={filter === key}
+                onClick={() => setFilter(key)}
+              >
+                {label}
+                <span>{total}</span>
+              </button>
+            ))}
+          </div>
+          <label className="nas-search">
+            <Search size={16} />
+            <input
+              type="search"
+              aria-label="搜索录播或稿件"
+              value={query}
+              placeholder={
+                filter === "all" ? "搜索录播文件名" : "搜索标题或录播名"
+              }
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+        </div>
+        {cards.map((d) => (
+          <div className="nas-row" key={d.id}>
+            <div className="nas-file">
+              {d.has_cover ? (
+                <img src={api.draftAsset(d, "cover")} loading="lazy" alt="" />
+              ) : (
+                <Clapperboard size={22} />
+              )}
+              <div>
+                <strong>{d.title || d.clip_title}</strong>
+                <small>
+                  {d.source_name} · {formatTimecode(d.start_ms).slice(0, -4)} –{" "}
+                  {formatTimecode(d.end_ms).slice(0, -4)}
+                </small>
+              </div>
+            </div>
+            <div className="nas-state">
+              <span data-state={d.status}>{draftStatus[d.status]}</span>
+              <small>{d.message}</small>
+            </div>
+            <div className="nas-actions">
+              <button
+                className={d.status === "review" ? "primary" : ""}
+                disabled={blocked}
+                onClick={() => onReview(d)}
+              >
+                <CircleCheck size={15} />
+                {d.status === "review" ? "复核投稿" : "查看稿件"}
+              </button>
+            </div>
+          </div>
+        ))}
+        {rows.map((r) => {
+          const busy = !!pending || blocked || activeRecording(r);
+          const draft = review.find((d) => d.project_id === r.project_id);
+          return (
+            <div className="nas-row" key={r.id}>
+              <div className="nas-file">
+                <Video size={22} />
+                <div>
+                  <strong>{r.name}</strong>
+                  <small>
+                    {date.format(r.mtime * 1000)} ·{" "}
+                    {r.size_bytes < 1024 ** 3
+                      ? (r.size_bytes / 1024 ** 2).toFixed(1) + " MB"
+                      : (r.size_bytes / 1024 ** 3).toFixed(2) + " GB"}
+                    {r.clips > 0 ? " · " + r.clips + " 个片段" : ""}
+                  </small>
+                </div>
+              </div>
+              <div className="nas-state">
+                <span data-state={r.status}>{rowStatus[r.status]}</span>
+                <small>{r.message}</small>
+              </div>
+              <div className="nas-actions">
+                <button disabled={busy} onClick={() => void action(r.id, true)}>
+                  <FolderOpen size={15} />
+                  {pending === r.id ? "请稍候…" : "打开剪辑"}
+                </button>
+                {draft ? (
+                  <button
+                    className="primary"
+                    onClick={() => onReview(draft)}
+                    disabled={busy}
+                  >
+                    复核投稿
+                  </button>
+                ) : !activeRecording(r) && r.status !== "review" ? (
+                  <button
+                    disabled={busy}
+                    title="检测演唱并将片段导出为 MP4，不会直接投稿"
+                    onClick={() => void action(r.id, false)}
+                  >
+                    {r.status === "failed" ? "重试处理" : "检测并导出"}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          );
+        })}
+        {!rows.length && !cards.length && (
+          <div className="nas-empty">
+            <FolderOpen size={30} />
+            <p>
+              {q
+                ? "未找到匹配的内容"
+                : filter === "review"
+                  ? "暂无待复核的稿件"
+                  : filter === "all"
+                    ? "录播目录里还没有视频。"
+                    : filter === "history"
+                      ? "暂无已提交的稿件"
+                      : "暂无处理任务"}
+            </p>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

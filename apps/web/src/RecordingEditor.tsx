@@ -30,6 +30,7 @@ import type { useRecording } from "./useRecording";
 
 type Props = {
   active: boolean;
+  focusClip?: { project: string; id: string };
   project: Project;
   clip?: Clip;
   picker: ReactNode;
@@ -41,6 +42,7 @@ const short = (n: number) => fmt(n).slice(0, -4);
 
 export function RecordingEditor({
   active,
+  focusClip,
   project,
   clip,
   picker,
@@ -100,6 +102,10 @@ export function RecordingEditor({
     }
     setNow(bounded);
   }
+  useEffect(() => {
+    if (focusClip?.project === project.id && clip?.id === focusClip.id)
+      seek(clip.start_ms);
+  }, [focusClip, file]);
   function play(selected = false) {
     const player = media.current;
     if (!player || mediaError) return;

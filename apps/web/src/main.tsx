@@ -9,24 +9,50 @@ import {
   Download,
   FileVideo,
   History,
+  LibraryBig,
   MicVocal,
+  Send,
   Scissors,
   X,
 } from "lucide-react";
 import { api } from "./api";
-import type { Clip, ExportSettings, ModelCatalog, ModelInfo } from "./api";
+import type {
+  Draft,
+  Clip,
+  ExportSettings,
+  ModelCatalog,
+  ModelInfo,
+} from "./api";
 import { RecordingEditor } from "./RecordingEditor";
 import { UploadFeedback } from "./UploadFeedback";
 import { ModelSelector, ModelManager } from "./ModelControls";
 import { TrainingWorkspace } from "./TrainingWorkspace";
 import { ExportDialog, JobInfo, Modal } from "./Output";
 import { useRecording } from "./useRecording";
+import { RecordingLibrary, useLibrary, errorText } from "./RecordingLibrary";
+import { DraftReview, PublishSettings } from "./PublishDialog";
 import "./styles.css";
 import "./training.css";
 
+import "./recordings.css";
+
+type Workspace = "library" | "cut" | "training";
 function App() {
-  const [workspace, setWorkspace] = useState<"cut" | "training">("cut");
-  const cutting = workspace === "cut";
+  const [selectedWorkspace, setWorkspace] = useState<Workspace | null>(null);
+  const [publish, setPublish] = useState<Draft | "settings" | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const [focusClip, setFocusClip] = useState<{ project: string; id: string }>();
+  const recordings = useLibrary(
+    !selectedWorkspace ||
+      selectedWorkspace === "library" ||
+      !!publish ||
+      preparing,
+  );
+  const nas = recordings.catalog?.enabled;
+  const workspace = selectedWorkspace ?? (nas ? "library" : "cut");
+  const opening =
+    !selectedWorkspace && !recordings.catalog && !recordings.error;
+  const cutting = workspace === "cut" && !opening;
   const studio = useRecording(cutting);
   const { project, locked, busy, jobs, runningJob, capabilities } = studio;
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
@@ -55,7 +81,60 @@ function App() {
     document.addEventListener("visibilitychange", refresh);
     return () => document.removeEventListener("visibilitychange", refresh);
   }, [workspace]);
-  function change(next: "cut" | "training") {
+  async function enterLibrary() {
+    try {
+      await studio.saveCurrent();
+      change("library");
+    } catch (err) {
+      studio.setError(errorText(err));
+      change("cut");
+    }
+  }
+  async function openRecording(id: string) {
+    if (await studio.open(id, true)) {
+      setFocusClip(undefined);
+      setSelected("");
+      change("cut");
+    }
+  }
+  async function editDraft(draft: Draft) {
+    const row = recordings.catalog?.items.find(
+      (i) => i.project_id === draft.project_id,
+    );
+    const opened = await studio.open(row?.id ?? draft.project_id, !!row);
+    if (opened) {
+      setSelected(draft.clip_id);
+      setFocusClip({ project: draft.project_id, id: draft.clip_id });
+      change("cut");
+    }
+    return opened;
+  }
+  async function reviewClip() {
+    if (!clip || preparing) return;
+    document.querySelector<HTMLVideoElement>(".cut-stage video")?.pause();
+    setPreparing(true);
+    studio.setError("");
+    try {
+      const current = await studio.saveCurrent();
+      if (!current) return;
+      const data = await api.publishing();
+      recordings.setPublishing(data);
+      const draft = data.items.find(
+        (d) => d.project_id === current.id && d.clip_id === clip.id,
+      );
+      setPublish(draft ?? (await api.prepareDraft(current, clip.id)));
+      recordings.refresh();
+    } catch (err) {
+      studio.setError(errorText(err));
+    } finally {
+      setPreparing(false);
+    }
+  }
+  function closePublish() {
+    setPublish(null);
+    recordings.refresh();
+  }
+  function change(next: Workspace) {
     setWorkspace(next);
     window.scrollTo({ top: 0 });
   }
@@ -106,7 +185,7 @@ function App() {
   }
   return (
     <>
-      <header className="app-top">
+      <header className={nas ? "app-top is-nas" : "app-top"}>
         <div className="top-content">
           <div className="brand">
             <span>
@@ -115,6 +194,15 @@ function App() {
             拾歌 <small>VTuber SongCut</small>
           </div>
           <nav aria-label="工作区">
+            {nas && (
+              <button
+                aria-current={workspace === "library" ? "page" : undefined}
+                onClick={() => void enterLibrary()}
+              >
+                <LibraryBig size={17} />
+                录播库
+              </button>
+            )}
             <button
               aria-current={cutting ? "page" : undefined}
               onClick={() => change("cut")}
@@ -123,7 +211,7 @@ function App() {
               录播切歌
             </button>
             <button
-              aria-current={!cutting ? "page" : undefined}
+              aria-current={workspace === "training" ? "page" : undefined}
               onClick={() => change("training")}
             >
               <MicVocal size={17} />
@@ -142,12 +230,54 @@ function App() {
         </div>
       </header>
       <main className="app-main">
+        {opening && (
+          <p role="status" className="hint">
+            正在打开工作台…
+          </p>
+        )}
+        {!recordings.catalog && recordings.error && (
+          <div className="banner error" role="alert">
+            {recordings.error}
+            <button onClick={recordings.refresh}>重试连接录播库</button>
+          </div>
+        )}
         {catalogError && (
           <div className="banner error" role="alert">
             {catalogError}
             <button onClick={refreshCatalog}>重试</button>
           </div>
         )}
+        {nas && (
+          <div hidden={workspace !== "library"}>
+            <RecordingLibrary
+              library={recordings}
+              blocked={!!busy || preparing}
+              onOpen={openRecording}
+              onReview={(d) => {
+                setPublish(d);
+                recordings.refresh();
+              }}
+              onSettings={() => setPublish("settings")}
+              openError={studio.error}
+            />
+          </div>
+        )}
+        {publish &&
+          recordings.publishing &&
+          (publish === "settings" ? (
+            <PublishSettings
+              data={recordings.publishing}
+              onClose={closePublish}
+            />
+          ) : (
+            <DraftReview
+              initial={publish}
+              data={recordings.publishing}
+              onEdit={editDraft}
+              onClose={closePublish}
+              refresh={recordings.refresh}
+            />
+          ))}
         <section
           className={project ? "cut-workspace" : "cut-workspace welcome"}
           hidden={!cutting}
@@ -313,6 +443,20 @@ function App() {
                   <Download size={16} />
                   导出
                 </button>
+                {nas && (
+                  <button
+                    disabled={
+                      !clip ||
+                      studio.blocked ||
+                      preparing ||
+                      !capabilities?.ffmpeg
+                    }
+                    onClick={() => void reviewClip()}
+                  >
+                    <Send size={16} />
+                    {preparing ? "准备中…" : "复核投稿"}
+                  </button>
+                )}
               </div>
               {!capabilities?.ffmpeg && (
                 <p className="banner error">
@@ -333,16 +477,19 @@ function App() {
                   )}
                 </div>
               )}
-              <RecordingEditor
-                key={project.id}
-                active={cutting}
-                project={project}
-                clip={clip}
-                picker={picker}
-                studio={studio}
-                onSelect={setSelected}
-                onEdit={update}
-              />
+              {(cutting || selectedWorkspace !== null) && (
+                <RecordingEditor
+                  key={project.id}
+                  active={cutting}
+                  focusClip={focusClip}
+                  project={project}
+                  clip={clip}
+                  picker={picker}
+                  studio={studio}
+                  onSelect={setSelected}
+                  onEdit={update}
+                />
+              )}
               {dragging && <div className="drop-overlay">松开以导入新录播</div>}
               {dialog === "export" && clip && (
                 <ExportDialog
@@ -378,7 +525,7 @@ function App() {
           )}
         </section>
         <TrainingWorkspace
-          active={!cutting}
+          active={workspace === "training"}
           catalog={catalog}
           onModelsChanged={refreshCatalog}
           onUseModel={useModel}

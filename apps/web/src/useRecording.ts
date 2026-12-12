@@ -151,21 +151,25 @@ export function useRecording(active: boolean) {
       setBusy("");
     }
   }
-  async function open(id: string) {
+  async function open(id: string, fromLibrary = false) {
     if (
       conflict &&
       !window.confirm("重新载入会丢弃本窗口未保存的修改，继续吗？")
     )
       return;
+    let opened = false;
     await guarded("打开录播", async () => {
       if (!conflict) await save();
-      const history = await api.jobs(id);
-      const fresh = await api.project(id);
+      const projectId = fromLibrary ? (await api.openRecording(id)).id : id;
+      const history = await api.jobs(projectId);
+      const fresh = await api.project(projectId);
       setJobs(history);
       setInvalidTime(false);
       accept(fresh);
       setUploadState(null);
+      opened = true;
     });
+    return opened;
   }
   useEffect(() => {
     let stale = false;
@@ -314,6 +318,7 @@ export function useRecording(active: boolean) {
     edit,
     lyrics,
     run,
+    saveCurrent: save,
     save: () =>
       guarded("保存修改", async () => {
         await save();
