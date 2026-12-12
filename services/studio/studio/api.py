@@ -20,6 +20,7 @@ from .jobs import JobRunner
 from .service import Studio
 from .adapters.autoslicer import AutoSlicerDetector
 from .adapters.media import FFmpegMedia
+from .adapters.waveform import waveform
 from .model_library import ModelLibrary, ModelInfo, MAX_MODEL_BYTES, checksum
 from .training import TrainingService, normalize_settings
 
@@ -208,6 +209,18 @@ def create_app(settings: Settings | None = None):
     def source_media(ident: str):
         project = store.get(ident)
         return FileResponse(project.preview_file or project.source_file)
+
+    @app.get("/api/projects/{ident}/waveform")
+    def project_waveform(ident: str) -> list[int]:
+        project = store.get(ident)
+        return waveform(media.ffmpeg, Path(project.source_file), project.duration_ms)
+
+    @app.get("/api/training/datasets/{dataset_id}/samples/{sample_id}/waveform")
+    def training_waveform(dataset_id: str, sample_id: str) -> list[int]:
+        sample = next((s for s in training.get_dataset(dataset_id)["samples"] if s["id"] == sample_id), None)
+        if not sample:
+            raise KeyError(sample_id)
+        return waveform(media.ffmpeg, Path(sample["path"]), sample["duration_ms"])
 
     @app.get("/api/jobs")
     def jobs(project_id: str | None = None) -> list[Job]:
