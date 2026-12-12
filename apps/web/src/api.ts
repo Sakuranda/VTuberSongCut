@@ -193,6 +193,31 @@ export interface PublishFields {
 export interface PublishDefaults extends PublishFields {
   title_template: string;
   auto_cover: boolean;
+  auto_identify?: boolean;
+  include_lyrics?: boolean;
+}
+export interface SongEdits {
+  title: string;
+  artist: string;
+  lyric: string;
+}
+export interface SongIdentification extends SongEdits {
+  status:
+    | "pending"
+    | "recognizing"
+    | "matched"
+    | "uncertain"
+    | "unknown"
+    | "error"
+    | "manual";
+  message: string;
+  lyric_source: string;
+  candidates: {
+    title: string;
+    artist: string;
+    provider: string;
+    evidence: string;
+  }[];
 }
 export interface PublishEdits extends PublishFields {
   title: string;
@@ -201,6 +226,8 @@ export interface PublishEdits extends PublishFields {
 }
 export interface Draft extends PublishEdits {
   id: string;
+  song?: SongIdentification;
+  filename?: string;
   project_id: string;
   clip_id: string;
   status:
@@ -222,6 +249,7 @@ export interface Draft extends PublishEdits {
 }
 export interface Publishing {
   ready: boolean;
+  song_available?: boolean;
   message: string;
   accounts: { id: string; name: string }[];
   codex: boolean;
@@ -394,6 +422,17 @@ export const api = {
     ),
   saveDraft: (id: string, edits: PublishEdits) =>
     put<Draft>(`/publishing/${encodeURIComponent(id)}`, edits),
+  identifySong: (draft: Draft) =>
+    post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/identify`, {
+      revision: draft.revision,
+    }),
+  saveSong: (draft: Draft, song: SongEdits) =>
+    put<Draft>(`/publishing/${encodeURIComponent(draft.id)}/song`, {
+      revision: draft.revision,
+      title: song.title.trim(),
+      artist: song.artist.trim(),
+      lyric: song.lyric.trim(),
+    }),
   generateCover: (draft: Draft, action: "frame" | "cover") =>
     post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/${action}`, {
       revision: draft.revision,

@@ -344,3 +344,64 @@ test("draft preparation, cover and submit use separate endpoints with saved revi
     globalThis.fetch = fetchBefore;
   }
 });
+
+test("song status and search work for old, ambiguous, and identified drafts", async () => {
+  const { matchesDraft, songState } = await sourceModule("../src/recordings.ts");
+  assert.equal(songState(readyDraft), "pending");
+  assert.equal(matchesDraft(readyDraft, "", "pending"), true);
+  const d = {
+    ...readyDraft,
+    song: {
+      status: "uncertain",
+      candidates: [{ title: "风吹半夏", artist: "Studio 7" }],
+    },
+  };
+  assert.equal(matchesDraft(d, "studio 7", "uncertain"), true);
+  assert.equal(matchesDraft(d, "风吹", "matched"), false);
+  assert.equal(matchesDraft(d, "半夏"), true);
+  assert.equal(matchesDraft(d, "missing"), false);
+  const renamed = {
+    ...readyDraft,
+    song: { status: "manual", title: "晚风", artist: "橘", lyric: "花叶" },
+  };
+  for (const word of ["风", "橘", "叶"])
+    assert.equal(matchesDraft(renamed, word, "manual"), true);
+  assert.ok(
+    reviewIssue(
+      { ...readyDraft, song: { status: "recognizing" } },
+      publishData,
+      projectForReview,
+    ),
+  );
+});
+
+test("recognition and manual correction send only song fields and the current revision", async () => {
+  const old = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    if (url === "/api/session") return Response.json({ token: "mock" });
+    assert.ok(init.headers.has("X-Studio-Token"));
+    calls.push([url, init.method, JSON.parse(init.body)]);
+    return Response.json({ ...readyDraft, revision: 4 });
+  };
+  try {
+    const draft = await api.identifySong(readyDraft);
+    await api.saveSong(draft, {
+      title: " 晚风 ",
+      artist: " 橘 ",
+      lyric: " ",
+      candidates: [],
+      revision: 1,
+    });
+    assert.deepEqual(calls, [
+      ["/api/publishing/d1/identify", "POST", { revision: 3 }],
+      [
+        "/api/publishing/d1/song",
+        "PUT",
+        { revision: 4, title: "晚风", artist: "橘", lyric: "" },
+      ],
+    ]);
+  } finally {
+    globalThis.fetch = old;
+  }
+});

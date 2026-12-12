@@ -1,4 +1,37 @@
-import type { Draft, Recording, Publishing, Project } from "./api";
+import type {
+  Draft,
+  Recording,
+  Publishing,
+  Project,
+  SongIdentification,
+} from "./api";
+
+export const songTemplate = "【{performer}】{title}{lyric}({short_date})";
+export const songStatus: Record<SongIdentification["status"], string> = {
+  pending: "尚未识别",
+  recognizing: "识曲中",
+  uncertain: "待选歌名",
+  unknown: "未匹配",
+  error: "识曲失败",
+  matched: "已匹配",
+  manual: "人工确认",
+};
+export const songState = (d: Draft) => d.song?.status ?? "pending";
+
+export function matchesDraft(draft: Draft, query: string, status = "") {
+  if (status && songState(draft) !== status) return false;
+  if (!query) return true;
+  const song = draft.song;
+  return [
+    draft.source_name,
+    draft.clip_title,
+    draft.title,
+    song?.title,
+    song?.artist,
+    song?.lyric,
+    ...(song?.candidates ?? []).flatMap((c) => [c.title, c.artist]),
+  ].some((s) => s?.toLocaleLowerCase().includes(query));
+}
 
 export const rowStatus: Record<Recording["status"], string> = {
   recording: "录制中",
@@ -49,6 +82,7 @@ export function reviewIssue(
   project: Project | null,
 ) {
   if (finalDraft(d) || activeDraft(d)) return draftStatus[d.status];
+  if (songState(d) === "recognizing") return "正在识别歌曲，完成后会自动刷新。";
   if (!project || project.id !== d.project_id) return "正在核对原始片段";
   const clip = project.clips.find((c) => c.id === d.clip_id);
   if (!clip) return "原片段已移除，请返回剪辑台检查。";
