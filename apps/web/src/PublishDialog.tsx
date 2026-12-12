@@ -341,21 +341,26 @@ export function DraftReview({
   const latest = data.items.find((d) => d.id === draft.id);
   const changed = latest && latest.revision > draft.revision;
   useEffect(() => {
-    if (!busy && !unsaved && changed) {
+    if (busy) return;
+    // Identification in a sibling clip advances the project without changing
+    // this draft. Keep this form and its unsaved song edits mounted.
+    if (
+      latest &&
+      latest.revision === draft.revision &&
+      latest.project_revision > draft.project_revision
+    ) {
+      setDraft(latest);
+      return;
+    }
+    if (!unsaved && changed) {
       setDraft(latest);
       setFormRevision(latest.revision);
     }
-  }, [busy, unsaved, changed, latest]);
+  }, [busy, unsaved, changed, latest, draft]);
   // Metadata revisions should not restart playback during a listening check.
   const video = useMemo(
     () => api.draftAsset(draft, "video"),
-    [
-      draft.id,
-      draft.has_video,
-      draft.project_revision,
-      draft.start_ms,
-      draft.end_ms,
-    ],
+    [draft.id, draft.has_video, draft.start_ms, draft.end_ms],
   );
   useEffect(() => {
     const ctrl = new AbortController();
@@ -371,7 +376,7 @@ export function DraftReview({
         if (!ctrl.signal.aborted) setProjectError(errorText(err));
       });
     return () => ctrl.abort();
-  }, [draft.project_id, draft.revision]);
+  }, [draft.project_id, draft.project_revision, draft.revision]);
   const clip = project?.clips.find((c) => c.id === draft.clip_id);
   const stale =
     !!project &&

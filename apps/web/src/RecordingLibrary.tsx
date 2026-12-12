@@ -39,10 +39,16 @@ export function useLibrary(active: boolean) {
   const [catalog, setCatalog] = useState<Library | null>(null);
   const [publishing, setPublishing] = useState<Publishing | null>(null);
   const [count, setCount] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   function refresh() {
+    setRefreshing(true);
     setCount((n) => n + 1);
   }
+  // Closing a review while detection is running must not drop its result.
+  const identifying = publishing?.items.some(
+    (d) => songState(d) === "recognizing" || d.status === "preparing",
+  );
   usePolling(
     async (signal) => {
       let received = false;
@@ -68,9 +74,11 @@ export function useLibrary(active: boolean) {
           return false;
         }
         setError(errorText(err));
+      } finally {
+        if (!signal.aborted) setRefreshing(false);
       }
     },
-    !catalog || (active && catalog.enabled),
+    !catalog || (!!(active || refreshing || identifying) && catalog.enabled),
     5000,
     String(count),
   );

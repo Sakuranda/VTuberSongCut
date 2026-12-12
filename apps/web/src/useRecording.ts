@@ -4,6 +4,7 @@ import type {
   Capabilities,
   Clip,
   DetectorDevice,
+  Draft,
   ExportSettings,
   Job,
   Project,
@@ -17,7 +18,7 @@ export const jobRunning = (job: Job) =>
 const message = (err: unknown) =>
   err instanceof Error ? err.message : "操作失败，请重试";
 
-export function useRecording(active: boolean) {
+export function useRecording(active: boolean, drafts: Draft[] = []) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -45,6 +46,13 @@ export function useRecording(active: boolean) {
   const dirty = project !== baseline.current;
   const locked = !!busy || (!!runningJob && runningJob.kind !== "export");
   const blocked = !!busy || !!runningJob || conflict || invalidTime;
+  const reviewRevision = drafts.reduce(
+    (version, d) =>
+      d.project_id === project?.id
+        ? Math.max(version, d.project_revision)
+        : version,
+    0,
+  );
 
   function apply(value: Project) {
     current.current = value;
@@ -112,6 +120,35 @@ export function useRecording(active: boolean) {
     await task;
     return current.current;
   }
+  useEffect(() => {
+    // Recognizing or correcting a song writes the title back to its clip.
+    // A reply arriving after a local edit must never revert that edit.
+    if (
+      !active ||
+      !project ||
+      project.revision >= reviewRevision ||
+      busy ||
+      dirty ||
+      invalidTime
+    )
+      return;
+    const ctrl = new AbortController();
+    api
+      .project(project.id, ctrl.signal)
+      .then((fresh) => {
+        if (
+          !ctrl.signal.aborted &&
+          current.current === project &&
+          current.current === baseline.current &&
+          fresh.revision > project.revision
+        )
+          accept(fresh);
+      })
+      .catch((err) => {
+        if (!ctrl.signal.aborted) fail(err);
+      });
+    return () => ctrl.abort();
+  }, [active, project, reviewRevision, busy, dirty, invalidTime]);
   useEffect(() => {
     if (
       !dirty ||

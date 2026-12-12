@@ -54,7 +54,7 @@ function App() {
   const opening =
     !selectedWorkspace && !recordings.catalog && !recordings.error;
   const cutting = workspace === "cut" && !opening;
-  const studio = useRecording(cutting);
+  const studio = useRecording(cutting, recordings.publishing?.items);
   const { project, locked, busy, jobs, runningJob, capabilities } = studio;
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [catalogError, setCatalogError] = useState("");
