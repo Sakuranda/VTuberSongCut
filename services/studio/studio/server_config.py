@@ -4,8 +4,14 @@ import base64
 import binascii
 import hashlib
 import hmac
+from ipaddress import ip_address, ip_network
 import os
 from urllib.parse import urlsplit
+
+
+# RFC 1918, Tailscale IPv4 (shared address space) and IPv6 unique-local addresses.
+_LAN_NETWORKS = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                      "100.64.0.0/10", "fc00::/7")))
 
 
 @dataclass(frozen=True)
@@ -16,6 +22,7 @@ class ServerConfig:
     origin: str = ""
     host: str = "127.0.0.1"
     port: int = 8765
+    trusted_lan: bool = False
 
     @classmethod
     def load(cls):
@@ -26,26 +33,46 @@ class ServerConfig:
             raise ValueError("SONGCUT_PORT must be between 1 and 65535")
         if not enabled:
             if host not in {"127.0.0.1", "localhost", "::1"}:
-                raise ValueError("Non-loopback binding requires SONGCUT_SERVER=1 and server credentials")
+                raise ValueError("Non-loopback binding requires SONGCUT_SERVER=1")
             return cls(host=host, port=port)
-        username = os.environ.get("SONGCUT_SERVER_USERNAME", "")
-        password = os.environ.get("SONGCUT_SERVER_PASSWORD", "")
-        if not username or ":" in username or not password or len(password) < 16:
-            raise ValueError("Server mode requires SONGCUT_SERVER_USERNAME and a password of at least 16 characters")
-        origin = os.environ.get("SONGCUT_PUBLIC_ORIGIN", "http://localhost:8765")
+        trusted_lan = os.environ.get("SONGCUT_TRUSTED_LAN") == "1"
+        if trusted_lan:
+            try:
+                address = ip_address(host)
+            except ValueError:
+                raise ValueError("SONGCUT_TRUSTED_LAN requires one private IP in SONGCUT_HOST") from None
+            if "%" in host or not any(address in network for network in _LAN_NETWORKS):
+                raise ValueError("SONGCUT_TRUSTED_LAN requires one private IP in SONGCUT_HOST")
+            host = str(address)
+            authority = f"[{host}]" if address.version == 6 else host
+            default_origin = f"http://{authority}" + (f":{port}" if port != 80 else "")
+            username = password = ""
+        else:
+            username = os.environ.get("SONGCUT_SERVER_USERNAME", "")
+            password = os.environ.get("SONGCUT_SERVER_PASSWORD", "")
+            if not username or ":" in username or not password or len(password) < 16:
+                raise ValueError("Server mode requires SONGCUT_SERVER_USERNAME and a password of at least 16 characters")
+            default_origin = "http://localhost:8765"
+        origin = os.environ.get("SONGCUT_PUBLIC_ORIGIN", default_origin)
         parsed = urlsplit(origin)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname
-                or parsed.username or parsed.password or parsed.path not in {"", "/"}
+                or parsed.username is not None or parsed.password is not None or parsed.path not in {"", "/"}
                 or parsed.query or parsed.fragment or "*" in origin):
             raise ValueError("SONGCUT_PUBLIC_ORIGIN must be one exact http(s) origin")
         # Reject invalid/out-of-range ports at startup, before accepting traffic.
-        parsed.port
-        return cls(True, username, password, origin.rstrip("/"), host, port)
+        origin_port = parsed.port
+        if trusted_lan:
+            default_port = 443 if parsed.scheme == "https" else 80
+            if parsed.hostname != host or (origin_port if origin_port is not None else default_port) != port:
+                raise ValueError("SONGCUT_PUBLIC_ORIGIN must match SONGCUT_HOST and SONGCUT_PORT in trusted LAN mode")
+            origin = f"{parsed.scheme}://{authority}" + (f":{port}" if port != default_port else "")
+        return cls(True, username, password, origin.rstrip("/"), host, port, trusted_lan)
 
     @property
     def allowed_hosts(self):
         if self.enabled:
-            return list({urlsplit(self.origin).hostname, "127.0.0.1", "localhost"})
+            hostname = urlsplit(self.origin).hostname
+            return list({f"[{hostname}]" if ":" in hostname else hostname, "127.0.0.1", "localhost"})
         return ["127.0.0.1", "localhost", "testserver"]
 
     @property

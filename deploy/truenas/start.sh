@@ -20,6 +20,9 @@ export XDG_CACHE_HOME="$base/cache"
 export SONGCUT_ROOT="$base/app"
 export SONGCUT_DATA="$base/data"
 . ./service.env
+if [ "${SONGCUT_SERVER:-0}" = 1 ] && [ "${SONGCUT_TRUSTED_LAN:-0}" = 1 ]; then
+    unset SONGCUT_SERVER_USERNAME SONGCUT_SERVER_PASSWORD
+fi
 
 # Only the detached shell keeps fd 9. FFmpeg, model workers and Codex must
 # never keep the lock after the API exits. The PID belongs to the actual API.

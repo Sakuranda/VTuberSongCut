@@ -117,9 +117,8 @@ def create_app(settings: Settings | None = None):
         origin = request.headers.get("origin")
         if origin and origin not in server.allowed_origins:
             return JSONResponse({"detail": "请求来源不在工作台允许列表中"}, status_code=403)
-        # Authenticate the UI as well, so browser-native media/range/download requests
-        # reuse the browser's HTTP Basic credentials. Only liveness is public.
-        if server.enabled and request.url.path != "/api/health":
+        # The explicit LAN mode skips Basic only. Host, origin and session checks still apply.
+        if server.enabled and not server.trusted_lan and request.url.path != "/api/health":
             if not server.authenticate(request.headers.get("authorization", "")):
                 return JSONResponse({"detail": "请使用服务器账户登录"}, status_code=401,
                                     headers={"WWW-Authenticate": 'Basic realm="SongCut", charset="UTF-8"',
