@@ -66,7 +66,9 @@ def _cutscene(clip, scores, sample):
     if clip.end_ms - clip.start_ms < 30000 or sum(s[0] >= .81 for s in scores) < 4:
         return False
     for edge, direction in [(clip.start_ms, -1), (clip.end_ms, 1)]:
-        for distance in (60000, 120000):
+        # A regularly hidden interface can disappear at both one-minute
+        # sample points. Check every 30 s without widening the search window.
+        for distance in range(30000, 120001, 30000):
             timestamp = edge + direction * distance
             if timestamp <= 0:
                 return False

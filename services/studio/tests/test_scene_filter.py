@@ -82,6 +82,13 @@ def test_cutscene_needs_persistent_avatar_and_gameplay_before_and_after(samples,
     assert scene_filter.filter_clips(Path("cover.flv"), [clip]) == [clip]
 
 
+def test_hidden_game_overlay_recovers_between_minute_marks(samples, monkeypatch):
+    _, avatar, game, _ = samples
+    clip = Clip(start_ms=180000, end_ms=240000)
+    monkeypatch.setattr(scene_filter, "_frame", lambda f, p, t: game if t in (90000, 330000) else avatar)
+    assert scene_filter.filter_clips(Path("game.flv"), [clip]) == []
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
 def test_real_ffmpeg_frame(tmp_path):
     pytest.importorskip("numpy")
