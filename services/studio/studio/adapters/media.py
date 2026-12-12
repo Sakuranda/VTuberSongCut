@@ -235,7 +235,9 @@ class FFmpegMedia:
                 and Path(project.source_file).is_file()):
             try:
                 length = clip.end_ms - clip.start_ms
-                self.run(["-ss", f"{clip.start_ms}ms", "-i", project.source_file, "-t", f"{length}ms",
+                # Seeking to zero on a segmented FLV can skip its first keyframe.
+                seek = ["-ss", f"{clip.start_ms}ms"] if clip.start_ms else []
+                self.run([*seek, "-i", project.source_file, "-t", f"{length}ms",
                           "-map", "0:V:0", "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart", str(target)])
                 streams = self._probe_data(target)["streams"]
                 if ([s.get("codec_name") for s in streams] == ["h264", "aac"] and
@@ -276,7 +278,9 @@ class FFmpegMedia:
             for i, clip in enumerate(group):
                 # Seek directly to each selection, without decoding hours of discarded footage.
                 seconds = (clip.end_ms - clip.start_ms) / 1000
-                inputs += ["-ss", f"{clip.start_ms/1000:.3f}", "-t", f"{seconds:.3f}"]
+                if clip.start_ms:
+                    inputs += ["-ss", f"{clip.start_ms/1000:.3f}"]
+                inputs += ["-t", f"{seconds:.3f}"]
                 if len(group) > 1:
                     inputs += ["-threads", "1"]
                 inputs += ["-i", source]

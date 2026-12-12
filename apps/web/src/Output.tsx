@@ -272,6 +272,7 @@ const jobKinds: Record<string, string> = {
   export: "导出片段",
   detect: "检测演唱",
   preview: "兼容预览",
+  prepare: "准备投稿成片",
 };
 const status = {
   queued: "排队中",

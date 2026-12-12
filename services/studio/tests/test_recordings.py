@@ -226,3 +226,14 @@ def test_review_counts_follow_manual_edits_and_allow_redetection_when_empty(setu
     service.store.save(project, project.revision)
     assert service._item(project.id)["status"] == "ready"
     assert service.process(project.id)["status"] == "queued"
+
+
+def test_start_of_recording_does_not_seek_past_first_flv_keyframe(tmp_path, monkeypatch):
+    source = put(tmp_path / "live.flv")
+    media = FFmpegMedia()
+    calls = []
+    monkeypatch.setattr(media, "run", lambda args: calls.append(args))
+    monkeypatch.setattr(media, "_probe_data", lambda _: {"streams": [
+        {"codec_name": "h264", "duration": "5.0"}, {"codec_name": "aac", "duration": "5.0"}]})
+    media.review_video(SimpleNamespace(source_file=str(source)), Clip(start_ms=0, end_ms=5000), tmp_path)
+    assert calls[0][:2] == ["-i", str(source)] and "-ss" not in calls[0]
