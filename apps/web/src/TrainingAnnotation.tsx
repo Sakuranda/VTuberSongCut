@@ -1,148 +1,200 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  Check,
+  Headphones,
+  Keyboard,
+  ListMusic,
+  Pause,
+  Plus,
+  Trash2,
+  Undo2,
+  X,
+} from "lucide-react";
 import { api } from "./api";
-import type {
-  Job,
-  TrainingDataset,
-  TrainingRegion,
-  TrainingSample,
-} from "./api";
+import type { TrainingDataset, TrainingRegion, TrainingSample } from "./api";
 import { formatTimecode as format } from "./editing";
 import { TimecodeInput } from "./TimecodeInput";
-import { OperationProgress } from "./OperationProgress";
-import { usePolling } from "./usePolling";
+import { RangeTimeline } from "./RangeTimeline";
+import { TrainingPlayer } from "./TrainingPlayer";
+import {
+  annotationIssue,
+  categories,
+  categoryKeys,
+  durationText,
+  replaceRegion,
+} from "./training";
+import type { TrainingMode } from "./training";
+
+type Category = TrainingRegion["label"];
 
 export function TrainingAnnotation({
   active,
   dataset,
   sample,
+  mode,
   disabled,
   onChange,
+  onPending,
 }: {
   active: boolean;
   dataset: TrainingDataset;
   sample: TrainingSample;
+  mode: TrainingMode;
   disabled: boolean;
   onChange: (sample: TrainingSample) => void;
+  onPending: (pending: boolean) => void;
 }) {
   const video = useRef<HTMLVideoElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const [now, setNow] = useState(0);
   const [start, setStart] = useState(0);
-  const [end, setEnd] = useState(Math.min(sample.duration_ms, 10000));
-  const [label, setLabel] = useState<TrainingRegion["label"]>("target");
+  const [end, setEnd] = useState(0);
+  const [label, setLabel] = useState<Category>("target");
+  const [editing, setEditing] = useState<number | null>(null);
+  const [history, setHistory] = useState<TrainingRegion[][]>([]);
   const [invalid, setInvalid] = useState<Record<string, boolean>>({});
+  const [inputVersion, setInputVersion] = useState(0);
   const [error, setError] = useState("");
-  const [mediaError, setMediaError] = useState(false);
-  const [mediaReady, setMediaReady] = useState(false);
-  const [networkError, setNetworkError] = useState(false);
-  const [preview, setPreview] = useState<Job | null>(null);
-  const [previewBusy, setPreviewBusy] = useState(false);
-  const [previewRestored, setPreviewRestored] = useState(false);
-  const [previewError, setPreviewError] = useState("");
-  const [pollError, setPollError] = useState("");
-  const [version, setVersion] = useState("");
-  const dragStart = useRef<number | null>(null);
+  const [listening, setListening] = useState(false);
+  const previous = editing === null ? undefined : sample.regions[editing];
+  const draft = { start_ms: start, end_ms: end, label };
+  const invalidTime = Object.values(invalid).some(Boolean);
+  const pending =
+    invalidTime ||
+    (previous
+      ? previous.start_ms !== start ||
+        previous.end_ms !== end ||
+        previous.label !== label
+      : start !== end);
+  const issue = invalidTime
+    ? "请修正时间格式后再标注。"
+    : annotationIssue(sample, draft, editing, mode);
+  const focusPlayer = () => video.current?.focus({ preventScroll: true });
+
+  useEffect(() => {
+    onPending(pending);
+  }, [pending, onPending]);
   useEffect(() => {
     if (!active) video.current?.pause();
   }, [active]);
-  usePolling(
-    async (signal) => {
-      try {
-        const jobs = await api.jobs(`training-media:${sample.id}`, signal);
-        if (signal.aborted) return false;
-        const current = jobs.find(
-          (job) =>
-            job.project_id === `training-media:${sample.id}` &&
-            job.kind === "training_preview",
-        );
-        setPollError("");
-        if (current) {
-          setPreview(current);
-          if (current.status === "succeeded") {
-            setVersion(current.id);
-            setMediaError(false);
-            setNetworkError(false);
-          }
-        }
-        return !!current && ["queued", "running"].includes(current.status);
-      } catch {
-        if (!signal.aborted) setPollError("无法更新预览进度，正在重试。");
-        return true;
-      } finally {
-        if (!signal.aborted) setPreviewRestored(true);
-      }
-    },
-    active,
-    2000,
-    `${sample.id}:${preview?.id || ""}`,
-  );
-  const waitingPreview =
-    previewBusy ||
-    (!!preview && ["queued", "running"].includes(preview.status));
-  const hasPreview =
-    sample.preview_available || preview?.status === "succeeded";
-  const flv = /\.flv$/i.test(sample.name);
-  const showCompatibility = mediaError || (flv && !hasPreview && !mediaReady);
-  const previewFailed =
-    preview?.status === "failed" || preview?.status === "interrupted";
-  async function generatePreview() {
-    setPreviewBusy(true);
-    setPreviewError("");
-    try {
-      setPreview(await api.trainingPreview(dataset.id, sample.id));
-    } catch (e) {
-      setPreviewError(
-        e instanceof Error ? e.message : "无法生成预览，请重试。",
-      );
-    } finally {
-      setPreviewBusy(false);
-    }
-  }
+
   function seek(ms: number) {
     const next = Math.max(0, Math.min(sample.duration_ms, Math.round(ms)));
+    const player = video.current;
+    if (player) {
+      player.pause();
+      player.currentTime = next / 1000;
+    }
+    setListening(false);
     setNow(next);
-    if (video.current) video.current.currentTime = next / 1000;
   }
-  function pointerTime(event: React.PointerEvent<HTMLDivElement>) {
-    const box = event.currentTarget.getBoundingClientRect();
-    return Math.round(
-      Math.max(0, Math.min(1, (event.clientX - box.left) / box.width)) *
-        sample.duration_ms,
-    );
-  }
-  function addRegion() {
-    if (start >= end) {
-      setError("结束时间须晚于开始时间。");
-      return;
-    }
-    if (
-      sample.regions.some(
-        (region) => start < region.end_ms && end > region.start_ms,
-      )
-    ) {
-      setError("这段时间与已有标注重叠，请调整起止时间或删除旧标注。");
-      return;
-    }
-    onChange({
-      ...sample,
-      reviewed: false,
-      regions: [
-        ...sample.regions,
-        { start_ms: start, end_ms: end, label },
-      ].sort((a, b) => a.start_ms - b.start_ms),
+  function play() {
+    void video.current?.play().catch((reason) => {
+      if (reason?.name === "AbortError") return;
+      setListening(false);
+      setError("无法播放，请检查录播或生成兼容预览。");
     });
+  }
+  function listen() {
+    if (listening) {
+      video.current?.pause();
+      setListening(false);
+    } else if (!invalidTime && start < end) {
+      seek(start);
+      setListening(true);
+      play();
+    } else {
+      setError("请先在时间轴上拖出要试听的片段。");
+    }
+  }
+  // timeupdate events can be hundreds of milliseconds apart.
+  useEffect(() => {
+    const player = video.current;
+    if (!listening || !player) return;
+    let frame: number;
+    function tick() {
+      if (!player) return;
+      if (player.currentTime * 1000 >= end) {
+        player.pause();
+        player.currentTime = end / 1000;
+        setNow(end);
+        setListening(false);
+      } else frame = requestAnimationFrame(tick);
+    }
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [listening, end]);
+
+  function setRange(from: number, to: number) {
+    setStart(from);
+    setEnd(to);
     setError("");
+    if (invalidTime) {
+      setInvalid({});
+      setInputVersion((value) => value + 1);
+    }
   }
-  function markBoundary(edge: "start" | "end") {
-    const position = Math.max(
-      0,
-      Math.min(
-        sample.duration_ms,
-        Math.round((video.current?.currentTime ?? now / 1000) * 1000),
-      ),
+  function clear(at = now) {
+    setEditing(null);
+    setRange(at, at);
+  }
+  function select(index: number) {
+    const region = sample.regions[index];
+    if (!region) return;
+    setEditing(index);
+    setRange(region.start_ms, region.end_ms);
+    setLabel(region.label);
+    seek(region.start_ms);
+    reveal(index);
+    focusPlayer();
+  }
+  function reveal(index: number) {
+    requestAnimationFrame(() => {
+      const parent = list.current;
+      const row = parent?.children[index] as HTMLElement | undefined;
+      if (!parent || !row) return;
+      if (
+        row.offsetTop < parent.scrollTop ||
+        row.offsetTop + row.offsetHeight >
+          parent.scrollTop + parent.clientHeight
+      )
+        parent.scrollTop = row.offsetTop;
+    });
+  }
+  function change(index: number | null, region?: TrainingRegion) {
+    const next = replaceRegion(sample, index, region);
+    setHistory((items) => [...items.slice(-39), sample.regions]);
+    onChange(next);
+    clear(region?.end_ms ?? now);
+    if (region) reveal(next.regions.indexOf(region));
+    focusPlayer();
+  }
+  function apply(category: Category = label) {
+    if (issue) {
+      setError(issue);
+      return;
+    }
+    setLabel(category);
+    change(editing, { ...draft, label: category });
+  }
+  function undo() {
+    const regions = history.at(-1);
+    if (!regions) return;
+    onChange({ ...sample, regions, reviewed: false });
+    setHistory(history.slice(0, -1));
+    clear();
+    focusPlayer();
+  }
+  function mark(edge: "start" | "end") {
+    const ms = Math.min(
+      sample.duration_ms,
+      Math.round((video.current?.currentTime ?? now / 1000) * 1000),
     );
-    if (edge === "start") setStart(position);
-    else setEnd(position);
+    if (edge === "start") setRange(ms, start === end ? ms : end);
+    else setRange(start, ms);
+    focusPlayer();
   }
+
   useEffect(() => {
     function shortcuts(event: KeyboardEvent) {
       const target = event.target instanceof Element ? event.target : null;
@@ -153,12 +205,9 @@ export function TrainingAnnotation({
         !player ||
         player.readyState < 1 ||
         player.error ||
-        showCompatibility ||
         event.defaultPrevented ||
         event.isComposing ||
         event.keyCode === 229 ||
-        event.ctrlKey ||
-        event.metaKey ||
         event.altKey ||
         target?.closest(
           'input, textarea, select, button, a, summary, [role="textbox"], [role="combobox"], [contenteditable]:not([contenteditable="false"])',
@@ -168,364 +217,281 @@ export function TrainingAnnotation({
         )
       )
         return;
-
       const key = event.key.toLowerCase();
+      if (event.ctrlKey || event.metaKey) {
+        if (!event.shiftKey && key === "z" && history.length) {
+          event.preventDefault();
+          undo();
+        }
+        return;
+      }
       const arrow = event.key === "ArrowLeft" || event.key === "ArrowRight";
-      const toggle = event.code === "Space" || event.key === " " || key === "k";
-      if (!arrow && !toggle && !["i", "o", "a"].includes(key)) return;
-      // Capture before native video shortcuts to avoid double seeks/toggles.
+      const toggle = event.code === "Space" || key === " " || key === "k";
+      const category = /^Digit[1-4]$/.test(event.code)
+        ? categoryKeys[Number(event.code.at(-1)) - 1]
+        : undefined;
+      if (
+        !arrow &&
+        !toggle &&
+        !category &&
+        !["i", "o", "a", "p", "escape"].includes(key)
+      )
+        return;
       event.preventDefault();
       if (event.repeat && !arrow) return;
       if (arrow) {
-        player.pause();
         seek(
           player.currentTime * 1000 +
             (event.key === "ArrowLeft" ? -1 : 1) *
               (event.shiftKey ? 10000 : 1000),
         );
       } else if (toggle) {
-        if (player.paused)
-          void player
-            .play()
-            .catch(() =>
-              setError("无法开始播放，请点击播放器中的播放按钮重试。"),
-            );
+        if (player.paused) play();
         else player.pause();
-      } else if (key === "i" || key === "o") {
-        markBoundary(key === "i" ? "start" : "end");
-      } else if (Object.values(invalid).some(Boolean)) {
-        setError("请先修正开始或结束时间，再添加标注。");
-      } else {
-        addRegion();
+      } else if (key === "i" || key === "o")
+        mark(key === "i" ? "start" : "end");
+      else if (key === "p") listen();
+      else if (key === "a") apply();
+      else if (key === "escape") clear();
+      else if (category) {
+        if (event.shiftKey) apply(category);
+        else setLabel(category);
       }
     }
     window.addEventListener("keydown", shortcuts, { capture: true });
     return () =>
       window.removeEventListener("keydown", shortcuts, { capture: true });
-  }, [
-    active,
-    disabled,
-    showCompatibility,
-    sample,
-    start,
-    end,
-    label,
-    invalid,
-    now,
-    onChange,
-  ]);
+  });
+
   return (
-    <div className="training-annotation">
-      <div className="training-preview">
-        <video
-          ref={video}
-          key={`${sample.id}-${version}`}
-          src={`${api.trainingMedia(dataset.id, sample.id)}?preview=${version}`}
-          controls
-          aria-label="训练素材预览"
-          tabIndex={0}
-          preload="metadata"
-          onTimeUpdate={(event) =>
-            setNow(Math.round(event.currentTarget.currentTime * 1000))
-          }
-          onError={(event) => {
-            setMediaError(true);
-            setMediaReady(false);
-            setNetworkError(event.currentTarget.error?.code === 2);
-          }}
-          onLoadedData={() => {
-            setMediaError(false);
-            setNetworkError(false);
-            setMediaReady(true);
-          }}
-        />
-        {showCompatibility && (
-          <div className="training-media-error">
-            <strong>
-              {networkError
-                ? "视频读取中断"
-                : flv
-                  ? "FLV 需要兼容预览来播放与标注"
-                  : "当前浏览器无法直接播放此录播"}
-            </strong>
-            <p>
-              {networkError
-                ? "请检查服务连接后重新加载视频。"
-                : "生成可播放的预览副本后继续标注，训练仍读取原始素材。"}
-            </p>
-            <button
-              className="button primary preview-action"
-              disabled={disabled || waitingPreview || !previewRestored}
-              onClick={() =>
-                networkError ? video.current?.load() : void generatePreview()
-              }
-            >
-              {waitingPreview
-                ? "正在生成预览…"
-                : !previewRestored
-                  ? "正在检查预览状态…"
-                  : networkError
-                    ? "重新加载视频"
-                    : previewFailed
-                      ? "重新生成兼容预览"
-                      : "生成兼容预览"}
-            </button>
-          </div>
-        )}
-      </div>
-      <details className="training-keyboard-help">
-        <summary>
-          快捷键 <span>空格播放 · I / O 标记 · A 添加</span>
-        </summary>
-        <div
-          className="shortcut-guide training-shortcuts"
-          aria-label="训练视频快捷键"
-        >
-          <span>
-            <kbd>空格</kbd> / <kbd>K</kbd> 播放 / 暂停
-          </span>
-          <span>
-            <kbd>←</kbd>
-            <kbd>→</kbd> 前后 1 秒
-          </span>
-          <span>
-            <kbd>Shift</kbd> + <kbd>←</kbd>
-            <kbd>→</kbd> 前后 10 秒
-          </span>
-          <span>
-            <kbd>I</kbd> 开始 · <kbd>O</kbd> 结束 · <kbd>A</kbd> 添加
-          </span>
-        </div>
-        <p className="training-shortcut-note">
-          点击视频或时间轴后使用；输入时不会触发快捷键。
-        </p>
-      </details>
-      {(previewBusy || (preview && preview.status !== "succeeded")) && (
-        <OperationProgress
-          title={
-            previewBusy
-              ? "正在提交预览任务"
-              : preview?.status === "queued"
-                ? "预览任务等待中"
-                : preview?.status === "succeeded"
-                  ? "兼容预览已生成"
-                  : previewFailed
-                    ? "兼容预览未完成"
-                    : "正在生成兼容预览"
-          }
-          percent={
-            previewBusy
-              ? null
-              : preview?.status === "succeeded"
-                ? 100
-                : typeof preview?.progress === "number"
-                  ? Math.min(
-                      99,
-                      Math.floor(Math.max(0, preview.progress) * 100),
-                    )
-                  : null
-          }
-          failed={previewFailed}
-          detail={
-            previewBusy ? "正在连接服务…" : preview?.message || "正在准备预览…"
-          }
-        />
-      )}
-      {previewError && (
-        <p className="training-inline-error" role="alert">
-          {previewError}
-        </p>
-      )}
-      {pollError && (
-        <p className="training-inline-error" role="status">
-          {pollError}
-        </p>
-      )}
-      <div className="annotation-heading">
-        <span>拖动选择区间</span>
-        <code>{format(now)}</code>
-      </div>
-      <div
-        className="annotation-track"
-        aria-label="拖动选择标注区间"
-        role="slider"
-        tabIndex={0}
-        aria-valuemin={0}
-        aria-valuemax={sample.duration_ms}
-        aria-valuenow={now}
-        aria-valuetext={format(now)}
-        onPointerDown={(event) => {
-          if (disabled || event.button !== 0) return;
-          event.preventDefault();
-          event.currentTarget.focus();
-          event.currentTarget.setPointerCapture(event.pointerId);
-          const ms = pointerTime(event);
-          dragStart.current = ms;
-          seek(ms);
-        }}
-        onPointerMove={(event) => {
-          if (
-            !event.currentTarget.hasPointerCapture(event.pointerId) ||
-            dragStart.current === null
-          )
-            return;
-          const ms = pointerTime(event);
-          setStart(Math.min(ms, dragStart.current));
-          setEnd(Math.max(ms, dragStart.current));
-          setInvalid({});
-        }}
-        onPointerUp={(event) => {
-          if (event.currentTarget.hasPointerCapture(event.pointerId))
-            event.currentTarget.releasePointerCapture(event.pointerId);
-          dragStart.current = null;
-        }}
-      >
-        {sample.regions.map((region, index) => (
-          <span
-            key={index}
-            className={`annotation-band ${region.label}`}
-            style={{
-              left: `${(region.start_ms / sample.duration_ms) * 100}%`,
-              width: `${((region.end_ms - region.start_ms) / sample.duration_ms) * 100}%`,
-            }}
-          />
-        ))}
-        <span
-          className="annotation-range"
-          style={{
-            left: `${(start / sample.duration_ms) * 100}%`,
-            width: `${(Math.max(0, end - start) / sample.duration_ms) * 100}%`,
-          }}
-        />
-        <span
-          className="annotation-playhead"
-          style={{ left: `${(now / sample.duration_ms) * 100}%` }}
-        />
-      </div>
-      <div className="annotation-scale">
-        <code>00:00:00</code>
-        <code>{format(sample.duration_ms)}</code>
-      </div>
-      <div className="annotation-controls" aria-label="标注区间">
-        <div className="field">
-          <label htmlFor={`train-start-${sample.id}`}>开始时间</label>
-          <TimecodeInput
-            id={`train-start-${sample.id}`}
-            value={start}
-            min={0}
-            max={sample.duration_ms}
-            disabled={disabled}
-            onChange={setStart}
-            onValidity={(value) =>
-              setInvalid((old) => ({ ...old, start: value }))
-            }
-          />
+    <div className="train-editor">
+      <TrainingPlayer
+        active={active}
+        dataset={dataset}
+        sample={sample}
+        disabled={disabled}
+        video={video}
+        now={now}
+        onTime={setNow}
+        onStop={() => setListening(false)}
+      />
+      <div className="train-region-list">
+        <div className="train-row">
+          <strong>已标片段 · {sample.regions.length}</strong>
           <button
-            className="text-action"
-            disabled={disabled}
-            aria-keyshortcuts="I"
-            aria-label="将当前播放位置设为开始时间"
-            onClick={() => markBoundary("start")}
+            className="train-quiet"
+            disabled={disabled || !history.length}
+            onClick={undo}
+            aria-keyshortcuts="Control+Z Meta+Z"
+            title="撤销上次修改 (Ctrl / ⌘ + Z)"
           >
-            设为当前位置
+            <Undo2 size={15} /> 撤销
           </button>
         </div>
-        <div className="field">
-          <label htmlFor={`train-end-${sample.id}`}>结束时间</label>
-          <TimecodeInput
-            id={`train-end-${sample.id}`}
-            value={end}
-            min={0}
-            max={sample.duration_ms}
-            disabled={disabled}
-            onChange={setEnd}
-            onValidity={(value) =>
-              setInvalid((old) => ({ ...old, end: value }))
-            }
-          />
-          <button
-            className="text-action"
-            disabled={disabled}
-            aria-keyshortcuts="O"
-            aria-label="将当前播放位置设为结束时间"
-            onClick={() => markBoundary("end")}
-          >
-            设为当前位置
-          </button>
-        </div>
-        <label className="field annotation-singer">
-          演唱者
-          <select
-            disabled={disabled}
-            value={label}
-            onChange={(event) =>
-              setLabel(event.target.value as TrainingRegion["label"])
-            }
-          >
-            <option value="target">{dataset.target_name}</option>
-            <option value="other">其他人 / 原唱</option>
-          </select>
-        </label>
-        <button
-          className="button primary"
-          aria-keyshortcuts="A"
-          disabled={
-            disabled || Object.values(invalid).some(Boolean) || start >= end
-          }
-          onClick={addRegion}
-        >
-          添加标注
-        </button>
-      </div>
-      {error && (
-        <p className="model-warning" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="region-list" aria-label="已标注区间">
         {!sample.regions.length && (
-          <p className="training-hint">
-            选择开始、结束和演唱者，然后添加标注。
-          </p>
-        )}
-        {sample.regions.map((region, index) => (
-          <div
-            className={`region-row ${region.label}`}
-            key={`${region.start_ms}-${index}`}
-          >
-            <button
-              className="region-seek"
-              onClick={() => {
-                setStart(region.start_ms);
-                setEnd(region.end_ms);
-                seek(region.start_ms);
-              }}
-            >
-              <strong>
-                {region.label === "target"
-                  ? `${dataset.target_name}在唱歌`
-                  : "其他人 / 原唱在唱歌"}
-              </strong>
-              <code>
-                {format(region.start_ms)} — {format(region.end_ms)}
-              </code>
-            </button>
-            <button
-              className="text-action"
-              disabled={disabled}
-              aria-label={`删除第${index + 1}段标注`}
-              onClick={() =>
-                onChange({
-                  ...sample,
-                  reviewed: false,
-                  regions: sample.regions.filter((_, i) => i !== index),
-                })
-              }
-            >
-              删除
-            </button>
+          <div className="train-region-empty">
+            <ListMusic size={24} />
+            <strong>在时间轴上拖选片段</strong>
+            <span>选择声音类别，再点「添加标注」。</span>
+            <span>也可以边听边按 I 和 O 标记起止。</span>
           </div>
-        ))}
+        )}
+        <div className="train-region-scroll" aria-label="已标注区间" ref={list}>
+          {sample.regions.map((region, index) => (
+            <div
+              className={
+                editing === index ? "train-region selected" : "train-region"
+              }
+              key={region.start_ms}
+            >
+              <button
+                disabled={disabled}
+                onClick={() => select(index)}
+                title="定位并修改标注"
+              >
+                <strong>
+                  <span
+                    className="train-dot"
+                    style={{ background: categories[region.label].color }}
+                  />
+                  {categories[region.label].name}
+                </strong>
+                <code>
+                  {format(region.start_ms)} – {format(region.end_ms)}
+                </code>
+              </button>
+              <button
+                className="train-quiet train-remove"
+                disabled={disabled}
+                aria-label={`删除第${index + 1}段标注`}
+                onClick={() => change(index)}
+                title="删除这段标注"
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="train-tools">
+        <RangeTimeline
+          duration={sample.duration_ms}
+          now={now}
+          start={start}
+          end={end}
+          ranges={sample.regions.map((region, index) => ({
+            id: String(index),
+            start_ms: region.start_ms,
+            end_ms: region.end_ms,
+            label: categories[region.label].name,
+            color: categories[region.label].color,
+          }))}
+          color={categories[label].color}
+          selectedId={editing === null ? undefined : String(editing)}
+          disabled={disabled}
+          waveformUrl={api.trainingWaveform(dataset.id, sample.id)}
+          onSelect={(id) => select(Number(id))}
+          onSeek={seek}
+          onRange={(from, to, kind) => {
+            if (kind === "draw") setEditing(null);
+            if (listening) video.current?.pause();
+            setRange(from, to);
+          }}
+        />
+        <div className="train-boundaries" aria-label="标注区间">
+          {(["start", "end"] as const).map((edge) => {
+            const isStart = edge === "start";
+            const title = isStart ? "开始" : "结束";
+            const hotkey = isStart ? "I" : "O";
+            return (
+              <div key={edge} className="train-boundary">
+                <button
+                  disabled={disabled}
+                  onClick={() => mark(edge)}
+                  aria-keyshortcuts={hotkey}
+                  title={`将当前播放位置设为${title}时间`}
+                  aria-label={`将当前播放位置设为${title}时间`}
+                >
+                  {title} <kbd>{hotkey}</kbd>
+                </button>
+                <label className="train-time">
+                  <span>{title}时间</span>
+                  <TimecodeInput
+                    key={inputVersion}
+                    id={`train-${edge}-${sample.id}`}
+                    value={isStart ? start : end}
+                    min={0}
+                    max={sample.duration_ms}
+                    disabled={disabled}
+                    onChange={(ms) => {
+                      setError("");
+                      if (isStart) setStart(ms);
+                      else setEnd(ms);
+                    }}
+                    onValidity={(value) =>
+                      setInvalid((old) => ({ ...old, [edge]: value }))
+                    }
+                  />
+                </label>
+              </div>
+            );
+          })}
+          <button
+            disabled={disabled || invalidTime || end <= start}
+            aria-keyshortcuts="P"
+            onClick={() => {
+              listen();
+              focusPlayer();
+            }}
+            title="只播放当前选区 (P)"
+          >
+            {listening ? <Pause size={16} /> : <Headphones size={16} />}
+            {listening ? "停止试听" : "试听选段"}
+          </button>
+          {(pending || editing !== null) && (
+            <button
+              className="train-quiet"
+              disabled={disabled}
+              onClick={() => {
+                clear();
+                focusPlayer();
+              }}
+              title="取消选区 (Esc)"
+            >
+              <X size={14} />
+              {editing !== null ? "取消修改" : "清空选区"}
+            </button>
+          )}
+        </div>
+        <div className="train-labels" aria-label="声音类别">
+          {categoryKeys.map((key, index) => (
+            <button
+              key={key}
+              aria-pressed={label === key}
+              aria-keyshortcuts={String(index + 1)}
+              disabled={disabled}
+              style={
+                label === key
+                  ? {
+                      color: categories[key].color,
+                      borderColor: categories[key].color,
+                    }
+                  : {}
+              }
+              onClick={() => {
+                setLabel(key);
+                focusPlayer();
+              }}
+              title={`选择${categories[key].name}，Shift + ${index + 1} 直接标注`}
+            >
+              <span
+                className="train-dot"
+                style={{ background: categories[key].color }}
+              />
+              {categories[key].name}
+              <kbd>{index + 1}</kbd>
+            </button>
+          ))}
+          <button
+            className="primary"
+            aria-keyshortcuts="A"
+            disabled={disabled || !pending || !!issue}
+            onClick={() => apply()}
+          >
+            {editing !== null ? <Check size={16} /> : <Plus size={16} />}
+            {editing !== null ? "更新标注" : "添加标注"}
+            <kbd>A</kbd>
+          </button>
+        </div>
+        <div className="train-editor-note">
+          {error || (pending && issue) ? (
+            <span className="training-inline-error" role="alert">
+              {error || issue}
+            </span>
+          ) : (
+            <span>
+              {editing !== null ? `修改第 ${editing + 1} 段 · ` : ""}
+              {end > start
+                ? `选中 ${durationText(end - start)} · `
+                : "拖选或按 I / O 标记起止 · "}
+              只有「主播唱歌」会被当作{dataset.target_name}的演唱。
+            </span>
+          )}
+          <details>
+            <summary>
+              <Keyboard size={16} />
+              快捷键
+            </summary>
+            <div>
+              <p>点击视频或时间轴后使用</p>
+              <p>空格 / K 播放或暂停，P 试听选段</p>
+              <p>← / → 前后 1 秒，加 Shift 前后 10 秒</p>
+              <p>I 开始，O 结束，1–4 选类别，A 添加或更新</p>
+              <p>Shift + 1–4 直接标注，Esc 取消选区</p>
+              <p>Ctrl / ⌘ + Z 撤销上一次标注操作</p>
+            </div>
+          </details>
+        </div>
       </div>
     </div>
   );
