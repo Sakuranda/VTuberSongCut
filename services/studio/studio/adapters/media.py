@@ -105,7 +105,7 @@ class FFmpegMedia:
 
     def preview(self, source: Path, output: Path, *, duration_ms: int | None = None,
                 on_progress: Callable[[float], None] | None = None,
-                on_fallback: Callable[[], None] | None = None):
+                on_fallback: Callable[[], None] | None = None, force_transcode: bool = False):
         if source.resolve() == output.resolve():
             raise ValueError("兼容预览不能覆盖原素材")
         data = self._probe_data(source)
@@ -141,7 +141,7 @@ class FFmpegMedia:
         os.close(handle)
         temporary = Path(temporary_name)
         try:
-            if video_copy and (video is not None or audio_copy):
+            if not force_transcode and video_copy and (video is not None or audio_copy):
                 copied = ["-c", "copy"] if audio_copy else ["-c:v", "copy", *encoded_audio]
                 try:
                     self._run_preview([*mapped, *copied, "-movflags", "+faststart", str(temporary)], duration_ms, report)

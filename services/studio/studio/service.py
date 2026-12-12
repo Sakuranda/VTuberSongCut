@@ -1,5 +1,8 @@
 """Application operations shared by every controller (HTTP, desktop, future CLI)."""
+from contextlib import contextmanager
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from .domain import Project, Clip, ExportSelection
 from .store import Store, ConflictError
 from .jobs import JobRunner, JobResult
@@ -7,6 +10,30 @@ from .ports import SingingDetector
 from .adapters.media import FFmpegMedia
 from .adapters.lyrics import parse_lrc
 from .scene_filter import filter_clips
+
+
+def _identity(path: Path):
+    stat = path.stat()
+    if not path.is_file() or not stat.st_size:
+        raise ValueError("找不到可用的预览或原始素材")
+    return [str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def preview_path(project: Project, *, verified=False) -> Path | None:
+    if not project.preview_file:
+        return None
+    target = Path(project.preview_file)
+    stamp = target.with_name("preview.identity.json")
+    try:
+        output = _identity(target)
+        if not verified and not stamp.exists():
+            return target  # Older versions recorded no fingerprint. Keep their playback available.
+        expected = json.loads(stamp.read_text(encoding="utf-8"))
+        if expected == [_identity(Path(project.source_file)), output]:
+            return target
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 class Studio:
@@ -40,21 +67,47 @@ class Studio:
             return JobResult([], message)
         return self.runner.submit(ident, "detect", operation, project.revision, model_info)
 
-    def preview(self, ident: str):
+    def preview(self, ident: str, *, force=False):
         project = self.store.get(ident)
+        if not force and (path := preview_path(project, verified=True)):
+            previous = self.store.get_job(path.parent.name)
+            if (previous and previous.project_id == ident and previous.kind == "preview"
+                    and previous.status == "succeeded" and path.name in previous.artifacts):
+                return previous
+
         def operation(job_id):
+            source = Path(project.source_file)
+            before = _identity(source)
             output = self.data / "jobs" / job_id
-            output.mkdir(parents=True, exist_ok=True)
+            output.mkdir(parents=True)
             target = output / "preview.mp4"
             self.runner.update_progress(job_id, 0, "正在生成兼容预览")
-            self.media.preview(Path(project.source_file), target, duration_ms=project.duration_ms,
-                               on_progress=lambda value: self.runner.update_progress(job_id, value),
-                               on_fallback=lambda: self.runner.reset_progress(job_id, "正在转换兼容预览"))
-            current = self.store.get(ident)
-            current.preview_file = str(target)
-            self.store.save(current, current.revision)
+            try:
+                self.media.preview(source, target, duration_ms=project.duration_ms,
+                                   on_progress=lambda value: self.runner.update_progress(job_id, value),
+                                   on_fallback=lambda: self.runner.reset_progress(job_id, "正在转换兼容预览"),
+                                   **({"force_transcode": True} if force else {}))
+                current = self.store.get(ident)
+                if _identity(Path(current.source_file)) != before:
+                    raise ConflictError("原始录播已变化，请重新打开录播")
+                (output / "preview.identity.json").write_text(json.dumps([before, _identity(target)]), encoding="utf-8")
+                current.preview_file = str(target)
+                self.store.save(current, current.revision)
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
             return [target.name]
         return self.runner.submit(ident, "preview", operation, project.revision)
+
+    @contextmanager
+    def _export_folder(self, job_id):
+        jobs = self.data / "jobs"
+        jobs.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".render-", dir=jobs) as tmp:
+            output = Path(tmp) / "output"
+            yield output
+            # Publish the media and its matching edit snapshot together.
+            output.rename(jobs / job_id)
 
     def find_clip(self, project: Project, clip_id: str) -> Clip:
         for clip in project.clips:
@@ -67,10 +120,11 @@ class Studio:
         project = self.store.get(ident)
         clip = self.find_clip(project, clip_id)
         def operation(job_id):
-            output = self.data / "jobs" / job_id
-            files = self.media.render(project, clip, output)
-            (output / "project.snapshot.json").write_text(project.model_dump_json(indent=2), encoding="utf-8")
-            return [p.name for p in files] + ["project.snapshot.json"]
+            with self._export_folder(job_id) as output:
+                files = self.media.render(project, clip, output)
+                (output / "project.snapshot.json").write_text(project.model_dump_json(indent=2), encoding="utf-8")
+                return [p.name for p in files] + ["project.snapshot.json"]
+
         return self.runner.submit(ident, "export", operation, project.revision)
 
     def export_selection(self, ident: str, selection: ExportSelection):
@@ -86,18 +140,18 @@ class Studio:
         merge = selection.mode == "merge"
 
         def operation(job_id):
-            output = self.data / "jobs" / job_id
-            message = f"正在{'合并' if merge else '导出'} {len(clips)} 个片段"
-            self.runner.update_progress(job_id, 0, message)
-            files = self.media.render_selection(
-                project, clips, output, selection.settings, merge=merge,
-                on_progress=lambda value: self.runner.update_progress(job_id, value))
-            # The saved project keeps its per-clip defaults. Record the render overrides separately.
-            (output / "project.snapshot.json").write_text(project.model_dump_json(indent=2), encoding="utf-8")
-            (output / "export.json").write_text(selection.model_dump_json(indent=2), encoding="utf-8")
-            artifacts = [path.name for path in files] + ["project.snapshot.json", "export.json"]
-            summary = "已合并导出" if merge and len(clips) > 1 else "已导出"
-            return JobResult(artifacts, f"{summary} {len(clips)} 个片段")
+            with self._export_folder(job_id) as output:
+                message = f"正在{'合并' if merge else '导出'} {len(clips)} 个片段"
+                self.runner.update_progress(job_id, 0, message)
+                files = self.media.render_selection(
+                    project, clips, output, selection.settings, merge=merge,
+                    on_progress=lambda value: self.runner.update_progress(job_id, value))
+                # The saved project keeps its per-clip defaults. Record the render overrides separately.
+                (output / "project.snapshot.json").write_text(project.model_dump_json(indent=2), encoding="utf-8")
+                (output / "export.json").write_text(selection.model_dump_json(indent=2), encoding="utf-8")
+                artifacts = [path.name for path in files] + ["project.snapshot.json", "export.json"]
+                summary = "已合并导出" if merge and len(clips) > 1 else "已导出"
+                return JobResult(artifacts, f"{summary} {len(clips)} 个片段")
 
         return self.runner.submit(ident, "export", operation, project.revision)
 

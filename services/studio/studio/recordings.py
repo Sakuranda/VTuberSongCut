@@ -18,6 +18,7 @@ from .adapters.autoslicer import AutoSlicerDetector
 from .domain import Clip, ExportSettings, Project
 from .jobs import JobResult
 from .store import ConflictError
+from .service import preview_path
 
 
 VIDEO = {".flv", ".mp4", ".mkv", ".mov", ".webm", ".ts", ".m4v", ".avi"}
@@ -180,7 +181,7 @@ class Recordings:
     def open(self, ident: str) -> Project:
         _, path = self._source(ident)
         project = self._project(ident, path)
-        if not project.preview_file and path.suffix.lower() not in {".mp4", ".webm", ".m4v"}:
+        if path.suffix.lower() not in {".mp4", ".webm", ".m4v"} and not preview_path(project):
             try:
                 self.studio.preview(ident)
             except ConflictError:

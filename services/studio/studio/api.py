@@ -20,7 +20,7 @@ from .server_config import ServerConfig
 from .domain import Record, Project, Clip, Job, ExportSelection
 from .store import Store, ConflictError
 from .jobs import JobRunner
-from .service import Studio
+from .service import Studio, preview_path
 from .adapters.autoslicer import AutoSlicerDetector
 from .adapters.media import FFmpegMedia
 from .adapters.waveform import waveform
@@ -227,8 +227,8 @@ def create_app(settings: Settings | None = None):
                                                    "model_sha256": info.sha256, "device": device})
 
     @app.post("/api/projects/{ident}/preview", status_code=202)
-    def preview(ident: str) -> Job:
-        return studio.preview(ident)
+    def preview(ident: str, force: bool = False) -> Job:
+        return studio.preview(ident, force=force)
 
     @app.post("/api/projects/{ident}/clips/{clip_id}/export", status_code=202)
     def export(ident: str, clip_id: str) -> Job:
@@ -245,7 +245,10 @@ def create_app(settings: Settings | None = None):
     @app.get("/api/projects/{ident}/media")
     def source_media(ident: str):
         project = store.get(ident)
-        return FileResponse(project.preview_file or project.source_file)
+        path = preview_path(project) or Path(project.source_file)
+        if not path.is_file():
+            raise HTTPException(404, "找不到录播文件，请检查原始素材路径")
+        return FileResponse(path)
 
     @app.get("/api/projects/{ident}/waveform")
     def project_waveform(ident: str) -> list[int]:
