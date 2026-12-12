@@ -17,7 +17,7 @@ class BiliupSubmissionUnknown(RuntimeError):
 
 
 class Biliup:
-    def __init__(self, *, transport: httpx.BaseTransport | None = None):
+    def __init__(self, *, transport: httpx.BaseTransport | None = None, login: dict | None = None):
         self.url = os.getenv("SONGCUT_BILIUP_URL", "").strip().rstrip("/")
         folder = os.getenv("SONGCUT_RECORDINGS")
         self.root = Path(folder).expanduser() if folder else None
@@ -25,6 +25,10 @@ class Biliup:
         self._username = os.getenv("SONGCUT_BILIUP_USERNAME", "")
         self._password = os.getenv("SONGCUT_BILIUP_PASSWORD", "")
         self._cookie_file = os.getenv("SONGCUT_BILIUP_COOKIE_FILE", "")
+        if login:
+            self._username, self._password = login["username"], login["password"]
+            self._cookie_file = ""
+        self.connected = False
         self._lock = Lock()
         self._client = httpx.Client(transport=transport, trust_env=False, timeout=15)
 
@@ -83,6 +87,7 @@ class Biliup:
                 }))
                 me = self._request("GET", "/v1/me")
             profile = self._json(me)
+            self.connected = True
         needed = {"template.edit", "account.manage", "upload.submit", "file.view"}
         permissions = profile.get("permissions") if isinstance(profile, dict) else None
         if not isinstance(permissions, list) or not all(p in permissions for p in needed):
@@ -99,6 +104,7 @@ class Biliup:
         return accounts
 
     def status(self) -> dict:
+        self.connected = False
         try:
             accounts = self._accounts()
         except RuntimeError as exc:
