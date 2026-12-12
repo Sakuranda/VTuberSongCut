@@ -89,6 +89,27 @@ def _frame(ffmpeg, source, timestamp):
     return np.frombuffer(result.stdout, dtype=np.uint8).reshape(198, 352)
 
 
+def _quiet_playback(source, clip):
+    """Optional level calibration for a fixed stream mix, never assume it for other inputs."""
+    setting = os.getenv("SONGCUT_QUIET_PLAYBACK_DBFS", "")
+    duration = (clip.end_ms - clip.start_ms) / 1000
+    if not setting or not 30 <= duration <= 120:
+        return False
+    import numpy as np
+    from .model_probe import stereo_levels
+
+    limit = float(setting)
+    levels = stereo_levels(source, clip.start_ms / 1000, duration)
+    if len(levels) < duration * 9:
+        return False
+    mid, side = levels.T
+    # Require continuous stereo playback, quiet centre audio and less than a
+    # second of prominent centred sound. Quiet solos and mono mixes pass.
+    foreground = (mid > limit + 2) & (mid - side > 15)
+    return (np.mean(side > -75) >= .8 and np.percentile(mid, 95) < limit
+            and np.count_nonzero(foreground) < 10)
+
+
 def filter_clips(source: Path, clips: list[Clip]) -> list[Clip]:
     """Veto clear game scenes only. Missing models or failed sampling retain candidates."""
     path = os.getenv("SONGCUT_SCENE_MODEL")
@@ -118,6 +139,9 @@ def filter_clips(source: Path, clips: list[Clip]) -> list[Clip]:
                 scores.append(sample(timestamp))
             if _gameplay(scores) or _cutscene(clip, scores, sample):
                 logger.info("Filtered gameplay in %s at %d–%d ms", source.name, clip.start_ms, clip.end_ms)
+                continue
+            if _quiet_playback(source, clip):
+                logger.info("Filtered quiet playback in %s at %d–%d ms", source.name, clip.start_ms, clip.end_ms)
                 continue
         except Exception:
             logger.warning("Cannot check game UI in %s, keeping clip %s", source, clip.id, exc_info=True)

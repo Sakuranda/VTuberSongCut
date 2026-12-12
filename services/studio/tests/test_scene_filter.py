@@ -90,3 +90,22 @@ def test_real_ffmpeg_frame(tmp_path):
                     "-t", "1", "-c:v", "mpeg4", str(source)], check=True)
     frame = scene_filter._frame("ffmpeg", source, 250)
     assert frame.shape == (198, 352) and frame.mean() > 240
+
+
+def test_quiet_playback_requires_calibration_and_stereo_evidence(monkeypatch):
+    np = pytest.importorskip("numpy")
+    levels = np.tile([-34., -44.], (600, 1))
+    monkeypatch.setattr("studio.model_probe.stereo_levels", lambda *_: levels)
+    clip = Clip(start_ms=10000, end_ms=70000)
+    monkeypatch.delenv("SONGCUT_QUIET_PLAYBACK_DBFS", raising=False)
+    assert not scene_filter._quiet_playback(Path("clip.flv"), clip)
+    monkeypatch.setenv("SONGCUT_QUIET_PLAYBACK_DBFS", "-26")
+    assert scene_filter._quiet_playback(Path("clip.flv"), clip)
+    levels[:15, 0] = -19
+    assert not scene_filter._quiet_playback(Path("clip.flv"), clip)
+    levels[:, 0] = -34
+    levels[:, 1] = -120
+    assert not scene_filter._quiet_playback(Path("clip.flv"), clip)
+    levels[:, 1] = -44
+    clip.end_ms = 180000
+    assert not scene_filter._quiet_playback(Path("clip.flv"), clip)
