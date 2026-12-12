@@ -13,6 +13,8 @@ export interface Subtitle {
   margin_bottom: number;
 }
 export interface ExportSettings {
+  video_format: "mp4" | "mov" | "mkv";
+  filename_template: string;
   video: boolean;
   audio: boolean;
   video_codec: "h264" | "hevc";
@@ -371,6 +373,18 @@ export const api = {
     }),
   detect: (id: string) => post<Job>(`/projects/${id}/detect`),
   preview: (id: string) => post<Job>(`/projects/${id}/preview`),
+  exportSelection: (
+    project: Project,
+    clips: Clip[],
+    mode: "separate" | "merge",
+    settings: ExportSettings,
+  ) =>
+    post<Job>(`/projects/${project.id}/export`, {
+      revision: project.revision,
+      clip_ids: clips.map((c) => c.id),
+      mode,
+      settings,
+    }),
   export: (id: string, clip: string) =>
     post<Job>(`/projects/${id}/clips/${clip}/export`),
   lyrics: (id: string, clip: string, text: string, offset_ms: number) =>

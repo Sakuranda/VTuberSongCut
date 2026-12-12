@@ -58,6 +58,8 @@ class SongCandidate(Record):
 class ExportSettings(Record):
     video: bool = True
     audio: bool = True
+    video_format: Literal["mp4", "mov", "mkv"] = "mp4"
+    filename_template: str = "clip"
     video_codec: Literal["h264", "hevc"] = "h264"
     resolution: Literal["source", "720p", "1080p", "2160p"] = "source"
     fps: Literal[24, 25, 30, 50, 60] | None = None
@@ -70,6 +72,19 @@ class ExportSettings(Record):
     def validate_outputs(self):
         if not self.video and not self.audio:
             raise ValueError("至少选择一种导出格式")
+        return self
+
+
+class ExportSelection(Record):
+    revision: int
+    clip_ids: list[str] = Field(min_length=1)
+    mode: Literal["separate", "merge"]
+    settings: ExportSettings
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if len(set(self.clip_ids)) != len(self.clip_ids):
+            raise ValueError("同一片段只能选择一次")
         return self
 
 

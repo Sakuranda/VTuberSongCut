@@ -35,5 +35,5 @@ class AutoSlicerDetector:
             start = max(0, round(segment["cut_start"] * 1000))
             end = min(duration_ms, round(segment["cut_end"] * 1000))
             if end > start:
-                clips.append(Clip(start_ms=start, end_ms=end, detection="autoslicer", title=f"待识别歌曲 {len(clips)+1}"))
+                clips.append(Clip(start_ms=start, end_ms=end, detection="autoslicer", title=f"演唱片段 {len(clips)+1:02d}"))
         return clips

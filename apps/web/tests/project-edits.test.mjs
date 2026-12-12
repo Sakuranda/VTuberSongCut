@@ -96,3 +96,57 @@ test("save sends the selected model and device with the same revision and clip d
     globalThis.fetch = originalFetch;
   }
 });
+
+test("export preview resolves local names, timestamps, collisions and invalid characters", async () => {
+  const { outputNames } = await sourceModule("../src/editing.ts");
+  const clip = {
+    title: "好/歌",
+    performer: "小南",
+    original_artist: "",
+    start_ms: 3723999,
+  };
+  assert.deepEqual(
+    outputNames(
+      "场次.一.mp4",
+      [clip, clip],
+      "{source} {start} {performer} - {title}",
+    ),
+    ["场次.一 01-02-03 小南 - 好_歌", "场次.一 01-02-03 小南 - 好_歌 (2)"],
+  );
+  assert.deepEqual(outputNames("a.mp4", [clip], "{index} {artist}"), [
+    "01 未填写原唱",
+  ]);
+  assert.deepEqual(outputNames("a.mp4", [clip], ".."), ["clip"]);
+  assert.deepEqual(outputNames("a.mp4", [clip], "歌".repeat(80)), [
+    "歌".repeat(66),
+  ]);
+});
+
+test("selected render uses the saved project revision, selected clip IDs and output settings", async () => {
+  const old = globalThis.fetch;
+  const calls = [];
+  const { api } = await sourceModule("../src/api.ts");
+  globalThis.fetch = async (url, init) => {
+    calls.push([url, init]);
+    return Response.json({ token: "s" });
+  };
+  try {
+    const settings = { video_format: "mkv", filename_template: "{title}" };
+    await api.exportSelection(
+      legacy,
+      [{ id: "b" }, { id: "c" }],
+      "merge",
+      settings,
+    );
+    const [url, init] = calls.at(-1);
+    assert.equal(url, "/api/projects/recording/export");
+    assert.deepEqual(JSON.parse(init.body), {
+      revision: 7,
+      clip_ids: ["b", "c"],
+      mode: "merge",
+      settings,
+    });
+  } finally {
+    globalThis.fetch = old;
+  }
+});

@@ -1,7 +1,9 @@
-import type { ExportSettings, Project } from "./api";
+import type { Clip, ExportSettings, Project } from "./api";
 
 export const DEFAULT_EXPORT_SETTINGS: ExportSettings = {
   video: true,
+  video_format: "mp4",
+  filename_template: "{index} - {title}",
   audio: true,
   video_codec: "h264",
   resolution: "source",
@@ -79,8 +81,9 @@ export function validateProject(project: Project): string | null {
       typeof settings.audio !== "boolean" ||
       (!settings.video && !settings.audio)
     )
-      return `${label}请至少选择 MP4 视频或 MP3 音频中的一种。`;
+      return `${label}请至少选择视频或 MP3 音频中的一种。`;
     if (
+      !["mp4", "mov", "mkv"].includes(settings.video_format) ||
       !["h264", "hevc"].includes(settings.video_codec) ||
       !["source", "720p", "1080p", "2160p"].includes(settings.resolution) ||
       ![null, 24, 25, 30, 50, 60].includes(settings.fps) ||
@@ -105,4 +108,38 @@ export function validateProject(project: Project): string | null {
       return `${label}的音频码率无效，请重新选择。`;
   }
   return null;
+}
+
+// Mirror export_stem in adapters/media.py, including Unicode byte truncation.
+export function outputNames(source: string, clips: Clip[], template: string) {
+  const used = new Set<string>();
+  return clips.map((clip, i) => {
+    const values: Record<string, string> = {
+      title: clip.title.trim() || "未命名歌曲",
+      performer: clip.performer.trim() || "未填写主播",
+      artist: clip.original_artist.trim() || "未填写原唱",
+      source: source.replace(/\.[^.]+$/, "").trim() || "录播",
+      index: String(i + 1).padStart(2, "0"),
+      start: formatTimecode(clip.start_ms).slice(0, -4).replaceAll(":", "-"),
+    };
+    const raw = template
+      .trim()
+      .replace(
+        /\{(title|performer|artist|source|index|start)\}/g,
+        (_, key) => values[key],
+      )
+      .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_")
+      .normalize("NFC");
+    let stem =
+      new TextDecoder()
+        .decode(new TextEncoder().encode(raw).slice(0, 200), { stream: true })
+        .replace(/^[ .]+|[ .]+$/g, "") || "clip";
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(stem))
+      stem = "_" + stem;
+    let name = stem;
+    for (let n = 2; used.has(name.toLowerCase()); n++)
+      name = stem + " (" + n + ")";
+    used.add(name.toLowerCase());
+    return name;
+  });
 }

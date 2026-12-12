@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .config import Settings
 from .server_config import ServerConfig
-from .domain import Record, Project, Clip, Job
+from .domain import Record, Project, Clip, Job, ExportSelection
 from .store import Store, ConflictError
 from .jobs import JobRunner
 from .service import Studio
@@ -201,6 +201,10 @@ def create_app(settings: Settings | None = None):
     @app.post("/api/projects/{ident}/clips/{clip_id}/export", status_code=202)
     def export(ident: str, clip_id: str) -> Job:
         return studio.export(ident, clip_id)
+
+    @app.post("/api/projects/{ident}/export", status_code=202)
+    def export_selection(ident: str, body: ExportSelection) -> Job:
+        return studio.export_selection(ident, body)
 
     @app.post("/api/projects/{ident}/clips/{clip_id}/lyrics")
     def lyrics(ident: str, clip_id: str, body: ImportLyrics) -> Project:

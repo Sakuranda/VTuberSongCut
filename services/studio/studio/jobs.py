@@ -1,8 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import math
 from threading import Lock
 from .domain import Job
 from .store import Store, ConflictError
+
+
+@dataclass
+class JobResult:
+    artifacts: list[str]
+    message: str
 
 
 class JobRunner:
@@ -29,8 +36,11 @@ class JobRunner:
                 with self.lock:
                     job.status, job.message = "running", "正在处理"
                     self.store.save_job(job)
-                job.artifacts = operation(job.id) or []
-                job.status, job.message, job.progress = "succeeded", "处理完成", 1
+                result = operation(job.id)
+                if not isinstance(result, JobResult):
+                    result = JobResult(result or [], "处理完成")
+                job.artifacts, job.message = result.artifacts, result.message
+                job.status, job.progress = "succeeded", 1
             except Exception as exc:
                 job.status, job.message = "failed", str(exc)[-2000:]
             finally:

@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -8,8 +9,35 @@ import tempfile
 from threading import Event, Timer
 import time
 from typing import Callable
-from ..domain import Project, Clip
+import unicodedata
+from ..domain import Project, Clip, ExportSettings
 from .lyrics import render_ass
+
+
+def export_stem(template: str, clip: Clip, source_name: str, index: int, used: set[str]) -> str:
+    """Interpolate once, keeping every output inside the job directory on all platforms."""
+    minutes, seconds = divmod(clip.start_ms // 1000, 60)
+    hours, minutes = divmod(minutes, 60)
+    values = {
+        "title": clip.title.strip() or "未命名歌曲",
+        "performer": clip.performer.strip() or "未填写主播",
+        "artist": clip.original_artist.strip() or "未填写原唱",
+        "source": Path(source_name).stem.strip() or "录播",
+        "index": f"{index:02}",
+        "start": f"{hours:02}-{minutes:02}-{seconds:02}",
+    }
+    name = re.sub(r"\{(title|performer|artist|source|index|start)\}", lambda m: values[m[1]], template.strip())
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name)
+    stem = unicodedata.normalize("NFC", name).encode("utf-8")[:200].decode("utf-8", "ignore").strip(" .") or "clip"
+    if re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", stem, re.I):
+        stem = "_" + stem
+    candidate = stem
+    suffix = 2
+    while candidate.lower() in used:
+        candidate = f"{stem} ({suffix})"
+        suffix += 1
+    used.add(candidate.lower())
+    return candidate
 
 
 class _PreviewEncodingError(RuntimeError):
@@ -141,12 +169,16 @@ class FFmpegMedia:
             temporary.unlink(missing_ok=True)
 
     def _run_preview(self, arguments, duration_ms, on_progress, timeout=6*3600):
+        self._run_encoding(arguments, duration_ms, on_progress, timeout, preview=True)
+
+    def _run_encoding(self, arguments, duration_ms, on_progress, timeout=6*3600, *, cwd=None, preview=False):
+        action = "生成兼容预览" if preview else "导出"
         command = [self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                    "-nostats", "-stats_period", "0.25", "-progress", "pipe:1", *arguments]
         # stderr must be drained independently from machine-readable stdout.
         # A temporary file also prevents large decoder error logs filling a pipe.
         with tempfile.TemporaryFile() as errors:
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors,
+            process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=errors,
                                        text=True, encoding="utf-8", errors="replace",
                                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             expired = Event()
@@ -177,11 +209,12 @@ class FFmpegMedia:
                         last_report, last_progress = now, progress
                 code = process.wait()
                 if expired.is_set():
-                    raise TimeoutError("生成兼容预览超时，请检查素材后重试")
+                    raise TimeoutError(f"{action}超时，请检查素材后重试")
                 if code:
                     errors.seek(0, os.SEEK_END)
                     errors.seek(max(0, errors.tell() - 6000))
-                    raise _PreviewEncodingError("生成兼容预览失败：" + errors.read().decode("utf-8", errors="replace")[-1500:])
+                    error = _PreviewEncodingError if preview else RuntimeError
+                    raise error(f"{action}失败：" + errors.read().decode("utf-8", errors="replace")[-1500:])
             finally:
                 timer.cancel()
                 if process.poll() is None:
@@ -190,59 +223,129 @@ class FFmpegMedia:
                 process.stdout.close()
 
     def render(self, project: Project, clip: Clip, output: Path) -> list[Path]:
-        output.mkdir(parents=True, exist_ok=True)
-        settings = clip.export_settings
-        if not project.has_video and not settings.audio:
+        return self.render_selection(project, [clip], output, clip.export_settings, merge=False)
+
+    def render_selection(self, project: Project, clips: list[Clip], output: Path, settings: ExportSettings,
+                         *, merge: bool, on_progress: Callable[[float], None] | None = None) -> list[Path]:
+        """Render a chronological selection, with one encoder pass per output group."""
+        video = project.has_video and settings.video
+        if not video and not settings.audio:
             raise ValueError("源文件没有视频画面，请勾选 MP3 导出")
-        if settings.video and clip.subtitle.enabled and not clip.lyrics:
-            raise ValueError("已开启歌词，但没有歌词内容")
-        if settings.video and clip.subtitle.enabled and project.has_video and not self.capabilities()["subtitle_burn"]:
-            raise RuntimeError("当前 FFmpeg 未包含 libass 字幕渲染，请安装支持 libass 的版本")
+        if video and any(clip.subtitle.enabled for clip in clips):
+            for clip in clips:
+                if clip.subtitle.enabled and not clip.lyrics:
+                    raise ValueError(f"「{clip.title}」已开启字幕，请先导入歌词或关闭字幕")
+            if not self.capabilities()["subtitle_burn"]:
+                raise RuntimeError("当前 FFmpeg 未包含 libass 字幕渲染，请安装支持 libass 的版本")
+
+        output = output.resolve()
+        output.mkdir(parents=True, exist_ok=True)
         source = str(Path(project.source_file).resolve())
-        trim = ["-ss", f"{clip.start_ms/1000:.3f}", "-i", source, "-t", f"{(clip.end_ms-clip.start_ms)/1000:.3f}"]
-        metadata = ["-metadata", f"title={clip.title}", "-metadata", f"artist={clip.performer or clip.original_artist}"]
-        outputs = []
-        if settings.video and project.has_video and clip.subtitle.enabled:
-            ass = output / "lyrics.ass"
-            font_family = os.environ.get("SONGCUT_FONT_FAMILY") or ("Hiragino Sans GB" if sys.platform == "darwin" else "Microsoft YaHei" if sys.platform == "win32" else "Noto Sans CJK SC")
-            ass.write_text(render_ass(clip, font_family), encoding="utf-8")
-            outputs.append(ass)
-        if project.has_video and settings.video:
-            video = output / "clip.mp4"
-            filter_chain = []
-            dimensions = {"720p": (1280, 720), "1080p": (1920, 1080), "2160p": (3840, 2160)}
-            if settings.resolution in dimensions:
-                width, height = dimensions[settings.resolution]
-                filter_chain.append(f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2")
-            else:
-                filter_chain.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
-            if settings.fps:
-                filter_chain.append(f"fps={settings.fps}")
-            if clip.subtitle.enabled:
-                # Supply a local CJK font explicitly: bundled FFmpeg may lack system font discovery.
-                font_candidates = [Path(os.environ.get("SONGCUT_FONT_FILE", "__not_configured__")),
-                    Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
-                    Path("C:/Windows/Fonts/msyh.ttc"),
-                    Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")]
-                font = next((p for p in font_candidates if p.is_file()), None)
-                if font:
-                    fonts = output / "fonts"
-                    fonts.mkdir(exist_ok=True)
-                    target_font = fonts / ("subtitle" + font.suffix)
-                    if not target_font.exists():
-                        try:
-                            target_font.symlink_to(font.resolve())
-                        except OSError:
-                            shutil.copyfile(font, target_font)
-                filter_chain.append("ass=lyrics.ass:fontsdir=fonts" if font else "ass=lyrics.ass")
-            codec = "libx264" if settings.video_codec == "h264" else "libx265"
-            rate = ["-crf", str(settings.crf)] if settings.rate_control == "quality" else ["-b:v", f"{settings.video_bitrate_kbps}k"]
-            tag = ["-tag:v", "hvc1"] if settings.video_codec == "hevc" else []
-            self.run([*trim, "-map", "0:v:0", "-map", "0:a:0", "-vf", ",".join(filter_chain), "-c:v", codec, "-preset", "fast", *rate, *tag,
-                      "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", f"{settings.audio_bitrate_kbps}k", "-movflags", "+faststart", *metadata, str(video)], cwd=output)
-            outputs.append(video)
-        if settings.audio:
-            audio = output / "clip.mp3"
-            self.run([*trim, "-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", f"{settings.audio_bitrate_kbps}k", *metadata, str(audio)])
-            outputs.append(audio)
-        return outputs
+        total = sum(clip.end_ms - clip.start_ms for clip in clips)
+        elapsed = 0
+        files = []
+        used: set[str] = set()
+        groups = [clips] if merge else [[clip] for clip in clips]
+        for index, group in enumerate(groups, 1):
+            stem = export_stem(settings.filename_template, group[0], project.source_name, index, used)
+            duration = sum(clip.end_ms - clip.start_ms for clip in group)
+            inputs, filters, pads = [], [], []
+            for i, clip in enumerate(group):
+                # Seek directly to each selection, without decoding hours of discarded footage.
+                seconds = (clip.end_ms - clip.start_ms) / 1000
+                inputs += ["-ss", f"{clip.start_ms/1000:.3f}", "-t", f"{seconds:.3f}"]
+                if len(group) > 1:
+                    inputs += ["-threads", "1"]
+                inputs += ["-i", source]
+                if video:
+                    chain = ["setpts=PTS-STARTPTS"]
+                    if i < len(group) - 1 and project.source_fps:
+                        # concat pads short audio with silence to match the last picture.
+                        # Hold the last whole frame instead of adding a gap at every cut.
+                        last_frame = max(0, seconds - 1 / project.source_fps)
+                        chain.append(f"select='lte(t,{last_frame:.6f})'")
+                    chain.append(self._scale(settings))
+                    if clip.subtitle.enabled:
+                        # ASS uses this clip's own time base, before concatenation.
+                        filename = "lyrics.ass" if len(clips) == 1 else f"lyrics-{index+i:02}.ass"
+                        chain.append(self._subtitle_filter(clip, output, filename))
+                        files.append(output / filename)
+                    filters.append(f"[{i}:V:0]" + ",".join(chain) + f"[v{i}]")
+                    pads.append(f"[v{i}]")
+                filters.append(f"[{i}:a:0]asetpts=PTS-STARTPTS[a{i}]")
+                pads.append(f"[a{i}]")
+
+            # Joining decoded A/V together avoids encoder delay and silence at each AAC/MP3 cut.
+            video_pad, audio_pad = "[v0]", "[a0]"
+            if len(group) > 1:
+                video_pad, audio_pad = "[vjoined]", "[ajoined]"
+                outputs = (video_pad if video else "") + audio_pad
+                filters.append("".join(pads) + f"concat=n={len(group)}:v={int(video)}:a=1" + outputs)
+            if video and settings.fps:
+                filters.append(f"{video_pad}fps={settings.fps}[vfps]")
+                video_pad = "[vfps]"
+            if video and settings.audio:
+                filters.append(f"{audio_pad}asplit[aac][mp3]")
+
+            args = [*inputs, "-filter_complex", ";".join(filters)]
+            first = group[0]
+            metadata = ["-metadata", f"title={first.title}", "-metadata", f"artist={first.performer or first.original_artist}"]
+            bitrate = f"{settings.audio_bitrate_kbps}k"
+            if video:
+                path = output / f"{stem}.{settings.video_format}"
+                args += ["-map", video_pad, "-map", "[aac]" if settings.audio else audio_pad,
+                         *self._video_options(settings), "-c:a", "aac", "-b:a", bitrate, *metadata, str(path)]
+                files.append(path)
+            if settings.audio:
+                path = output / f"{stem}.mp3"
+                args += ["-map", "[mp3]" if video else audio_pad, "-vn", "-c:a", "libmp3lame",
+                         "-b:a", bitrate, *metadata, str(path)]
+                files.append(path)
+
+            def report(value):
+                if on_progress:
+                    on_progress((elapsed + value * duration) / total)
+            self._run_encoding(args, duration, report, cwd=output)
+            elapsed += duration
+        return files
+
+    @staticmethod
+    def _scale(settings: ExportSettings) -> str:
+        dimensions = {"720p": (1280, 720), "1080p": (1920, 1080), "2160p": (3840, 2160)}
+        if settings.resolution in dimensions:
+            width, height = dimensions[settings.resolution]
+            return f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+        return "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+    @staticmethod
+    def _subtitle_filter(clip: Clip, output: Path, filename: str) -> str:
+        font_family = os.environ.get("SONGCUT_FONT_FAMILY") or (
+            "Hiragino Sans GB" if sys.platform == "darwin" else "Microsoft YaHei" if sys.platform == "win32" else "Noto Sans CJK SC")
+        (output / filename).write_text(render_ass(clip, font_family), encoding="utf-8")
+        # Supply a local CJK font explicitly: bundled FFmpeg may lack system font discovery.
+        font_candidates = [Path(os.environ.get("SONGCUT_FONT_FILE", "__not_configured__")),
+            Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+            Path("C:/Windows/Fonts/msyh.ttc"),
+            Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")]
+        font = next((p for p in font_candidates if p.is_file()), None)
+        if font:
+            fonts = output / "fonts"
+            fonts.mkdir(exist_ok=True)
+            target_font = fonts / ("subtitle" + font.suffix)
+            if not target_font.exists():
+                try:
+                    target_font.symlink_to(font.resolve())
+                except OSError:
+                    shutil.copyfile(font, target_font)
+        return f"ass={filename}" + (":fontsdir=fonts" if font else "")
+
+    @staticmethod
+    def _video_options(settings: ExportSettings) -> list[str]:
+        codec = "libx264" if settings.video_codec == "h264" else "libx265"
+        options = ["-c:v", codec, "-preset", "fast", "-pix_fmt", "yuv420p"]
+        options += ["-crf", str(settings.crf)] if settings.rate_control == "quality" else ["-b:v", f"{settings.video_bitrate_kbps}k"]
+        if settings.video_format in ("mov", "mp4"):
+            options += ["-movflags", "+faststart"]
+            if settings.video_codec == "hevc":
+                options += ["-tag:v", "hvc1"]
+        return options
