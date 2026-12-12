@@ -212,13 +212,15 @@ def test_mp4_copy_real_video_and_unsupported_codec_fallback(setup, monkeypatch):
         assert abs(float(probe["format"]["duration"]) - 1.68) < .15
 
 
-def test_review_counts_follow_manual_edits_and_allow_redetection_when_empty(setup):
+def test_review_counts_follow_manual_edits_and_allow_redetection_when_empty(setup, monkeypatch):
     service, _ = setup
     put(service.root / "ii7-demo.mp4")
     service.scan()
     row, = service.listing()["items"]
     project = service.open(row["id"])
     service._status(project.id, "review", "共 1 段，请复核")
+    with service.store.connect() as db:
+        db.execute("UPDATE recordings SET plan='[]' WHERE id=?", (project.id,))
     project.clips.append(Clip(start_ms=0, end_ms=2000))
     project = service.store.save(project, project.revision)
     assert service._item(project.id)["clips"] == 1
@@ -226,6 +228,15 @@ def test_review_counts_follow_manual_edits_and_allow_redetection_when_empty(setu
     service.store.save(project, project.revision)
     assert service._item(project.id)["status"] == "ready"
     assert service.process(project.id)["status"] == "queued"
+    detected = []
+    def detect(self, source, output, duration_ms):
+        detected.append(source.name)
+        return []
+    monkeypatch.setattr(AutoSlicerDetector, "detect", detect)
+    service._dispatch()
+    service.studio.runner.close()
+    assert detected == ["ii7-demo.mp4"]
+    assert service._item(project.id)["status"] == "empty"
 
 
 def test_start_of_recording_does_not_seek_past_first_flv_keyframe(tmp_path, monkeypatch):

@@ -193,8 +193,10 @@ class Recordings:
         if not self.model_id:
             raise ValueError("未设置自动检测模型，请打开录播并选择模型手动检测")
         with self.store.connect() as db:
+            # Only a failed job can resume a saved export plan. A completed plan
+            # is [] and would silently skip detection after removing all clips.
             db.execute("""UPDATE recordings SET status='queued',message='等待检测',
-                          plan=CASE WHEN status='empty' THEN NULL ELSE plan END
+                          plan=CASE WHEN status='failed' THEN plan ELSE NULL END
                           WHERE id=? AND (status IN ('ready','failed','empty') OR
                           (status='review' AND NOT EXISTS (SELECT 1 FROM projects WHERE id=recordings.id
                            AND json_array_length(data,'$.clips')>0)))""", (ident,))
