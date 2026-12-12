@@ -145,6 +145,88 @@ export interface Capabilities {
   recognition: boolean;
   alignment: boolean;
 }
+export interface Recording {
+  id: string;
+  name: string;
+  size_bytes: number;
+  mtime: number;
+  status:
+    | "recording"
+    | "ready"
+    | "queued"
+    | "detecting"
+    | "exporting"
+    | "review"
+    | "empty"
+    | "failed";
+  message: string;
+  project_id: string | null;
+  clips: number;
+}
+export interface Connections {
+  codex: {
+    installed: boolean;
+    connected: boolean;
+    pending: boolean;
+    url: string;
+    code: string;
+    message: string;
+  };
+  biliup: { configured: boolean; connected: boolean; message: string };
+}
+export interface RecordingLibrary {
+  error?: string;
+  enabled: boolean;
+  auto: boolean;
+  items: Recording[];
+}
+export interface PublishFields {
+  copyright: number;
+  source: string;
+  description: string;
+  tags: string[];
+  tid: number;
+  account: string;
+  cover_prompt: string;
+}
+export interface PublishDefaults extends PublishFields {
+  title_template: string;
+  auto_cover: boolean;
+}
+export interface PublishEdits extends PublishFields {
+  title: string;
+  scheduled_at: number | null;
+  revision: number;
+}
+export interface Draft extends PublishEdits {
+  id: string;
+  project_id: string;
+  clip_id: string;
+  status:
+    | "preparing"
+    | "review"
+    | "covering"
+    | "submitting"
+    | "submitted"
+    | "failed"
+    | "uncertain";
+  message: string;
+  project_revision: number;
+  has_cover: boolean;
+  has_video: boolean;
+  source_name: string;
+  clip_title: string;
+  start_ms: number;
+  end_ms: number;
+}
+export interface Publishing {
+  ready: boolean;
+  message: string;
+  accounts: { id: string; name: string }[];
+  codex: boolean;
+  settings: PublishDefaults;
+  items: Draft[];
+}
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -270,6 +352,12 @@ const post = <T>(path: string, body?: unknown) =>
           body: JSON.stringify(body),
         }),
   });
+const put = <T>(path: string, body: unknown) =>
+  request<T>(path, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 export function projectEdits(project: Project) {
   return {
     clips: project.clips,
@@ -278,6 +366,40 @@ export function projectEdits(project: Project) {
   };
 }
 export const api = {
+  connections: (signal?: AbortSignal) =>
+    request<Connections>("/connections", { signal }),
+  codexLogin: (action: "start" | "cancel") =>
+    post<Connections>(`/connections/codex/${action}`),
+  biliupLogin: (username: string, password: string) =>
+    put<Connections>("/connections/biliup", { username, password }),
+  recordings: (signal?: AbortSignal) =>
+    request<RecordingLibrary>("/recordings", { signal }),
+  openRecording: (id: string) =>
+    post<Project>(`/recordings/${encodeURIComponent(id)}/open`),
+  processRecording: (id: string) =>
+    post<unknown>(`/recordings/${encodeURIComponent(id)}/process`),
+  publishing: (signal?: AbortSignal) =>
+    request<Publishing>("/publishing", { signal }),
+  savePublishDefaults: (defaults: PublishDefaults) =>
+    put<PublishDefaults>("/publishing/settings", defaults),
+  prepareDraft: (project: Project, clip: string) =>
+    post<Draft>(
+      `/projects/${encodeURIComponent(project.id)}/clips/${encodeURIComponent(clip)}/prepare`,
+      { revision: project.revision },
+    ),
+  saveDraft: (id: string, edits: PublishEdits) =>
+    put<Draft>(`/publishing/${encodeURIComponent(id)}`, edits),
+  generateCover: (draft: Draft, action: "frame" | "cover") =>
+    post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/${action}`, {
+      revision: draft.revision,
+    }),
+  submitDraft: (draft: Draft) =>
+    post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/submit`, {
+      revision: draft.revision,
+      confirmed: true,
+    }),
+  draftAsset: (draft: Draft, asset: "cover" | "video") =>
+    `/api/publishing/${encodeURIComponent(draft.id)}/${asset}?v=${draft.revision}`,
   trainingDatasets: () => request<TrainingDataset[]>("/training/datasets"),
   trainingDataset: (id: string) =>
     request<TrainingDataset>(`/training/datasets/${id}`),

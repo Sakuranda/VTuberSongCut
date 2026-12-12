@@ -195,3 +195,144 @@ test("trim shortcuts clamp each edge without crossing or leaving the recording",
   assert.equal(run("f", true).at, 6000);
   assert.equal(run("i"), null);
 });
+
+const { reviewIssue, splitTags, localSchedule, deviceLink } =
+  await sourceModule("../src/recordings.ts");
+const projectForReview = {
+  id: "r",
+  revision: 9,
+  clips: [{ id: "c", start_ms: 4000, end_ms: 30000 }],
+};
+const publishData = { ready: true, accounts: [{ id: "account-1" }] };
+const readyDraft = {
+  id: "d1",
+  revision: 3,
+  status: "review",
+  project_id: "r",
+  project_revision: 9,
+  clip_id: "c",
+  start_ms: 4000,
+  end_ms: 30000,
+  has_video: true,
+  has_cover: true,
+  title: "歌曲片段",
+  account: "account-1",
+  tid: 31,
+  tags: ["切片"],
+  copyright: 2,
+  source: "https://live.bilibili.com/1",
+  scheduled_at: null,
+};
+test("submission requires the exact edited clip, account and ready assets", () => {
+  const check = (patch = {}, data = publishData, p = projectForReview) =>
+    reviewIssue({ ...readyDraft, ...patch }, data, p);
+  assert.equal(check(), "");
+  for (const status of [
+    "covering",
+    "preparing",
+    "submitting",
+    "submitted",
+    "uncertain",
+    "failed",
+  ])
+    assert.ok(check({ status }));
+  for (const patch of [
+    { clip_id: "missing" },
+    { project_id: "other" },
+    { project_revision: 8 },
+    { start_ms: 4001 },
+    { end_ms: 29999 },
+    { has_video: false },
+    { has_cover: false },
+    { account: "missing" },
+    { title: "  " },
+    { title: "歌".repeat(81) },
+    { source: "" },
+    { tags: [] },
+    { tid: 0 },
+  ])
+    assert.ok(check(patch), JSON.stringify(patch));
+  assert.ok(check({}, { ...publishData, ready: false }));
+  assert.ok(check({}, publishData, null));
+  assert.equal(check({ copyright: 1, source: "" }), "");
+});
+test("review handles local scheduling and labels without duplicates", () => {
+  assert.equal(localSchedule(null), "");
+  const time = Math.ceil(Date.now() / 60000) * 60 + 10800;
+  assert.equal(new Date(localSchedule(time)).getTime() / 1000, time);
+  assert.equal(
+    reviewIssue(
+      { ...readyDraft, scheduled_at: time },
+      publishData,
+      projectForReview,
+    ),
+    "",
+  );
+  for (const scheduled_at of [time - 9000, time + 86400 * 15]) {
+    assert.ok(
+      reviewIssue(
+        { ...readyDraft, scheduled_at },
+        publishData,
+        projectForReview,
+      ),
+    );
+  }
+  assert.deepEqual(splitTags("演唱, 翻唱、演唱\n B站，直播 "), [
+    "演唱",
+    "翻唱",
+    "B站",
+    "直播",
+  ]);
+});
+test("device login links must be public OpenAI HTTPS addresses", () => {
+  const url = "https://auth.openai.com/codex/device";
+  assert.equal(deviceLink(url), url);
+  for (const bad of [
+    "",
+    "http://auth.openai.com",
+    "https://auth.openai.com:9999",
+    "https://auth.openai.com.example.org",
+    "https://elsewhere@example.org",
+    "https://auth.openai.com@elsewhere.example.org",
+    "https://127.0.0.1",
+    "javascript:alert(1)",
+  ])
+    assert.equal(deviceLink(bad), "");
+});
+test("draft preparation, cover and submit use separate endpoints with saved revisions", async () => {
+  const fetchBefore = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    if (url !== "/api/session")
+      calls.push([
+        url,
+        init.method,
+        init.headers.has("X-Studio-Token"),
+        JSON.parse(init.body),
+      ]);
+    return Response.json({ token: "mock" });
+  };
+  try {
+    await api.prepareDraft(projectForReview, "c");
+    await api.generateCover(readyDraft, "frame");
+    await api.generateCover(readyDraft, "cover");
+    assert.deepEqual(calls, [
+      ["/api/projects/r/clips/c/prepare", "POST", true, { revision: 9 }],
+      ["/api/publishing/d1/frame", "POST", true, { revision: 3 }],
+      ["/api/publishing/d1/cover", "POST", true, { revision: 3 }],
+    ]);
+    await api.submitDraft(readyDraft);
+    assert.deepEqual(calls.at(-1), [
+      "/api/publishing/d1/submit",
+      "POST",
+      true,
+      { revision: 3, confirmed: true },
+    ]);
+    assert.equal(
+      api.draftAsset(readyDraft, "video"),
+      "/api/publishing/d1/video?v=3",
+    );
+  } finally {
+    globalThis.fetch = fetchBefore;
+  }
+});
