@@ -1,187 +1,130 @@
 import { useRef, useState } from "react";
+import { AudioLines, CircleHelp, Import, MicVocal } from "lucide-react";
 import { api } from "./api";
-import type { DetectorDevice, ModelCatalog, ModelInfo, Project } from "./api";
+import type { DetectorDevice, ModelCatalog, ModelInfo } from "./api";
 import "./model-controls.css";
 
 export function ModelSelector({
-  project,
+  modelId,
+  device,
   catalog,
-  disabled = false,
-  onChange,
+  disabled,
+  onModel,
+  onDevice,
   onTrain,
   onImport,
+  onDetect,
 }: {
-  project: Project | null;
+  modelId: string | null;
+  device: DetectorDevice;
   catalog: ModelCatalog | null;
-  disabled?: boolean;
-  onChange: (patch: {
-    detector_model_id?: string | null;
-    detector_device?: DetectorDevice;
-  }) => void;
+  disabled: boolean;
+  onModel: (id: string | null) => void;
+  onDevice: (id: DetectorDevice) => void;
   onTrain: () => void;
   onImport: () => void;
+  onDetect?: () => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const pinned = useRef(false);
-  const help = useRef<HTMLButtonElement>(null);
-  const selected = catalog?.models.find(
-    (model) => model.id === project?.detector_model_id,
-  );
+  const model = catalog?.models.find((item) => item.id === modelId);
+  const error =
+    catalog &&
+    (!catalog.engine_ready
+      ? catalog.engine_error || "检测环境未就绪，仍可手动剪辑。"
+      : modelId && !model?.available
+        ? model?.unavailable_reason || "模型不可用，请重新选择。"
+        : !catalog.devices.find((d) => d.id === device)?.available
+          ? "请改用可用的运行设备。"
+          : "");
   return (
-    <section className="voice-model-panel" aria-label="切歌使用的模型">
-      <div className="voice-model-heading">
-        <h3>主播模型</h3>
-        <div
-          className="voice-model-help"
-          onMouseEnter={() => setOpen(true)}
-          onMouseLeave={() => {
-            if (!pinned.current) setOpen(false);
-          }}
-          onFocus={() => setOpen(true)}
-          onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget)) {
-              pinned.current = false;
-              setOpen(false);
-            }
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "Escape") {
-              event.stopPropagation();
-              pinned.current = false;
-              help.current?.focus();
-              setOpen(false);
-            }
-          }}
+    <section className="model-select">
+      <div className="section-head">
+        <h3>
+          <MicVocal size={17} />
+          主播模型
+        </h3>
+        <a
+          className="model-help"
+          href="/help/faq#models"
+          target="_blank"
+          rel="noreferrer"
+          aria-label="模型帮助"
+          title="模型决定要找谁的歌声，点击查看训练与使用说明"
         >
-          <button
-            ref={help}
-            type="button"
-            className="voice-help-button"
-            aria-label="模型帮助"
-            aria-expanded={open}
-            aria-controls="voice-model-help"
-            onClick={() => {
-              pinned.current = !pinned.current;
-              setOpen(pinned.current);
-            }}
-          >
-            ?
-          </button>
-          {open && (
-            <div
-              id="voice-model-help"
-              className="voice-help-popover"
-              role="dialog"
-              aria-label="模型帮助内容"
-            >
-              <strong>模型告诉拾歌：要找谁的歌声。</strong>
-              <p>
-                已有模型就直接选择。要剪其他主播的录播，可以用该主播的素材训练一个新模型。
-              </p>
-              <button
-                type="button"
-                className="button primary full"
-                onClick={() => {
-                  pinned.current = false;
-                  setOpen(false);
-                  onTrain();
-                }}
-              >
-                去训练自己的模型
-              </button>
-              <a href="/help/faq#models" target="_blank" rel="noreferrer">
-                查看使用说明 ↗
-              </a>
-            </div>
-          )}
-        </div>
+          <CircleHelp size={16} />
+        </a>
       </div>
-      <label className="field">
-        选择主播模型
-        <select
-          value={project?.detector_model_id || ""}
-          disabled={disabled || !project || !catalog}
-          onChange={(event) =>
-            onChange({ detector_model_id: event.target.value || null })
-          }
-        >
-          <option value="">
-            {catalog ? "请选择对应主播的模型" : "正在读取模型…"}
-          </option>
-          {catalog && project?.detector_model_id && !selected && (
-            <option value={project.detector_model_id}>已选模型不可用</option>
-          )}
-          {catalog?.models.map((model) => (
-            <option key={model.id} value={model.id} disabled={!model.available}>
-              {model.name}
-              {model.available ? "" : "（不可用）"}
-            </option>
-          ))}
-        </select>
-      </label>
-      {!project && <p className="voice-note">先导入录播，再为它选择模型。</p>}
-      {project && !project.detector_model_id && (
-        <p className="voice-note">选择模型并保存后，就可以检测演唱片段。</p>
-      )}
-      {selected && (
-        <p className="voice-note">
-          {selected.origin === "preconfigured"
-            ? "预置模型，请确认适用于本次演唱者。"
-            : selected.origin === "trained"
-              ? "使用你在训练工作区生成的模型。"
-              : "使用已导入并通过格式校验的模型。"}
+      {!onDetect && (
+        <p className="hint">
+          选好要找的主播，导入后就能检测演唱。也可以跳过这一步，直接手动剪辑。
         </p>
       )}
-      {selected && (
-        <details className="voice-model-details">
-          <summary>模型信息</summary>
-          <p>
-            {selected.architecture.toUpperCase()} ·{" "}
-            {(selected.size_bytes / 1048576).toFixed(1)} MB
-          </p>
-          <p title={selected.sha256}>校验：{selected.sha256.slice(0, 16)}…</p>
-        </details>
-      )}
-      <label className="field">
+      <select
+        disabled={disabled || !catalog}
+        aria-label="选择主播模型"
+        value={modelId || ""}
+        onChange={(e) => onModel(e.target.value || null)}
+      >
+        <option value="">
+          {!catalog ? "读取模型中…" : "选择对应主播的模型"}
+        </option>
+        {modelId && !model && <option value={modelId}>已选模型不可用</option>}
+        {catalog?.models.map((m) => (
+          <option key={m.id} value={m.id} disabled={!m.available}>
+            {m.name}
+            {!m.available ? "（不可用）" : ""}
+          </option>
+        ))}
+      </select>
+      <label className="model-device">
         运行设备
         <select
-          value={project?.detector_device || "auto"}
-          disabled={disabled || !project || !catalog}
-          onChange={(event) =>
-            onChange({ detector_device: event.target.value as DetectorDevice })
-          }
+          disabled={disabled || !catalog}
+          value={device}
+          onChange={(e) => onDevice(e.target.value as DetectorDevice)}
         >
-          {!catalog?.devices.length && <option value="auto">自动选择</option>}
-          {catalog?.devices.map((device) => (
-            <option
-              key={device.id}
-              value={device.id}
-              disabled={!device.available}
-            >
-              {device.label}
-              {device.available ? "" : "（不可用）"}
+          {!catalog?.devices.length && <option value="auto">自动</option>}
+          {catalog?.devices.map((d) => (
+            <option value={d.id} key={d.id} disabled={!d.available}>
+              {d.label}
             </option>
           ))}
         </select>
       </label>
-      {catalog && !catalog.engine_ready && (
-        <p className="voice-model-error" role="status">
-          {catalog.engine_error || "模型环境尚未就绪，可以先手动剪辑。"}
-        </p>
-      )}
-      {catalog &&
-        project?.detector_model_id &&
-        (!selected || !selected.available) && (
-          <p className="voice-model-error" role="status">
-            {selected?.unavailable_reason || "请重新选择模型。"}
+      {error && <p className="voice-model-error">{error}</p>}
+      {model && (
+        <details className="voice-model-details">
+          <summary>
+            {model.origin === "trained"
+              ? "我的训练模型"
+              : model.origin === "imported"
+                ? "导入的模型"
+                : "预置模型，仅适用于对应主播"}
+          </summary>
+          <p>
+            {model.architecture.toUpperCase()} ·{" "}
+            {(model.size_bytes / 1048576).toFixed(1)} MB
           </p>
-        )}
-      <div className="voice-model-entrypoints">
-        <button className="voice-text-button" type="button" onClick={onImport}>
-          导入模型
+          <code title={model.sha256}>{model.sha256.slice(0, 16)}…</code>
+        </details>
+      )}
+      {onDetect && (
+        <button
+          className="primary full"
+          disabled={disabled || !model?.available || !!error}
+          onClick={onDetect}
+        >
+          <AudioLines size={17} />
+          检测演唱
         </button>
-        <button className="voice-text-button" type="button" onClick={onTrain}>
-          训练模型 →
+      )}
+      <div className="model-links">
+        <button className="text-action" onClick={onTrain}>
+          <MicVocal size={14} />
+          训练模型
+        </button>
+        <button className="text-action" onClick={onImport}>
+          <Import size={14} />
+          导入模型
         </button>
       </div>
     </section>

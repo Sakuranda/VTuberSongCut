@@ -1,83 +1,42 @@
-.voice-model-panel {
-  padding: 20px 16px;
-  border-bottom: 1px solid #e8e9f2;
-  position: relative;
+.model-select {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
 }
-.voice-model-heading {
+.model-select select {
+  width: 100%;
+  text-overflow: ellipsis;
+}
+.model-help {
+  display: flex;
+  color: var(--muted);
+}
+.model-device,
+.model-links {
   display: flex;
   align-items: center;
-  gap: 9px;
-  margin-bottom: 16px;
+  justify-content: space-between;
+  gap: 12px;
 }
-.voice-model-heading h3 {
-  margin: 0;
-  font-size: 14px;
-}
-.voice-model-help {
-  position: relative;
-  display: flex;
-}
-.voice-help-button {
-  width: 23px;
-  height: 23px;
-  border-radius: 50%;
-  border: 1px solid #c8cce3;
-  color: #5159a8;
-  background: #f5f5ff;
-  font-weight: 700;
-  cursor: pointer;
-}
-.voice-help-popover {
-  position: absolute;
-  z-index: 50;
-  left: -100px;
-  top: 22px;
-  padding: 19px;
-  width: 285px;
-  max-width: calc(100vw - 48px);
-  border-radius: 14px;
-  background: white;
-  border: 1px solid #d9dced;
-  box-shadow: 0 16px 40px #252a4c25;
+.model-device {
   font-size: 13px;
-  line-height: 1.6;
+  color: var(--muted);
 }
-.voice-help-popover p {
-  margin: 10px 0 15px;
-  color: #62687f;
-}
-.voice-help-popover a {
-  display: block;
-  margin-top: 12px;
-  color: #5159a8;
-  text-decoration: underline;
-}
-.voice-note {
-  font-size: 12px;
-  line-height: 1.6;
-  color: #777d92;
-  margin: 8px 0 15px;
+.model-device select {
+  flex: 1;
+  max-width: 65%;
+  min-height: 32px;
+  padding: 4px 8px;
+  color: var(--ink);
 }
 .voice-model-details {
   font-size: 12px;
-  color: #6b7088;
-  margin: 10px 0 16px;
+  color: var(--muted);
 }
-.voice-model-details summary,
-.voice-model-card summary {
-  cursor: pointer;
-}
-.voice-model-details p {
-  margin: 5px 0;
-}
-.voice-text-button {
-  border: 0;
-  background: none;
-  color: #5159a8;
-  font: inherit;
+.voice-note {
+  color: var(--muted);
   font-size: 12px;
-  cursor: pointer;
-  padding: 4px 0;
+  margin: 10px 0;
 }
 .voice-model-error {
   color: #a24052 !important;
@@ -180,10 +139,16 @@
   background: #f7f8fc;
   border-radius: 10px;
 }
-.voice-help-button:focus-visible,
-.voice-text-button:focus-visible {
-  outline: 3px solid #9ba5e8;
-  outline-offset: 3px;
+.voice-library {
+  margin-top: 0;
+  scroll-margin-top: 18px;
+}
+.voice-import-form input {
+  width: 100%;
+}
+.voice-model-card > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 @media (max-width: 700px) {
   .voice-import-form {
@@ -194,21 +159,7 @@
     flex-direction: column;
     align-items: stretch;
   }
-  .voice-model-actions {
-    align-items: stretch;
-  }
   .voice-library {
     padding: 18px;
   }
-  .voice-help-popover {
-    left: -90px;
-  }
-}
-
-/* Interactive help must be able to extend beyond the narrow clip library. */
-.library.panel {
-  overflow: visible;
-}
-.library.panel > .panel-heading {
-  border-radius: 14px 14px 0 0;
 }

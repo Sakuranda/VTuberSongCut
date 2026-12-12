@@ -4,6 +4,7 @@ WORKDIR /web
 COPY apps/web/package.json apps/web/package-lock.json ./
 RUN npm ci
 COPY apps/web/ ./
+COPY assets/readme-banner.png /assets/readme-banner.png
 RUN npm run build
 
 FROM python:3.12-slim-bookworm AS engine

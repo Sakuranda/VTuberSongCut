@@ -2,8 +2,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
-from ..domain import Clip
+from ..domain import Clip, ExportSettings
 from ..runtime import worker_command
 
 
@@ -35,5 +34,7 @@ class AutoSlicerDetector:
             start = max(0, round(segment["cut_start"] * 1000))
             end = min(duration_ms, round(segment["cut_end"] * 1000))
             if end > start:
-                clips.append(Clip(start_ms=start, end_ms=end, detection="autoslicer", title=f"演唱片段 {len(clips)+1:02d}"))
+                clips.append(Clip(start_ms=start, end_ms=end, detection="autoslicer",
+                                   title=f"演唱片段 {len(clips)+1:02d}",
+                                   export_settings=ExportSettings(filename_template="{index} - {title}")))
         return clips

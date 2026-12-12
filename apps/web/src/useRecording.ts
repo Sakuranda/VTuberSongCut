@@ -1,0 +1,304 @@
+import { useEffect, useRef, useState } from "react";
+import { api, ApiError } from "./api";
+import type {
+  Capabilities,
+  Clip,
+  DetectorDevice,
+  ExportSettings,
+  Job,
+  Project,
+} from "./api";
+import type { FileUploadState } from "./UploadFeedback";
+import { normalizeProject, validateProject } from "./editing";
+import { usePolling } from "./usePolling";
+
+export const jobRunning = (job: Job) =>
+  job.status === "queued" || job.status === "running";
+const message = (err: unknown) =>
+  err instanceof Error ? err.message : "操作失败，请重试";
+
+export function useRecording(active: boolean) {
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [project, setProject] = useState<Project | null>(null);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  const [busy, setBusy] = useState("正在连接工作台");
+  const [error, setError] = useState("");
+  const [conflict, setConflict] = useState(false);
+  const [pollError, setPollError] = useState(false);
+  const [invalidTime, setInvalidTime] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [uploadState, setUploadState] = useState<FileUploadState | null>(null);
+  const [preferred, setPreferred] = useState<string | null>(() =>
+    localStorage.getItem("songcut-model"),
+  );
+  const [device, setDevice] = useState<DetectorDevice>("auto");
+  const pending = useRef<Promise<void> | null>(null);
+  const current = useRef<Project | null>(null);
+  const baseline = useRef<Project | null>(null);
+  const runningJob = jobs.find(jobRunning);
+  const dirty = project !== baseline.current;
+  const locked = !!busy || (!!runningJob && runningJob.kind !== "export");
+  const blocked = !!busy || !!runningJob || conflict || invalidTime;
+
+  function apply(value: Project) {
+    current.current = value;
+    setProject(value);
+  }
+  function accept(raw: Project) {
+    const p = normalizeProject(raw);
+    baseline.current = p;
+    apply(p);
+    setProjects((list) => [p, ...list.filter((other) => other.id !== p.id)]);
+    setConflict(false);
+    setInvalidTime(false);
+  }
+  function edit(patch: Partial<Project>) {
+    if (current.current) apply({ ...current.current, ...patch });
+  }
+  function chooseModel(id: string | null) {
+    if (id) localStorage.setItem("songcut-model", id);
+    else localStorage.removeItem("songcut-model");
+    setPreferred(id);
+    if (!locked) edit({ detector_model_id: id });
+  }
+  function chooseDevice(next: DetectorDevice) {
+    setDevice(next);
+    edit({ detector_device: next });
+  }
+  function fail(reason: unknown) {
+    setError(message(reason));
+  }
+  async function save(): Promise<Project | null> {
+    if (invalidTime) throw new Error("请先修正片段的起止时间。");
+    if (conflict) throw new Error("其他窗口已修改这份录播，请先处理版本冲突。");
+    if (pending.current) await pending.current;
+    const draft = current.current;
+    if (!draft || draft === baseline.current) return draft;
+    const issue = validateProject(draft);
+    if (issue) throw new Error(issue);
+    setSaving(true);
+    // A late response must never overwrite changes made while saving.
+    const task = api
+      .save(draft)
+      .then((raw) => {
+        if (current.current?.id !== draft.id) return;
+        if (current.current === draft) accept(raw);
+        else {
+          baseline.current = normalizeProject(raw);
+          apply({ ...current.current, revision: raw.revision });
+        }
+      })
+      .catch((reason) => {
+        if (reason instanceof ApiError && reason.status === 409)
+          setConflict(true);
+        throw reason;
+      })
+      .finally(() => {
+        pending.current = null;
+        setSaving(false);
+      });
+    pending.current = task;
+    await task;
+    return current.current;
+  }
+  useEffect(() => {
+    if (
+      !dirty ||
+      locked ||
+      invalidTime ||
+      conflict ||
+      saving ||
+      !project ||
+      validateProject(project)
+    )
+      return;
+    const timer = setTimeout(() => void save().catch(fail), 950);
+    return () => clearTimeout(timer);
+  }, [project, dirty, locked, invalidTime, conflict]);
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (
+        current.current !== baseline.current ||
+        busy === "导入录播" ||
+        invalidTime
+      )
+        event.preventDefault();
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [busy, invalidTime]);
+
+  async function guarded(title: string, work: () => Promise<void>) {
+    setBusy(title);
+    setError("");
+    try {
+      await work();
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      setBusy("");
+    }
+  }
+  async function open(id: string) {
+    if (
+      conflict &&
+      !window.confirm("重新载入会丢弃本窗口未保存的修改，继续吗？")
+    )
+      return;
+    await guarded("打开录播", async () => {
+      if (!conflict) await save();
+      const history = await api.jobs(id);
+      const fresh = await api.project(id);
+      setJobs(history);
+      accept(fresh);
+      setUploadState(null);
+    });
+  }
+  useEffect(() => {
+    let stale = false;
+    Promise.all([api.projects(), api.capabilities()])
+      .then(async ([list, caps]) => {
+        if (stale) return;
+        setCapabilities(caps);
+        setProjects(list);
+        if (!list.length) return;
+        const id = list[0].id;
+        const history = await api.jobs(id);
+        const latest = await api.project(id);
+        if (!stale) {
+          setJobs(history);
+          accept(latest);
+        }
+      })
+      .catch((reason) => {
+        if (!stale) fail(reason);
+      })
+      .finally(() => {
+        if (!stale) setBusy("");
+      });
+    return () => {
+      stale = true;
+    };
+  }, []);
+  usePolling(
+    async (signal) => {
+      if (!project) return;
+      try {
+        const list = await api.jobs(project.id, signal);
+        if (signal.aborted || current.current?.id !== project.id) return;
+        const finished = list.find(
+          (job) =>
+            job.status === "succeeded" &&
+            job.kind !== "export" &&
+            jobs.some((old) => old.id === job.id && jobRunning(old)),
+        );
+        if (finished) {
+          const fresh = await api.project(project.id, signal);
+          if (signal.aborted || current.current?.id !== project.id) return;
+          if (current.current === baseline.current) accept(fresh);
+          else setConflict(true);
+        }
+        setJobs(list);
+        setPollError(false);
+      } catch {
+        if (!signal.aborted) setPollError(true);
+      }
+    },
+    active && !!project && !busy,
+    runningJob ? 1000 : 10000,
+    project?.id,
+  );
+
+  function upload(file: File) {
+    return guarded("导入录播", async () => {
+      await save();
+      setUploadState({
+        filename: file.name,
+        phase: "uploading",
+        loaded: 0,
+        total: file.size,
+      });
+      try {
+        const p = await api.upload(file, (progress) =>
+          setUploadState({ ...progress, filename: file.name }),
+        );
+        setJobs([]);
+        accept(p);
+        setUploadState(null);
+        if (preferred || device !== "auto")
+          edit({ detector_model_id: preferred, detector_device: device });
+      } catch (reason) {
+        setUploadState(
+          (state) =>
+            state && { ...state, phase: "failed", error: message(reason) },
+        );
+      }
+    });
+  }
+  function lyrics(clip: Clip, text: string, offset: number) {
+    return guarded("导入歌词", async () => {
+      const p = await save();
+      if (p) accept(await api.lyrics(p.id, clip.id, text, offset));
+    });
+  }
+  function run(
+    kind: "detect" | "preview" | "export",
+    render?: {
+      clips: Clip[];
+      mode: "merge" | "separate";
+      settings: ExportSettings;
+    },
+  ) {
+    return guarded("提交任务", async () => {
+      const p = await save();
+      if (!p) return;
+      const job =
+        kind === "export" && render
+          ? await api.exportSelection(
+              p,
+              render.clips,
+              render.mode,
+              render.settings,
+            )
+          : kind === "detect"
+            ? await api.detect(p.id)
+            : await api.preview(p.id);
+      setJobs((list) => [job, ...list.filter((item) => item.id !== job.id)]);
+      if (job.status === "succeeded" && kind !== "export")
+        accept(await api.project(p.id));
+    });
+  }
+  return {
+    project,
+    projects,
+    jobs,
+    runningJob,
+    capabilities,
+    busy,
+    dirty,
+    saving,
+    locked,
+    blocked,
+    invalidTime,
+    setInvalidTime,
+    error,
+    setError,
+    conflict,
+    pollError,
+    uploadState,
+    preferred,
+    device,
+    chooseModel,
+    chooseDevice,
+    open,
+    upload,
+    edit,
+    lyrics,
+    run,
+    save: () =>
+      guarded("保存修改", async () => {
+        await save();
+      }),
+  };
+}
