@@ -70,6 +70,18 @@ def test_decode_failure_keeps_clip_and_checks_next(samples, monkeypatch):
     assert scene_filter.filter_clips(Path("a.flv"), clips) == [clips[0]]
 
 
+def test_cutscene_needs_persistent_avatar_and_gameplay_before_and_after(samples, monkeypatch):
+    blank, avatar, game, _ = samples
+    clip = Clip(start_ms=180000, end_ms=300000)
+    frames = {60000: game, 120000: blank, 360000: game, 420000: blank}
+    monkeypatch.setattr(scene_filter, "_frame", lambda f, p, t: frames.get(t, avatar))
+    assert not scene_filter.filter_clips(Path("cutscene.flv"), [clip])
+    frames[360000] = blank
+    assert scene_filter.filter_clips(Path("cover.flv"), [clip]) == [clip]
+    frames.update({360000: game, 192000: blank, 216000: blank})
+    assert scene_filter.filter_clips(Path("cover.flv"), [clip]) == [clip]
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
 def test_real_ffmpeg_frame(tmp_path):
     pytest.importorskip("numpy")

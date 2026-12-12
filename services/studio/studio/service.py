@@ -6,6 +6,7 @@ from .jobs import JobRunner, JobResult
 from .ports import SingingDetector
 from .adapters.media import FFmpegMedia
 from .adapters.lyrics import parse_lrc
+from .scene_filter import filter_clips
 
 
 class Studio:
@@ -19,6 +20,8 @@ class Studio:
             raise ValueError("请先选择主播声线模型")
         def operation(job_id):
             clips = selected_detector.detect(Path(project.source_file), self.data / "jobs" / job_id, project.duration_ms)
+            if project.has_video:
+                clips = filter_clips(Path(project.source_file), clips)
             # Keep manual edits: append to the newest revision, still reject concurrent writes.
             current = self.store.get(ident)
             previous_count = len(current.clips)

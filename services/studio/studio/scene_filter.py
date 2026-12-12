@@ -60,6 +60,24 @@ def _gameplay(scores):
     return (avatar_votes >= 3 and hud_votes >= 1) or match_votes >= 3
 
 
+def _cutscene(clip, scores, sample):
+    # Cutscenes can hide the entire HUD. Only veto when the same small avatar
+    # persists and gameplay is independently visible on BOTH sides.
+    if clip.end_ms - clip.start_ms < 30000 or sum(s[0] >= .81 for s in scores) < 4:
+        return False
+    for edge, direction in [(clip.start_ms, -1), (clip.end_ms, 1)]:
+        for distance in (60000, 120000):
+            timestamp = edge + direction * distance
+            if timestamp <= 0:
+                return False
+            avatar, radar, bar, _, _ = sample(timestamp)
+            if avatar >= .81 and (radar >= .80 or bar >= .65):
+                break
+        else:
+            return False
+    return True
+
+
 def _frame(ffmpeg, source, timestamp):
     import numpy as np
 
@@ -87,6 +105,9 @@ def filter_clips(source: Path, clips: list[Clip]) -> list[Clip]:
         logger.warning("Scene model unavailable, keeping all clips", exc_info=True)
         return clips
 
+    def sample(timestamp):
+        return _scores(_frame(ffmpeg, source, timestamp), model)
+
     keep = []
     for clip in clips:
         duration = clip.end_ms - clip.start_ms
@@ -94,8 +115,8 @@ def filter_clips(source: Path, clips: list[Clip]) -> list[Clip]:
             scores = []
             for pct in (10, 30, 50, 70, 90):
                 timestamp = clip.start_ms + duration * pct // 100
-                scores.append(_scores(_frame(ffmpeg, source, timestamp), model))
-            if _gameplay(scores):
+                scores.append(sample(timestamp))
+            if _gameplay(scores) or _cutscene(clip, scores, sample):
                 logger.info("Filtered gameplay in %s at %d–%d ms", source.name, clip.start_ms, clip.end_ms)
                 continue
         except Exception:
