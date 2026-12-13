@@ -1,3 +1,19 @@
+// Chromium changes ASCII pipes to underscores. Match the download attribute
+// and Content-Disposition without changing the NAS file or the posting title.
+export function downloadLink(
+  href: string,
+  name?: string,
+  agent = navigator.userAgent,
+) {
+  if (name?.includes("|") && /Chrome\/|Chromium\/|Windows NT/.test(agent)) {
+    return {
+      href: href + (href.includes("?") ? "&" : "?") + "portable=true",
+      download: name.replaceAll("|", "｜"),
+    };
+  }
+  return { href, download: name || true };
+}
+
 export interface Lyric {
   start_ms: number;
   end_ms: number;

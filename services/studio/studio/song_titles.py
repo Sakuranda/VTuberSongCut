@@ -70,11 +70,11 @@ def render_title(template: str, project: Project, clip: Clip, song="", lyric="")
     return title
 
 
-def filename(title: str) -> str:
+def filename(title: str, *, portable=False) -> str:
     # U+FF0F displays as a slash but is a single filename character on all three OSes.
     name = unicodedata.normalize("NFC", title).replace("/", "／")
     name = re.sub(r'[<>:"\\?*\x00-\x1f\x7f]', "_", name).strip(" .")
-    if os.name == "nt":
+    if portable or os.name == "nt":
         name = name.replace("|", "｜")
     if re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", name, re.I):
         name = "_" + name

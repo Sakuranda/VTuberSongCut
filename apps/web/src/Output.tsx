@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Check, Download, Files, ListVideo, Merge, X } from "lucide-react";
-import { api } from "./api";
+import { api, downloadLink } from "./api";
 import type { Clip, ExportSettings, Job, Project } from "./api";
 import {
   formatTimecode as format,
@@ -295,7 +295,7 @@ export function JobInfo({
       : [];
   const extras = job.artifacts.filter((name) => !mediaFile.test(name));
   const link = (name: string) => (
-    <a download={name} key={name} href={api.artifact(job, name)}>
+    <a key={name} {...downloadLink(api.artifact(job, name), name)}>
       <Download size={14} />
       {name}
     </a>

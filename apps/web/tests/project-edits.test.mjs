@@ -152,6 +152,20 @@ test("export preview resolves local names, timestamps, collisions and invalid ch
   ]);
 });
 
+test("browser downloads preserve the vertical separator without renaming the source", async () => {
+  const { downloadLink } = await sourceModule("../src/api.ts");
+  const href = "/api/publishing/d/video?v=3";
+  const name = "歌名 | 歌词（26.12.03）.mp4";
+  assert.deepEqual(downloadLink(href, name, "AppleWebKit/605 Safari/605"), {
+    href, download: name,
+  });
+  assert.deepEqual(downloadLink(href, name, "Chrome/134.0"), {
+    href: href + "&portable=true", download: "歌名 ｜ 歌词（26.12.03）.mp4",
+  });
+  assert.equal(downloadLink("/file", name, "Windows NT").href, "/file?portable=true");
+  assert.equal(downloadLink(href, "歌名（26.12.03）.mp4", "Chrome/134.0").href, href);
+});
+
 test("song title preset and export preview keep Chinese date brackets and the pipe separator", async () => {
   const { songTemplate } = await sourceModule("../src/recordings.ts");
   const { outputNames } = await sourceModule("../src/editing.ts");

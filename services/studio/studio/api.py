@@ -272,11 +272,12 @@ def create_app(settings: Settings | None = None):
         return store.jobs(project_id=project_id)
 
     @app.get("/api/artifacts/{job_id}/{filename}")
-    def artifact(job_id: str, filename: str):
+    def artifact(job_id: str, filename: str, portable: bool = False):
         job = store.get_job(job_id)
         if not job or job.status != "succeeded" or filename not in job.artifacts or Path(filename).name != filename:
             raise HTTPException(404, "文件不存在或任务尚未完成")
-        return FileResponse(config.data / "jobs" / job_id / filename, filename=filename)
+        download = filename.replace("|", "｜") if portable else filename
+        return FileResponse(config.data / "jobs" / job_id / filename, filename=download)
 
     @app.get("/api/models")
     def models():

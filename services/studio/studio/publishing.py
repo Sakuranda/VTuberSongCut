@@ -160,14 +160,14 @@ class Publishing:
     def _cover(self, d):
         return self.folder / d["id"] / "cover.jpg"
 
-    def asset(self, ident: str, asset: str):
+    def asset(self, ident: str, asset: str, portable: bool = False):
         with self.store.connect() as db:
             d = self._read(db, ident)
         path = {"cover": self._cover(d), "video": Path(d["_video"])}[asset]
         if not path.is_file() or d["status"] == "preparing":
             raise KeyError(asset)
         if asset == "video":
-            name = filename(d["title"])
+            name = filename(d["title"], portable=portable)
             return FileResponse(path, filename=name, content_disposition_type="inline")
         return FileResponse(path)
 

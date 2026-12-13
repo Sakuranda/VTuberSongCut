@@ -333,6 +333,9 @@ def test_offline_name_updates_metadata_keeps_cut_and_download(local, monkeypatch
         video = c.get(endpoint(d) + "/video")
         assert changed["filename"] in unquote(video.headers["content-disposition"])
         assert video.content == b"export"
+        portable = c.get(endpoint(d) + "/video?portable=true")
+        assert "纸飞机 ｜ 风吹着纸飞机（26.10.05）.mp4" in unquote(portable.headers["content-disposition"])
+        assert portable.content == video.content and draft(c)["filename"] == changed["filename"]
         p = c.get("/api/projects/show").json()
         assert p["clips"][0]["title"] == "纸飞机" and p["clips"][0]["original_artist"] == "原唱"
         assert p["clips"][0]["start_ms"] == 62000 and p["revision"] == changed["project_revision"]

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Camera, Download, Scissors, Send, Sparkles } from "lucide-react";
-import { api } from "./api";
+import { api, downloadLink } from "./api";
 import type {
   Draft,
   Project,
@@ -333,6 +333,7 @@ export function DraftReview({
   const unsaved = dirty || !!songEdits;
   const invalidSong = !!songEdits && !songEdits.title.trim();
   const [draft, setDraft] = useState(initial);
+  const download = downloadLink(api.draftAsset(draft, "video"), draft.filename);
   // Keep the other inputs mounted if the song saves but the metadata write fails.
   const [formRevision, setFormRevision] = useState(initial.revision);
   const [project, setProject] = useState<Project | null>(null);
@@ -488,11 +489,7 @@ export function DraftReview({
           <div className="section-head">
             <h3>{draftStatus[draft.status]}</h3>
             {draft.has_video && (
-              <a
-                href={api.draftAsset(draft, "video")}
-                download={draft.filename || true}
-                title={draft.filename}
-              >
+              <a {...download} title={draft.filename}>
                 <Download size={14} />
                 下载 MP4
               </a>
@@ -601,7 +598,7 @@ export function DraftReview({
                 {draft.filename && (
                   <small className="draft-filename">
                     {unsaved ? "当前下载文件名（保存后更新）" : "下载文件名"}　
-                    {draft.filename}
+                    {download.download}
                   </small>
                 )}
               </label>
