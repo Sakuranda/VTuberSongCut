@@ -27,7 +27,9 @@ def export_stem(template: str, clip: Clip, source_name: str, index: int, used: s
         "start": f"{hours:02}-{minutes:02}-{seconds:02}",
     }
     name = re.sub(r"\{(title|performer|artist|source|index|start)\}", lambda m: values[m[1]], template.strip())
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name)
+    name = re.sub(r'[<>:"/\\?*\x00-\x1f]+', "_", name)
+    if os.name == "nt":
+        name = name.replace("|", "｜")
     stem = unicodedata.normalize("NFC", name).encode("utf-8")[:200].decode("utf-8", "ignore").strip(" .") or "clip"
     if re.match(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", stem, re.I):
         stem = "_" + stem

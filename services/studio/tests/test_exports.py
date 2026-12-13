@@ -1,5 +1,6 @@
 """Export plans, immutable selection snapshots and real FFmpeg output."""
 from pathlib import Path
+import os
 import shutil
 import subprocess
 from threading import Event
@@ -20,7 +21,9 @@ def test_template_names_are_safe_distinct_and_non_recursive():
     used = set()
     name = export_stem("{index} {title} {performer} {artist} {source} {start}", clip, "歌回.12.mp4", 3, used)
     assert name == "03 光_影 主播 {title} 原唱 歌回.12 01-02-03"
-    assert export_stem(" ../A\\B:*?<>| ", clip, "", 1, used) == "_A_B_"
+    separator = "｜" if os.name == "nt" else "|"
+    assert export_stem("歌名 | 歌词（26.11.23）", clip, "", 1, used) == f"歌名 {separator} 歌词（26.11.23）"
+    assert export_stem(" ../A\\B:*?<> ", clip, "", 1, used) == "_A_B_"
     assert export_stem(" _a_b_ ", clip, "", 2, used) == "_a_b_ (2)"
     assert export_stem(" _a_b_ ", clip, "", 3, used) == "_a_b_ (3)"
     assert export_stem("  ..  ", clip, "", 4, used) == "clip"

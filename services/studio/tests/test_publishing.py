@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event, RLock
+import os
 from time import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -325,9 +326,10 @@ def test_offline_name_updates_metadata_keeps_cut_and_download(local, monkeypatch
         assert c.put(endpoint_song, json={"revision": d["revision"], "title": " "}).status_code == 422
         changed = c.put(endpoint_song, json={"revision": d["revision"], "title": "纸飞机",
                         "artist": "原唱", "lyric": "风吹着纸飞机"}).json()
-        assert changed["title"] == "【主播】纸飞机 / 风吹着纸飞机(26.10.05)"
+        assert changed["title"] == "【主播】纸飞机 | 风吹着纸飞机（26.10.05）"
         assert changed["song"]["status"] == "manual"
-        assert changed["filename"] == "【主播】纸飞机 ／ 风吹着纸飞机(26.10.05).mp4"
+        separator = "｜" if os.name == "nt" else "|"
+        assert changed["filename"] == f"【主播】纸飞机 {separator} 风吹着纸飞机（26.10.05）.mp4"
         video = c.get(endpoint(d) + "/video")
         assert changed["filename"] in unquote(video.headers["content-disposition"])
         assert video.content == b"export"
@@ -376,7 +378,7 @@ def test_auto_song_rejects_stale_and_overlapping_operations(local, monkeypatch):
         svc.runner.pool.submit(lambda: None).result(timeout=3)
         svc.songs.submit(lambda: None).result(timeout=3)
         d = draft(c)
-        assert d["title"] == "【主播】Song(26.10.05)" and not d["song"]["lyric"]
+        assert d["title"] == "【主播】Song（26.10.05）" and not d["song"]["lyric"]
         local.submit.assert_not_called()
 
 
@@ -393,19 +395,34 @@ def test_ambiguous_song_keeps_title_and_never_guesses(local, monkeypatch):
         assert item["title"] == user["title"] and item["project_revision"] == 0
 
 
+def test_only_date_tokens_get_chinese_parentheses(local):
+    from studio.song_titles import render_title, TITLE_FORMAT
+    project = local.project
+    clip = project.clips[0]
+    with local.open() as c:
+        assert c.get(QUEUE).json()["settings"]["title_template"] == TITLE_FORMAT
+    template = "【ii7】{title}{lyric}({short_date})"
+    assert render_title(template, project, clip, "Song (Live)", "   ") == "【ii7】Song (Live)（26.10.05）"
+    assert render_title("({date}) {title}", project, clip, "A/B") == "（2026-10-05） A/B"
+    assert render_title(template, project, clip, "歌", "词" * 80) == "【ii7】歌（26.10.05）"
+
+
 def test_named_files_never_replace_older_versions(tmp_path):
     from studio.song_titles import link_video, filename
-    d = {"title": "【ii7】a/b(26.11.23)", "_video": str(tmp_path/"first.mp4")}
+    d = {"title": "【ii7】a/b | 歌词（26.11.23）", "_video": str(tmp_path/"first.mp4")}
     (tmp_path/"first.mp4").write_bytes(b"one")
     (tmp_path/"next.mp4").write_bytes(b"two")
     first = link_video(tmp_path, d)
     assert link_video(tmp_path, d) == first
-    assert first.name == "【ii7】a／b(26.11.23).mp4"
+    separator = "｜" if os.name == "nt" else "|"
+    assert first.name == f"【ii7】a／b {separator} 歌词（26.11.23）.mp4"
     d["_video"] = str(tmp_path/"next.mp4")
     second = link_video(tmp_path, d)
     assert second != first and second.read_bytes() == b"two" and first.read_bytes() == b"one"
     assert len(filename("歌"*120+"(26.12.12)").encode()) <= 255
     assert filename("歌"*120+"(26.12.12)").endswith("(26.12.12).mp4")
+    long = filename("歌"*120+"（26.12.12）")
+    assert long.endswith("（26.12.12）.mp4") and len(long.encode()) <= 230 + len(".mp4")
 
 
 def test_batch_naming_is_revision_pinned_and_atomic(local, monkeypatch):
@@ -420,7 +437,7 @@ def test_batch_naming_is_revision_pinned_and_atomic(local, monkeypatch):
         template = "【ii7】{title}{lyric}({short_date})"
         with c.app.state.studio.store.connect() as db:
             result = apply_catalog(db, [row], template)
-            assert result[0]["title"] == "【ii7】短歌(26.10.05)"
+            assert result[0]["title"] == "【ii7】短歌（26.10.05）"
             assert draft(c) == d
             with pytest.raises(KeyError):
                 apply_catalog(db, [row, dict(row, id="missing")], template, commit=True)

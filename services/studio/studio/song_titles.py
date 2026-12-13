@@ -15,7 +15,7 @@ from pydantic import Field
 from .domain import Clip, Project, Record, SongCandidate
 from .store import ConflictError
 
-TITLE_FORMAT = "【{performer}】{title}{lyric}({short_date})"
+TITLE_FORMAT = "【{performer}】{title}{lyric}（{short_date}）"
 PLACEHOLDERS = re.compile(r"\{(performer|title|date|short_date|lyric|source|start)\}")
 DEFAULT_TITLE = re.compile(r"(?:演唱片段|补检演唱|人工标注补剪|待识别|未识别)\s*\d*|未命名歌曲")
 log = logging.getLogger(__name__)
@@ -52,11 +52,13 @@ def recording_date(project: Project) -> str:
 
 
 def render_title(template: str, project: Project, clip: Clip, song="", lyric="") -> str:
+    # Upgrade saved templates before interpolation, leaving literal song names intact.
+    template = re.sub(r"\((\{(?:short_date|date)\})\)", r"（\1）", template)
     stamp = recording_date(project)
     seconds = clip.start_ms // 1000
     values = {"performer": clip.performer or os.getenv("SONGCUT_PERFORMER", "主播"),
               "title": song or clip.title, "date": stamp, "short_date": stamp[2:].replace("-", "."),
-              "lyric": f" / {lyric.strip()}" if lyric.strip() else "",
+              "lyric": f" | {lyric.strip()}" if lyric.strip() else "",
               "source": Path(project.source_name).stem,
               "start": f"{seconds//3600:02d}:{seconds//60%60:02d}:{seconds%60:02d}"}
     def format_once():
@@ -71,14 +73,16 @@ def render_title(template: str, project: Project, clip: Clip, song="", lyric="")
 def filename(title: str) -> str:
     # U+FF0F displays as a slash but is a single filename character on all three OSes.
     name = unicodedata.normalize("NFC", title).replace("/", "／")
-    name = re.sub(r'[<>:"\\|?*\x00-\x1f\x7f]', "_", name).strip(" .")
+    name = re.sub(r'[<>:"\\?*\x00-\x1f\x7f]', "_", name).strip(" .")
+    if os.name == "nt":
+        name = name.replace("|", "｜")
     if re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", name, re.I):
         name = "_" + name
     if len(name.encode()) > 230:
         # Retain the recording date even on long names.
-        suffix = re.search(r"\(\d\d\.\d\d\.\d\d\)$", name)
+        suffix = re.search(r"[（(]\d\d\.\d\d\.\d\d[）)]$", name)
         end = suffix[0] if suffix else ""
-        name = name.encode()[:230-len(end)].decode("utf-8", "ignore").rstrip(" .") + end
+        name = name.encode()[:230-len(end.encode())].decode("utf-8", "ignore").rstrip(" .") + end
     return (name or "未命名歌曲") + ".mp4"
 
 

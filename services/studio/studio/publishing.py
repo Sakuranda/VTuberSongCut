@@ -15,7 +15,7 @@ from pydantic import Field, StrictBool
 
 from . import cover
 from . import song_search, song_lyrics
-from .song_titles import (DEFAULT_TITLE, PLACEHOLDERS, Song, SongEdit, apply_song,
+from .song_titles import (DEFAULT_TITLE, PLACEHOLDERS, TITLE_FORMAT, Song, SongEdit, apply_song,
                           filename, link_video, render_title)
 from .biliup import BiliupSubmissionUnknown
 from .connections import Connections
@@ -36,7 +36,7 @@ class Fields(Record):
 
 
 class Defaults(Fields):
-    title_template: str = Field(default="【{performer}】{title}｜{date} 直播切片", min_length=1)
+    title_template: str = Field(default=TITLE_FORMAT, min_length=1)
     auto_cover: bool = True
     auto_identify: bool = False
     include_lyrics: bool = True
