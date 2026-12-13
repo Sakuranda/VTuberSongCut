@@ -152,6 +152,22 @@ test("export preview resolves local names, timestamps, collisions and invalid ch
   ]);
 });
 
+test("song title preset and export preview keep Chinese date brackets and the pipe separator", async () => {
+  const { songTemplate } = await sourceModule("../src/recordings.ts");
+  const { outputNames } = await sourceModule("../src/editing.ts");
+  assert.equal(songTemplate, "【{performer}】{title}{lyric}（{short_date}）");
+  const clip = {
+    title: "晚风",
+    performer: "ii7",
+    original_artist: "橘",
+    start_ms: 0,
+  };
+  assert.deepEqual(
+    outputNames("a.mp4", [clip, clip], "【{performer}】{title} | 花叶（26.12.03）"),
+    ["【ii7】晚风 | 花叶（26.12.03）", "【ii7】晚风 | 花叶（26.12.03） (2)"],
+  );
+});
+
 test("selected render uses the saved project revision, selected clip IDs and output settings", async () => {
   const old = globalThis.fetch;
   const calls = [];

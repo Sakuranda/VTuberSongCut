@@ -250,7 +250,7 @@ export function PublishSettings({ data, onClose }: Props) {
                 可用变量 {"{performer}"} 主播、{"{title}"} 歌名、{"{date}"}{" "}
                 日期、{"{source}"} 录播名、{"{start}"} 起点
                 {songSettings &&
-                  "、{short_date} 短日期（如 26.12.03）、{lyric} 代表歌词（含前面的斜线，留空时一并省略）"}
+                  "、{short_date} 短日期（如 26.12.03）、{lyric} 代表歌词（自动加上竖线 |，没有歌词时一并省略）"}
               </small>
             </div>
             {songSettings && (

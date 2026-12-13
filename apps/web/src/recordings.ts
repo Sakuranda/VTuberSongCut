@@ -6,7 +6,7 @@ import type {
   SongIdentification,
 } from "./api";
 
-export const songTemplate = "【{performer}】{title}{lyric}({short_date})";
+export const songTemplate = "【{performer}】{title}{lyric}（{short_date}）";
 export const songStatus: Record<SongIdentification["status"], string> = {
   pending: "尚未识别",
   recognizing: "识曲中",

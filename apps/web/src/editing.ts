@@ -169,7 +169,7 @@ export function outputNames(source: string, clips: Clip[], template: string) {
         /\{(title|performer|artist|source|index|start)\}/g,
         (_, key) => values[key],
       )
-      .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_")
+      .replace(/[<>:"/\\?*\x00-\x1f]+/g, "_")
       .normalize("NFC");
     let stem =
       new TextDecoder()
