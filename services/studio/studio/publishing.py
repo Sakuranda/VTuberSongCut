@@ -1,13 +1,13 @@
 """Persistent, revisioned review queue. Only the confirmed submit route contacts the upload API."""
 from concurrent.futures import ThreadPoolExecutor
-from importlib.util import find_spec
-from threading import Event
+from threading import Event, Lock, Thread
 import json
 import logging
 import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+import time
 
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
@@ -23,6 +23,53 @@ from .domain import Clip, Project, Record, uid
 from .store import ConflictError
 
 log = logging.getLogger(__name__)
+
+_PERMANENT_SONG_ERRORS = (
+    "片段过短",
+    "未安装识曲组件",
+    "未配置可用的识曲服务",
+    "无法提取音频",
+    "片段有新的修改",
+    "找不到原录播项目",
+)
+_TRANSIENT_SONG_MARKERS = (
+    "限流",
+    "连接识曲服务失败",
+    "暂不可用",
+    "请求失败",
+    "返回异常",
+    "仍在忙",
+    "服务已重启",
+    "正在关闭",
+)
+
+
+def is_retryable_song(song_data: Song | dict | None) -> bool:
+    song = song_data if isinstance(song_data, Song) else Song.model_validate(song_data or {})
+    msg = song.message or ""
+    if any(marker in msg for marker in _PERMANENT_SONG_ERRORS):
+        return False
+    if song.status == "error":
+        return True
+    if song.status == "uncertain" and not song.title.strip():
+        return any(marker in msg for marker in _TRANSIENT_SONG_MARKERS)
+    return False
+
+
+def _max_song_retries() -> int:
+    raw = os.getenv("SONGCUT_SONG_MAX_RETRIES", "5").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 5
+
+
+def _retry_base_seconds() -> float:
+    raw = os.getenv("SONGCUT_SONG_RETRY_BASE_SECONDS", "25").strip()
+    try:
+        return max(0.05, float(raw))
+    except ValueError:
+        return 25.0
 
 
 class Fields(Record):
@@ -61,12 +108,16 @@ class Publishing:
         self.folder = config.data / "publishing"
         self.connections = Connections(config.data)
         self.stopping = Event()
+        self._retry_wakeup = Event()
+        self._retry_lock = Lock()
+        self._retry_schedule: dict[str, float] = {}
         self.songs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="song")
         self.covers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="covers")
         self.router = APIRouter(prefix="/api")
         for path, func, method in [
             ("/publishing", self.listing, "GET"),
             ("/publishing/settings", self.save_settings, "PUT"),
+            ("/publishing/identify-retry", self.retry_identifications, "POST"),
             ("/projects/{ident}/clips/{clip_id}/prepare", self.prepare, "POST"),
             ("/publishing/{ident}", self.edit, "PUT"),
             ("/publishing/{ident}/identify", self.identify, "POST"),
@@ -77,11 +128,13 @@ class Publishing:
             ("/publishing/{ident}/{asset}", self.asset, "GET"),
         ]:
             self.router.add_api_route(path, func, methods=[method])
+        startup_retries: list[str] = []
+        max_retries = _max_song_retries()
         with store.connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS publish_defaults (id INTEGER PRIMARY KEY, data TEXT)")
             db.execute("""CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, project_id TEXT, clip_id TEXT,
                           data TEXT NOT NULL, UNIQUE(project_id, clip_id))""")
-            for raw, in db.execute("SELECT data FROM drafts").fetchall():
+            for raw, in db.execute("SELECT data FROM drafts ORDER BY rowid DESC").fetchall():
                 d = json.loads(raw)
                 if d.pop("_identifying", False):
                     self._song_interrupted(d, "服务已重启，请重新识曲")
@@ -90,12 +143,99 @@ class Publishing:
                     self._write(db, d, "uncertain", "提交期间服务重启，请先在 biliup 核对，避免重复投稿")
                 elif d["status"] in {"preparing", "covering"}:
                     self._write(db, d, "failed", "服务重启，请重新准备视频或封面")
+                if (max_retries > 0 and d.get("status") == "review"
+                        and int(d.get("_song_retries", 0)) < max_retries
+                        and is_retryable_song(d.get("song"))
+                        and d.get("_video") and Path(d["_video"]).is_file()):
+                    startup_retries.append(d["id"])
+        if startup_retries:
+            base = min(5.0, _retry_base_seconds())
+            now = time.monotonic()
+            with self._retry_lock:
+                for idx, ident in enumerate(startup_retries):
+                    self._retry_schedule[ident] = now + base + idx * 0.5
+            self._retry_wakeup.set()
+        self._retry_thread = Thread(target=self._retry_loop, name="song-retry", daemon=True)
+        self._retry_thread.start()
 
     def close(self):
         self.stopping.set()
+        self._retry_wakeup.set()
+        self._retry_thread.join(timeout=3)
         self.songs.shutdown(wait=True, cancel_futures=True)
         self.covers.shutdown(wait=True)
         self.connections.close()
+
+    def _schedule_retry(self, ident: str, delay: float) -> None:
+        with self._retry_lock:
+            self._retry_schedule[ident] = time.monotonic() + max(0.0, delay)
+        self._retry_wakeup.set()
+
+    def _clear_retry(self, ident: str) -> None:
+        with self._retry_lock:
+            self._retry_schedule.pop(ident, None)
+
+    def _retry_loop(self) -> None:
+        while not self.stopping.is_set():
+            now = time.monotonic()
+            due_id: str | None = None
+            next_wait = 10.0
+            with self._retry_lock:
+                if self._retry_schedule:
+                    ident, due_at = min(self._retry_schedule.items(), key=lambda kv: kv[1])
+                    if due_at <= now:
+                        due_id = ident
+                    else:
+                        next_wait = min(next_wait, max(0.05, due_at - now))
+            if due_id is None:
+                self._retry_wakeup.wait(timeout=next_wait)
+                self._retry_wakeup.clear()
+                continue
+            if self._any_identifying():
+                if self.stopping.wait(0.5):
+                    break
+                continue
+            self._clear_retry(due_id)
+            self._try_dispatch_retry(due_id)
+
+    def _any_identifying(self) -> bool:
+        try:
+            with self.store.connect() as db:
+                for raw, in db.execute("SELECT data FROM drafts").fetchall():
+                    if json.loads(raw).get("_identifying"):
+                        return True
+        except Exception:
+            return False
+        return False
+
+    def _try_dispatch_retry(self, ident: str) -> bool:
+        max_retries = _max_song_retries()
+        if max_retries <= 0 or self.stopping.is_set():
+            return False
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT data FROM drafts WHERE id=?", (ident,)).fetchone()
+            if not row:
+                return False
+            d = json.loads(row[0])
+            if (d.get("_identifying") or d.get("status") != "review"
+                    or int(d.get("_song_retries", 0)) >= max_retries
+                    or not is_retryable_song(d.get("song"))
+                    or not d.get("_video") or not Path(d["_video"]).is_file()):
+                return False
+            proj_row = db.execute("SELECT data FROM projects WHERE id=?", (d["project_id"],)).fetchone()
+            if not proj_row:
+                return False
+            project = Project.model_validate_json(proj_row[0])
+            if Clip.model_validate(d["_clip"]) not in project.clips:
+                return False
+            d["_identifying"] = True
+            self._write(db, d, d["status"], d["message"])
+        try:
+            self.songs.submit(self._identify, d, False, True)
+            return True
+        except RuntimeError:
+            return False
 
     def settings(self):
         with self.store.connect() as db:
@@ -154,8 +294,9 @@ class Publishing:
             project, d = Project.model_validate_json(data), json.loads(raw)
             if any(c.id == d["clip_id"] for c in project.clips) or d["status"] in {"submitted", "uncertain", "submitting"}:
                 items.append(self._view(d, project))
+        available = song_search.local_enabled() or song_search.song_identification.any_provider_available()
         return {**self.connections.status(), "settings": self.settings(), "items": items,
-                "song_available": song_search.local_enabled() or find_spec("shazamio") is not None}
+                "song_available": available}
 
     def _cover(self, d):
         return self.folder / d["id"] / "cover.jpg"
@@ -200,6 +341,8 @@ class Publishing:
                 d.update(id=uid(), revision=0, project_id=project.id, clip_id=clip.id,
                          _template=defaults.title_template, _custom_title=False, scheduled_at=None)
                 d["source"] = d["source"] or os.getenv("SONGCUT_SOURCE_URL", "")
+            self._clear_retry(d["id"])
+            d.pop("_song_retries", None)
             song = Song.model_validate(d.get("song") or {})
             if song.title and clip.title != song.title:
                 song = Song()
@@ -259,7 +402,7 @@ class Publishing:
         if d.get("_auto_identify"):
             d["_identifying"] = True
             self._finish(d, "review", "成片已保存，正在识别歌曲")
-            self.songs.submit(self._identify, d, True)
+            self.songs.submit(self._identify, d, True, False)
         elif d["_auto"] and self.connections.status()["codex"]:
             self._start_cover(d)
         else:
@@ -275,23 +418,68 @@ class Publishing:
                 log.exception("Could not create named hard link for %s", d["id"])
 
     def identify(self, ident: str, body: Revision):
+        self._clear_retry(ident)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)
             if not Path(d["_video"]).is_file():
                 raise ValueError("请先准备成片")
+            d.pop("_song_retries", None)
             d["_identifying"] = True
             self._write(db, d, d["status"], d["message"])
         view = self._view(d)
-        self.songs.submit(self._identify, d, False)
+        self.songs.submit(self._identify, d, False, False)
         return view
+
+    def retry_identifications(self):
+        """Reset retry counters and queue all review drafts with failed or transient-degraded recognition."""
+        immediate: dict | None = None
+        scheduled: list[str] = []
+        busy_now = self._any_identifying()
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("""SELECT d.data, p.data FROM drafts d JOIN projects p ON d.project_id=p.id
+                                 ORDER BY d.rowid DESC""").fetchall()
+            for raw, proj_raw in rows:
+                d = json.loads(raw)
+                if d.get("_identifying") or d.get("status") != "review":
+                    continue
+                if not d.get("_video") or not Path(d["_video"]).is_file():
+                    continue
+                project = Project.model_validate_json(proj_raw)
+                if Clip.model_validate(d["_clip"]) not in project.clips:
+                    continue
+                if not is_retryable_song(d.get("song")):
+                    continue
+                d["_song_retries"] = 0
+                if immediate is None and not busy_now:
+                    d["_identifying"] = True
+                    self._write(db, d, d["status"], d["message"])
+                    immediate = d
+                else:
+                    db.execute("UPDATE drafts SET data=? WHERE id=?",
+                               (json.dumps(d, ensure_ascii=False), d["id"]))
+                    scheduled.append(d["id"])
+        if immediate is not None:
+            self._clear_retry(immediate["id"])
+            self.songs.submit(self._identify, immediate, False, False)
+        if scheduled:
+            now = time.monotonic()
+            with self._retry_lock:
+                for idx, ident in enumerate(scheduled):
+                    self._retry_schedule[ident] = now + idx * 0.2
+            self._retry_wakeup.set()
+        total = (1 if immediate is not None else 0) + len(scheduled)
+        return {**self.listing(), "queued": total}
 
     def edit_song(self, ident: str, body: SongEdit):
         if not body.title.strip():
             raise ValueError("请输入原曲歌名")
+        self._clear_retry(ident)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)
+            d.pop("_song_retries", None)
             song = Song(status="manual", title=body.title.strip(), artist=body.artist.strip(),
                         lyric=body.lyric.strip(), lyric_source="手动填写" if body.lyric.strip() else "",
                         candidates=(d.get("song") or {}).get("candidates", []), message="已按手动填写的歌名更新")
@@ -308,7 +496,7 @@ class Publishing:
         song.message = message
         d["song"] = song.model_dump()
 
-    def _identify(self, initial, auto):
+    def _identify(self, initial, auto, is_retry=False):
         try:
             clip = Clip.model_validate(initial["_clip"])
             result = Song.model_validate(song_search.identify(
@@ -320,6 +508,7 @@ class Publishing:
         except Exception:
             log.exception("Identification failed for %s", initial["id"])
             result = Song(status="error", message="识曲暂不可用，可重试或手动填写")
+        retry_delay: float | None = None
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, initial["id"])
@@ -329,8 +518,27 @@ class Publishing:
                 apply_song(db, d, result)
             except ConflictError as exc:
                 self._song_interrupted(d, str(exc))
+                d.pop("_song_retries", None)
                 auto = False
+            else:
+                max_retries = _max_song_retries()
+                current_song = d.get("song") or {}
+                if max_retries > 0 and is_retryable_song(current_song):
+                    attempts = int(d.get("_song_retries", 0)) + (1 if is_retry else 0)
+                    d["_song_retries"] = attempts
+                    if attempts < max_retries:
+                        base = _retry_base_seconds()
+                        backoff = min(900.0, base * (2 ** attempts))
+                        cooldown = song_search.song_identification.cooldown_remaining()
+                        retry_delay = max(backoff, cooldown + 2.0 if cooldown > 0 else 0.0)
+                else:
+                    d.pop("_song_retries", None)
             self._write(db, d, d["status"], "请复核歌名、切点和封面" if auto else d["message"])
+        if retry_delay is not None and not self.stopping.is_set():
+            self._schedule_retry(d["id"], retry_delay)
+        else:
+            self._clear_retry(d["id"])
+            self._retry_wakeup.set()
         self._named_copy(d)
         if auto and d["_auto"] and self.connections.status()["codex"]:
             try:
@@ -387,6 +595,7 @@ class Publishing:
     def submit(self, ident: str, body: Submit):
         if not body.confirmed:
             raise ValueError("请先人工确认稿件")
+        self._clear_retry(ident)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)

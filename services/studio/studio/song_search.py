@@ -8,13 +8,15 @@ import subprocess
 import sys
 import time
 
-from . import song_identification
+from . import online_lyric_search, song_identification
 
 log = logging.getLogger(__name__)
 
 
 def local_enabled():
-    return bool(os.getenv("SONGCUT_WHISPER_MODEL") and os.getenv("SONGCUT_LYRIC_INDEX"))
+    return bool(os.getenv("SONGCUT_WHISPER_MODEL") and (
+        os.getenv("SONGCUT_LYRIC_INDEX") or online_lyric_search.enabled()
+    ))
 
 
 def _busy():

@@ -435,3 +435,61 @@ test("recognition and manual correction send only song fields and the current re
     globalThis.fetch = old;
   }
 });
+
+test("retryableSong flags transient API and busy failures and skips permanent or resolved items", async () => {
+  const { retryableSong } = await sourceModule("../src/recordings.ts");
+  assert.equal(
+    retryableSong({
+      ...readyDraft,
+      song: { status: "error", message: "识曲服务限流，请稍后重试" },
+    }),
+    true,
+  );
+  assert.equal(
+    retryableSong({
+      ...readyDraft,
+      song: {
+        status: "uncertain",
+        title: "",
+        message: "本地听写有相似歌词，请核对候选。连接识曲服务失败，请检查网络后重试",
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    retryableSong({
+      ...readyDraft,
+      song: { status: "error", message: "片段过短，无法可靠识曲" },
+    }),
+    false,
+  );
+  assert.equal(
+    retryableSong({
+      ...readyDraft,
+      song: { status: "uncertain", title: "", message: "不同位置匹配到多首歌曲，请检查是否需要拆分" },
+    }),
+    false,
+  );
+  assert.equal(
+    retryableSong({
+      ...readyDraft,
+      song: { status: "matched", title: "已识别" },
+    }),
+    false,
+  );
+
+  const old = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    if (url === "/api/session") return Response.json({ token: "mock" });
+    calls.push([url, init.method, init.headers.has("X-Studio-Token")]);
+    return Response.json({ queued: 3, items: [] });
+  };
+  try {
+    const res = await api.retryFailedSongs();
+    assert.equal(res.queued, 3);
+    assert.deepEqual(calls, [["/api/publishing/identify-retry", "POST", true]]);
+  } finally {
+    globalThis.fetch = old;
+  }
+});

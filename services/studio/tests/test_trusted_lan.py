@@ -108,3 +108,19 @@ def test_explicit_lan_mode_does_not_change_desktop_or_basic_defaults(lan, monkey
         monkeypatch.setenv("SONGCUT_TRUSTED_LAN", flag)
         with pytest.raises(ValueError, match="SONGCUT_SERVER_USERNAME"):
             ServerConfig.load()
+
+
+def test_multiple_explicit_private_listeners_serve_both_lan_and_tailscale(lan, monkeypatch):
+    monkeypatch.setenv("SONGCUT_HOST", "100.64.76.93, 192.168.31.41")
+    cfg = ServerConfig.load()
+    assert cfg.listen_hosts == ("100.64.76.93", "192.168.31.41")
+    assert cfg.allowed_origins == {"http://100.64.76.93:8877", "http://192.168.31.41:8877"}
+    app = create_app(lan)
+    for origin in ("http://100.64.76.93:8877", "http://192.168.31.41:8877"):
+        with TestClient(app, base_url=origin) as client:
+            res = client.get("/api/session", headers={"Origin": origin})
+            assert res.status_code == 200
+            assert client.get("/api/session", headers={"Origin": "http://192.168.31.99:8877"}).status_code == 403
+    monkeypatch.setenv("SONGCUT_HOST", "100.64.76.93,0.0.0.0")
+    with pytest.raises(ValueError, match="SONGCUT_HOST"):
+        ServerConfig.load()

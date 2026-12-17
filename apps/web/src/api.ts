@@ -442,6 +442,8 @@ export const api = {
     post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/identify`, {
       revision: draft.revision,
     }),
+  retryFailedSongs: () =>
+    post<Publishing & { queued: number }>("/publishing/identify-retry"),
   saveSong: (draft: Draft, song: SongEdits) =>
     put<Draft>(`/publishing/${encodeURIComponent(draft.id)}/song`, {
       revision: draft.revision,

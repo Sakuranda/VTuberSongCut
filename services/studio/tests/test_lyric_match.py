@@ -60,3 +60,37 @@ def test_weak_lyrics_and_network_error_keep_clues(monkeypatch, tmp_path):
     result = song_search.identify(tmp_path / "test", 80000, "ffmpeg", stopping=Event())
     assert result["status"] == "uncertain" and "请求失败" in result["message"]
     assert result["candidates"] == [{"title": "夜晚"}]
+
+
+def test_online_lyric_apis_fail_over_and_verify_full_lyrics(monkeypatch):
+    from studio import online_lyric_search
+    import httpx
+
+    online_lyric_search.reset_state()
+    monkeypatch.setattr(online_lyric_search, "REQUEST_SPACING", 0)
+    monkeypatch.setattr(lyric_match, "_translation", lambda: {})
+    monkeypatch.setenv("SONGCUT_LYRIC_SEARCH_APIS", "qqmusic,netease,lrclib")
+    called = []
+    full_lyrics = "小路尽头看见那只纸做的风车\n今天沿着小溪慢慢升起\n远方云朵轻轻飘过山岗\n微风吹过树梢沙沙作响\n小路尽头看见那只纸做的风车"
+
+    def fake_request(self, method, url, **kwargs):
+        called.append(url)
+        if "y.qq.com" in url:
+            return httpx.Response(429, request=httpx.Request(method, url))
+        if "music.163.com" in url:
+            return httpx.Response(503, request=httpx.Request(method, url))
+        return httpx.Response(200, json=[{
+            "trackName": "纸风车",
+            "artistName": "测试歌手",
+            "plainLyrics": full_lyrics,
+        }], request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx.Client, "request", fake_request)
+    transcript = "小路尽头看见那只纸做的风车 今天沿着小溪慢慢升起"
+    out = online_lyric_search.lookup_online(transcript)
+    assert out["status"] == "matched"
+    assert out["title"] == "纸风车" and out["artist"] == "测试歌手"
+    assert any("y.qq.com" in u for u in called)
+    assert any("music.163.com" in u for u in called)
+    assert any("lrclib.net" in u for u in called)
+    assert not online_lyric_search.lookup_online("只是随便聊两句")

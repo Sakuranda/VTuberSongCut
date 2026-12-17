@@ -18,8 +18,12 @@ def no_network(monkeypatch):
         pytest.fail("No network requests are allowed in recognition tests")
 
     monkeypatch.setattr(httpx.AsyncClient, "post", unexpected)
+    monkeypatch.setattr(httpx.Client, "post", lambda *a, **kw: pytest.fail("No sync network requests allowed"))
     monkeypatch.setattr(songs, "_next_request", 0)
     monkeypatch.setattr(songs, "_limited_until", 0)
+    songs._endpoint_cooldown.clear()
+    songs._rate_limited_endpoints.clear()
+    songs._provider_cooldown.clear()
     monkeypatch.setattr(songs, "REQUEST_INTERVAL", 0)
 
 
@@ -177,3 +181,56 @@ def test_limited_request_stops_immediately(monkeypatch):
     monkeypatch.setitem(sys.modules, "shazamio", SimpleNamespace(Shazam=None))
     assert "限流" in songs.identify("not-read.mp4", 30000)["message"]
     assert 0 < songs._limited_until - songs.time.monotonic() <= 3600
+
+
+def test_shazam_discovery_rotates_endpoints_on_rate_limit_and_network_error(monkeypatch):
+    monkeypatch.setenv("SONGCUT_SHAZAM_ENDPOINTS", "zh-CN/CN,zh-TW/TW,en-US/US")
+    visited = []
+
+    async def post(url, *, headers, json):
+        visited.append(url)
+        if "/zh-CN/CN/" in url:
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        if "/zh-TW/TW/" in url:
+            raise httpx.ConnectError("reset")
+        return httpx.Response(200, json=hit("切换成功"))
+
+    transport = songs._Signatures(SimpleNamespace(post=post))
+    payload = dict(signature=dict(uri="data:audio/vnd.shazam.sig;base64,AA", samplems=12000),
+                   timestamp=1, timezone="UTC")
+    url = "https://amp.shazam.com/discovery/v5/zh-CN/CN/iphone/-/tag/1/2?sync=true"
+    async def fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(songs.asyncio, "sleep", fast_sleep)
+    res = asyncio.run(transport.request("POST", url, headers={}, json=payload))
+    assert res["track"]["title"] == "切换成功"
+    assert any("/zh-CN/CN/" in u for u in visited)
+    assert any("/zh-TW/TW/" in u for u in visited)
+    assert any("/en-US/US/" in u for u in visited)
+    assert songs._limited_until == 0
+
+
+def test_cross_provider_failover_rotates_tokens_and_agrees_across_positions(monkeypatch):
+    monkeypatch.setenv("SONGCUT_SONG_PROVIDERS", "shazam,audd,custom")
+    monkeypatch.setenv("SONGCUT_AUDD_TOKEN", "bad-token,good-token")
+    monkeypatch.setenv("SONGCUT_CUSTOM_SONG_APIS", "https://song-backup.local/identify")
+    monkeypatch.setattr(songs, "_limited_until", songs.time.monotonic() + 300)
+    monkeypatch.setitem(sys.modules, "shazamio", SimpleNamespace(Shazam=object))
+    monkeypatch.setattr(songs, "_sample", lambda path, ffmpeg, start, side: b"RIFF-fake-wav")
+    used_tokens = []
+
+    def mock_post(self, url, *, data=None, files=None, headers=None):
+        if "audd" in url:
+            used_tokens.append(data["api_token"])
+            if data["api_token"] == "bad-token":
+                return httpx.Response(429)
+            return httpx.Response(200, json={"status": "success", "result": {"title": "备用命中", "artist": "歌手B"}})
+        return httpx.Response(500)
+
+    monkeypatch.setattr(httpx.Client, "post", mock_post)
+    out = songs.identify("not-read.mp4", 45000)
+    assert out["status"] == "matched"
+    assert out["title"] == "备用命中" and out["artist"] == "歌手B"
+    assert out["candidates"][0]["provider"] == "AudD"
+    assert "bad-token" in used_tokens and "good-token" in used_tokens

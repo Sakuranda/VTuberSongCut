@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ConnectionPanel } from "./ConnectionPanel";
 import {
+  AudioLines,
   CircleCheck,
   Clapperboard,
   Download,
@@ -17,6 +18,7 @@ import {
   activeRecording,
   draftStatus,
   matchesDraft,
+  retryableSong,
   rowStatus,
   songState,
   songStatus,
@@ -101,11 +103,12 @@ export function RecordingLibrary({
   onSettings: () => void;
   openError: string;
 }) {
-  const { catalog, publishing, error, refresh } = library;
+  const { catalog, publishing, error, refresh, setPublishing } = library;
   const [filter, setFilter] = useState<Filter>("all");
   const [songFilter, setSongFilter] = useState("");
   const [query, setQuery] = useState("");
   const [pending, setPending] = useState("");
+  const [retryingSongs, setRetryingSongs] = useState(false);
   const [actionError, setActionError] = useState("");
   if (!catalog?.enabled) return null;
   const drafts = publishing?.items ?? [];
@@ -116,6 +119,20 @@ export function RecordingLibrary({
   const preparing = drafts.filter(activeDraft);
   const history = drafts.filter((d) => d.status === "submitted");
   const showSongs = publishing?.song_available !== undefined;
+  const retryableCount = review.filter(retryableSong).length;
+  async function retrySongs() {
+    setRetryingSongs(true);
+    setActionError("");
+    try {
+      const updated = await api.retryFailedSongs();
+      setPublishing(updated);
+      refresh();
+    } catch (err) {
+      setActionError(errorText(err));
+    } finally {
+      setRetryingSongs(false);
+    }
+  }
   const tabs: [Filter, string, number][] = [
     ["all", "全部录播", catalog.items.length],
     ["review", "待复核", review.length],
@@ -201,6 +218,22 @@ export function RecordingLibrary({
             ))}
           </div>
           <div className="nas-filters">
+            {showSongs &&
+              publishing?.song_available &&
+              filter === "review" &&
+              retryableCount > 0 && (
+                <button
+                  type="button"
+                  disabled={retryingSongs || blocked}
+                  onClick={() => void retrySongs()}
+                  title="将限流、网络异常或繁忙中断的稿件重新加入识曲队列"
+                >
+                  <AudioLines size={15} />
+                  {retryingSongs
+                    ? "排队中…"
+                    : `重试失败识曲（${retryableCount}）`}
+                </button>
+              )}
             {showSongs && filter === "review" && (
               <select
                 aria-label="按识曲状态筛选"

@@ -91,12 +91,12 @@ curl -fsS http://127.0.0.1:8765/api/health
 ssh -N -L 8765:127.0.0.1:8765 user@nas
 ```
 
-如果由 Tailscale 或可信局域网控制访问，可以直接打开工作台，无需再输入工作台用户名和密码。在 `service.env` 中配置单个 NAS 私网地址，示例中的 IP 请换成自己的地址。移除原有的 `SONGCUT_SERVER_USERNAME` 和 `SONGCUT_SERVER_PASSWORD`。如果保留 `SONGCUT_PUBLIC_ORIGIN`，其地址和端口必须与监听地址一致。
+如果由 Tailscale 或可信局域网控制访问，可以直接打开工作台，无需再输入工作台用户名和密码。在 `service.env` 中配置单个或多个逗号分隔的 NAS 私网地址（例如同时绑定 Tailscale 与局域网 IP），示例中的 IP 请换成自己的地址。移除原有的 `SONGCUT_SERVER_USERNAME` 和 `SONGCUT_SERVER_PASSWORD`。如果保留 `SONGCUT_PUBLIC_ORIGIN`，其地址和端口必须与监听地址一致（多地址同样用逗号分隔，省略时自动按 `SONGCUT_HOST` 生成）。
 
 ```sh
 export SONGCUT_SERVER=1
 export SONGCUT_TRUSTED_LAN=1
-export SONGCUT_HOST=100.100.100.101
+export SONGCUT_HOST=100.100.100.101,192.168.1.41
 export SONGCUT_PORT=8765
 ```
 
@@ -152,7 +152,7 @@ rm -f run/disabled
 
 打开「录播库 → 投稿设置」，开启「导出 MP4 后自动识别歌名」。选择「使用歌名、歌词和短日期」，也可以直接把标题模板改成 `【ii7】{title}{lyric}（{short_date}）`。短日期取录播文件名中的年月日，缺失时优先使用源文件修改时间。稿件标题和 NAS 成片使用相同格式，例如 `【ii7】歌名 | 代表歌词（26.12.05）`。歌词为空时会一并去掉竖线和两边的空格，显示为 `【ii7】歌名（26.12.05）`。Chrome 下载时会自动将半角竖线替换为下划线。工作台对 Chromium 浏览器或 Windows 的下载使用全角 `｜`，保留网页投稿标题和 NAS 原有的半角 `|`。在 Windows 本机导出也会使用全角竖线。
 
-在「待复核」中可以按识曲状态筛选，搜索歌名、歌手和候选，选择「复核投稿」查看证据。单次指纹、相互冲突的候选和限流会保留复核入口。点击「识别歌曲」重试，或直接填歌名和可选的歌手、歌词。保存歌曲信息会同步到原片段并更新标题。已经手动填写的标题不会被后台识曲改掉。修改切点后请先重新准备 MP4。
+在「待复核」中可以按识曲状态筛选，搜索歌名、歌手和候选，选择「复核投稿」查看证据。单次指纹、相互冲突的候选和限流会保留复核入口。遇到限流、网络波动或录播繁忙时，工作台会自动切换可用识曲接口并在后台按指数退避自动重试（默认最多自动重试 5 次，可通过 `SONGCUT_SONG_MAX_RETRIES` 与 `SONGCUT_SONG_RETRY_BASE_SECONDS` 调整），也可在待复核列表顶部一键点击「重试失败识曲」批量重新入队，或在单条稿件内点击「识别歌曲」重试、直接填歌名和可选的歌手、歌词。保存歌曲信息会同步到原片段并更新标题。已经手动填写的标题不会被后台识曲改掉。修改切点后请先重新准备 MP4。
 
 - **识曲和封面相互独立**。识曲无需 Codex 登录。识别到的录音可能是伴奏、翻唱或背景音乐，歌手信息来自匹配版本。提交前仍要检查主播是否参与演唱、是否串歌、标题和切点。
 - **中文代表歌词**来自匹配歌词中重复出现的短句。曲库没有逐行热度排名。无可靠结果、英文或日文歌曲可留空。推荐句不生成字幕，KTV 字幕仍需导入歌词和时间信息。
@@ -166,7 +166,7 @@ rm -f run/disabled
 .venv/bin/python -m pip install './app/services/studio[songs]'
 ```
 
-[ShazamIO](https://github.com/shazamio/ShazamIO) 在本机生成指纹，向 Shazam 的非官方查询接口发送指纹及必要的请求元数据。不同时间位置匹配同一版本后才自动采用。联网服务有请求限制，可能不可用。开启代表歌词时，可按歌名和歌手查询 [LRCLIB](https://lrclib.net/docs) 或 [AMLL](https://amll.dev/reference/http-api/native.html)。这两步都不发送视频或可播放的录音。
+[ShazamIO](https://github.com/shazamio/ShazamIO) 在本机生成指纹，向 Shazam 的查询接口发送指纹及必要的请求元数据，并支持通过 `SONGCUT_SHAZAM_ENDPOINTS`（默认 `zh-CN/CN,zh-TW/TW,zh-HK/HK,ja-JP/JP,en-US/US`）在单节点限流或连接异常时自动切换区域节点；同时可通过 `SONGCUT_SONG_PROVIDERS`、`SONGCUT_AUDD_TOKEN`、`SONGCUT_ACRCLOUD_ENDPOINTS`、`SONGCUT_CUSTOM_SONG_APIS` 配置多指纹服务轮换（支持配置多个逗号分隔的 Token 或节点）。开启本地 Whisper 听写时，离线歌词库未命中的片段还会按 `SONGCUT_LYRIC_SEARCH_APIS`（默认 `qqmusic,netease,lrclib,amll`）在多个在线歌词检索接口间自动切换并用相同的多片段五字特征校验歌名。不同时间位置匹配同一版本或歌词多处连续吻合后才自动采用。开启代表歌词时，可按歌名和歌手查询 [LRCLIB](https://lrclib.net/docs) 或 [AMLL](https://amll.dev/reference/http-api/native.html)。这些步骤都不发送视频或完整录音。
 
 如需优先比对本地中文歌词，可准备 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 兼容的本地模型目录、支持 FTS5 trigram 的 SQLite 和获准使用的歌词。每份 JSON 是一个数组，每项含 `title`、`artist`、`lyrics` 三个字符串，歌词按行分隔。索引包含歌词文本，仅在本地保存。
 

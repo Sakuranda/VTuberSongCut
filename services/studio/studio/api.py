@@ -448,10 +448,41 @@ def create_app(settings: Settings | None = None):
     return app
 
 
+def _bind_sockets(hosts: tuple[str, ...], port: int):
+    import socket
+    sockets = []
+    try:
+        for host in hosts:
+            family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind((host, port))
+            sock.set_inheritable(False)
+            sockets.append(sock)
+    except Exception:
+        for sock in sockets:
+            sock.close()
+        raise
+    return sockets
+
+
 def main():
     import uvicorn
     server = ServerConfig.load()
-    uvicorn.run(create_app(), host=server.host, port=server.port, access_log=False,
+    app = create_app()
+    if server.extra_hosts:
+        sockets = _bind_sockets(server.listen_hosts, server.port)
+        try:
+            cfg = uvicorn.Config(app, host=server.host, port=server.port, access_log=False,
+                                 proxy_headers=server.enabled, forwarded_allow_ips="127.0.0.1")
+            uvicorn.Server(cfg).run(sockets=sockets)
+        finally:
+            for sock in sockets:
+                sock.close()
+        return
+    uvicorn.run(app, host=server.host, port=server.port, access_log=False,
                 proxy_headers=server.enabled, forwarded_allow_ips="127.0.0.1")
 
 

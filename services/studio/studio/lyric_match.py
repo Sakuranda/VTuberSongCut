@@ -43,6 +43,16 @@ def build_index(path: Path, sources: list[Path]) -> None:
         db.close()
 
 
+def _score_candidate(query: str, body: str) -> tuple[int, int]:
+    # Matching blocks may be reordered when a singer skips verses. Score
+    # distinct n-grams too, so a stuttering transcript cannot inflate support.
+    blocks = difflib.SequenceMatcher(None, query, body, autojunk=False).get_matching_blocks()
+    phrases = [query[x.a:x.a+x.size] for x in blocks if x.size >= 5]
+    support = {phrase[i:i+5] for phrase in phrases for i in range(len(phrase)-4)}
+    longest = max(map(len, phrases), default=0)
+    return len(support), longest
+
+
 def match_transcript(db: sqlite3.Connection, text: str) -> list[dict]:
     """Rank by independent matching phrases, never by title substring alone."""
     query = normalize(text)[:1400]
@@ -54,15 +64,9 @@ def match_transcript(db: sqlite3.Connection, text: str) -> list[dict]:
         (" OR ".join(terms),))
     ranked = {}
     for body, title, artist, lyrics in candidates:
-        # Matching blocks may be reordered when a singer skips verses. Score
-        # distinct n-grams too, so a stuttering transcript cannot inflate support.
-        blocks = difflib.SequenceMatcher(None, query, body, autojunk=False).get_matching_blocks()
-        phrases = [query[x.a:x.a+x.size] for x in blocks if x.size >= 5]
-        support = {phrase[i:i+5] for phrase in phrases for i in range(len(phrase)-4)}
-        longest = max(map(len, phrases), default=0)
-        if longest < 6 or len(support) < 4:
+        score, longest = _score_candidate(query, body)
+        if longest < 6 or score < 4:
             continue
-        score = len(support)
         key = re.split(r"[（(【]", title)[0].strip().lower().translate(_translation())
         if key and score > ranked.get(key, {}).get("score", 0):
             ranked[key] = dict(title=title, artist=artist, score=score, longest=longest, lyrics=lyrics)
@@ -75,34 +79,87 @@ def match_transcript(db: sqlite3.Connection, text: str) -> list[dict]:
     return result[:4]
 
 
+def rank_song_rows(rows: list[dict], transcript: str, default_provider: str = "Whisper · 本地歌词库") -> list[dict]:
+    """Score arbitrary {title, artist, lyrics, provider?} rows with the same multi-phrase rules."""
+    query = normalize(transcript)[:1400]
+    if len(query) < 8:
+        return []
+    ranked = {}
+    for row in rows:
+        title = str(row.get("title") or "").strip()
+        lyrics = row.get("lyrics")
+        if not title or not isinstance(lyrics, str):
+            continue
+        body = row.get("body") or normalize(lyrics)
+        if len(body) < 16:
+            continue
+        score, longest = _score_candidate(query, body)
+        if longest < 6 or score < 4:
+            continue
+        name = re.split(r"[(（【/]", title)[0].strip()
+        name = re.sub(r"(?i)(?:live版|现场版|伴奏版)$", "", name).strip()
+        key = name.casefold().translate(_translation())
+        if key and score > ranked.get(key, {}).get("score", 0):
+            ranked[key] = dict(
+                title=name,
+                artist=str(row.get("artist") or "").strip(),
+                score=score,
+                longest=longest,
+                lyrics=lyrics,
+                provider=str(row.get("provider") or default_provider),
+            )
+    return sorted(ranked.values(), key=lambda item: -item["score"])
+
+
+def format_ranked_matches(results: list[dict], default_provider: str = "Whisper · 本地歌词库") -> dict:
+    """Format ranked lyric hits into a Song dict without exposing raw transcripts or full lyrics."""
+    from .song_lyrics import chorus_line
+
+    if not results:
+        return {}
+    first = results[0]
+    strong = first["score"] >= 12 and first["longest"] >= 8 and (
+        len(results) == 1 or first["score"] >= 2 * results[1]["score"])
+    candidates = [
+        dict(
+            title=x["title"],
+            artist=x["artist"],
+            provider=x.get("provider") or default_provider,
+            evidence=f"匹配 {x['score']} 个不同的连续五字片段，最长连续 {x['longest']} 字",
+        )
+        for x in results[:3]
+    ]
+    if not strong:
+        return dict(status="uncertain", message="本地听写有相似歌词，请核对候选", candidates=candidates)
+    hook = chorus_line(first["title"], first["lyrics"])
+    source_label = (first.get("provider") or default_provider).split("·")[-1].strip()
+    return dict(
+        status="matched",
+        title=first["title"],
+        artist=first["artist"],
+        candidates=candidates,
+        message="听写与歌词匹配，歌手为匹配版本，请复核" if source_label != "本地歌词库" else "本地听写与歌词匹配，歌手为匹配版本，请复核",
+        lyric=hook,
+        lyric_source=f"{source_label} · 重复副歌" if hook else "",
+    )
+
+
 def lookup(indexes: list[Path], transcript: str) -> dict:
     """Return metadata and a short hook, never the recording transcript or full lyrics."""
     from contextlib import closing
-    from .song_lyrics import chorus_line
     ranked = {}
     for index in indexes:
+        if not index.is_file():
+            continue
         with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             for hit in match_transcript(db, transcript):
                 name = re.split(r"[(（【/]", hit["title"])[0].strip()
                 name = re.sub(r"(?i)(?:live版|现场版|伴奏版)$", "", name).strip()
                 key = name.casefold().translate(_translation())
                 if key and hit["score"] > ranked.get(key, {}).get("score", 0):
-                    ranked[key] = dict(hit, title=name)
+                    ranked[key] = dict(hit, title=name, provider="Whisper · 本地歌词库")
     results = sorted(ranked.values(), key=lambda item: -item["score"])
-    if not results:
-        return {}
-    first = results[0]
-    strong = first["score"] >= 12 and first["longest"] >= 8 and (
-        len(results) == 1 or first["score"] >= 2 * results[1]["score"])
-    candidates = [dict(title=x["title"], artist=x["artist"], provider="Whisper · 本地歌词库",
-                       evidence=f"匹配 {x['score']} 个不同的连续五字片段，最长连续 {x['longest']} 字")
-                  for x in results[:3]]
-    if not strong:
-        return dict(status="uncertain", message="本地听写有相似歌词，请核对候选", candidates=candidates)
-    hook = chorus_line(first["title"], first["lyrics"])
-    return dict(status="matched", title=first["title"], artist=first["artist"], candidates=candidates,
-                message="本地听写与歌词匹配，歌手为匹配版本，请复核",
-                lyric=hook, lyric_source="本地歌词库 · 重复副歌" if hook else "")
+    return format_ranked_matches(results)
 
 
 def transcribe(path: Path, duration_ms: int, ffmpeg: str, model: str) -> str:
@@ -129,9 +186,27 @@ def transcribe(path: Path, duration_ms: int, ffmpeg: str, model: str) -> str:
     return " ".join(excerpts)
 
 
+def _merge_uncertain(local: dict, online: dict) -> dict:
+    if online.get("status") == "matched":
+        return online
+    if local.get("status") == "matched" or not online:
+        return local
+    if not local:
+        return online
+    seen = set()
+    merged = []
+    for item in [*local.get("candidates", []), *online.get("candidates", [])]:
+        key = (item.get("title", "").casefold(), item.get("artist", "").casefold())
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    return dict(local, candidates=merged[:5])
+
+
 if __name__ == "__main__":
     import argparse
     import os
+    from . import online_lyric_search
 
     parser = argparse.ArgumentParser(description="从本地歌词建立索引或对本地成片识曲")
     parser.add_argument("--build", type=Path)
@@ -145,5 +220,9 @@ if __name__ == "__main__":
         if not args.duration_ms or len(args.files) != 1:
             parser.error("识曲需要一份文件和 --duration-ms")
         words = transcribe(args.files[0], args.duration_ms, args.ffmpeg, os.environ["SONGCUT_WHISPER_MODEL"])
-        paths = [Path(p) for p in os.environ["SONGCUT_LYRIC_INDEX"].split(os.pathsep) if p]
-        print(json.dumps(lookup(paths, words)))
+        raw_index = os.environ.get("SONGCUT_LYRIC_INDEX", "")
+        paths = [Path(p) for p in raw_index.split(os.pathsep) if p]
+        result = lookup(paths, words) if paths else {}
+        if result.get("status") != "matched" and online_lyric_search.enabled():
+            result = _merge_uncertain(result, online_lyric_search.lookup_online(words))
+        print(json.dumps(result))

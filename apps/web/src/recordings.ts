@@ -18,6 +18,37 @@ export const songStatus: Record<SongIdentification["status"], string> = {
 };
 export const songState = (d: Draft) => d.song?.status ?? "pending";
 
+const permanentSongErrors = [
+  "片段过短",
+  "未安装识曲组件",
+  "未配置可用的识曲服务",
+  "无法提取音频",
+  "片段有新的修改",
+  "找不到原录播项目",
+];
+const transientSongMarkers = [
+  "限流",
+  "连接识曲服务失败",
+  "暂不可用",
+  "请求失败",
+  "返回异常",
+  "仍在忙",
+  "服务已重启",
+  "正在关闭",
+];
+export function retryableSong(d: Draft) {
+  if (d.status !== "review" || !d.has_video) return false;
+  const s = d.song;
+  if (!s) return false;
+  const msg = s.message ?? "";
+  if (permanentSongErrors.some((m) => msg.includes(m))) return false;
+  if (s.status === "error") return true;
+  if (s.status === "uncertain" && !s.title?.trim()) {
+    return transientSongMarkers.some((m) => msg.includes(m));
+  }
+  return false;
+}
+
 export function matchesDraft(draft: Draft, query: string, status = "") {
   if (status && songState(draft) !== status) return false;
   if (!query) return true;

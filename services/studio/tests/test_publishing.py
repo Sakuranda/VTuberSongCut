@@ -449,3 +449,65 @@ def test_batch_naming_is_revision_pinned_and_atomic(local, monkeypatch):
             assert draft(c)["title"] == result[0]["title"]
             with pytest.raises(publishing.ConflictError):
                 apply_catalog(db, [row], template, commit=True)
+
+
+def test_transient_song_failure_automatically_retries_and_recovers(local, monkeypatch):
+    from time import sleep
+    from studio.song_titles import TITLE_FORMAT
+
+    monkeypatch.setenv("SONGCUT_SONG_MAX_RETRIES", "3")
+    monkeypatch.setenv("SONGCUT_SONG_RETRY_BASE_SECONDS", "0.05")
+    monkeypatch.setattr(publishing.song_lyrics, "find_lyric", lambda *a: ("", ""))
+    attempts = []
+
+    def flaky_identify(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) < 3:
+            return {"status": "error", "message": "识曲服务限流，请稍后重试"}
+        return {"status": "matched", "title": "自动恢复之歌", "artist": "原唱"}
+
+    monkeypatch.setattr(publishing.song_search, "identify", flaky_identify)
+    with local.open() as c:
+        assert c.put(QUEUE + "/settings", json={"title_template": TITLE_FORMAT, "auto_identify": True}).is_success
+        export(c, local)
+        deadline = time() + 4.0
+        while time() < deadline:
+            current = draft(c)
+            if current.get("song", {}).get("status") == "matched":
+                break
+            sleep(0.05)
+        final = draft(c)
+        assert final["song"]["status"] == "matched"
+        assert final["song"]["title"] == "自动恢复之歌"
+        assert final["title"] == "【主播】自动恢复之歌（26.10.05）"
+        assert len(attempts) >= 3
+        local.submit.assert_not_called()
+
+
+def test_batch_retry_endpoint_queues_failed_and_degraded_drafts_only(local, monkeypatch):
+    from time import sleep
+    from studio.song_titles import TITLE_FORMAT
+
+    monkeypatch.setenv("SONGCUT_SONG_MAX_RETRIES", "0")
+    monkeypatch.setattr(publishing.song_lyrics, "find_lyric", lambda *a: ("", ""))
+    responses = iter([
+        {"status": "uncertain", "message": "本地听写有相似歌词，请核对候选。连接识曲服务失败，请检查网络后重试",
+         "candidates": [{"title": "候选歌", "artist": "", "provider": "Whisper", "evidence": "弱"}]},
+        {"status": "matched", "title": "批量重试成功", "artist": "歌手"},
+    ])
+    monkeypatch.setattr(publishing.song_search, "identify", lambda *a, **kw: next(responses))
+    with local.open() as c:
+        assert c.put(QUEUE + "/settings", json={"title_template": TITLE_FORMAT, "auto_identify": True}).is_success
+        export(c, local)
+        c.app.state.publishing.songs.submit(lambda: None).result(timeout=3)
+        degraded = draft(c)
+        assert degraded["song"]["status"] == "uncertain"
+        res = c.post(QUEUE + "/identify-retry")
+        assert res.status_code == 200 and res.json()["queued"] == 1
+        deadline = time() + 3.0
+        while time() < deadline:
+            if draft(c).get("song", {}).get("status") == "matched":
+                break
+            sleep(0.05)
+        assert draft(c)["song"]["title"] == "批量重试成功"
+        assert c.post(QUEUE + "/identify-retry").json()["queued"] == 0
