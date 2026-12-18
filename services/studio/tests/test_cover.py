@@ -220,3 +220,53 @@ def test_antigravity_iterative_feedback_passes_previous_cover_and_rejects_unmodi
     )
     rgb = pixels(ffmpeg, dest)
     assert rgb[0] > 200 and rgb[1] > 200
+
+
+def test_antigravity_fast_path_skips_json_schema_and_reads_brain_image_directly_without_cp(
+    tmp_path, ffmpeg, monkeypatch
+):
+    if os.name != "posix":
+        pytest.skip("executable test scripts require POSIX")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    frame, dest = tmp_path / "frame.jpg", tmp_path / "cover.jpg"
+    encode(ffmpeg, frame, "color=c=red:s=160x240")
+    brain_dir = tmp_path / ".gemini" / "antigravity-cli" / "brain" / "conv-123"
+    brain_dir.mkdir(parents=True)
+    brain_img = brain_dir / "fast_cover.jpg"
+    encode(ffmpeg, brain_img, "color=c=green:s=640x360")
+    outside_img = tmp_path / "outside.jpg"
+    encode(ffmpeg, outside_img, "color=c=blue:s=640x360")
+
+    exe = tmp_path / "mock-agy-fast"
+    payload = '{"status":"SUCCESS","response":"COVER_PATH: ' + str(brain_img) + '"}'
+    exe.write_text(f"#!{sys.executable}\n" + dedent(f"""
+        import sys
+        args = sys.argv[1:]
+        assert "--model" not in args
+        assert "--effort" not in args
+        assert "--json-schema" not in args
+        prompt = args[args.index("-p") + 1]
+        assert "保持默认高质量模型" in prompt
+        print({payload!r})
+    """), encoding="utf-8")
+    exe.chmod(0o700)
+
+    title = cover.generate(
+        str(exe),
+        frame,
+        dest,
+        "舞台",
+        "【ii7】情花",
+        provider="antigravity",
+        need_song_title=False,
+    )
+    assert title == ""
+    assert pixels(ffmpeg, dest)[1] > 100
+
+    # Also verify arbitrary paths outside /.gemini/antigravity*/brain/ are strictly rejected
+    bad_exe = tmp_path / "mock-agy-outside"
+    bad_payload = '{"status":"SUCCESS","response":"COVER_PATH: ' + str(outside_img) + '"}'
+    bad_exe.write_text(f"#!{sys.executable}\nprint({bad_payload!r})\n", encoding="utf-8")
+    bad_exe.chmod(0o700)
+    with pytest.raises(RuntimeError, match="没有输出封面图片"):
+        cover.generate(str(bad_exe), frame, tmp_path / "rejected.jpg", "", "x", provider="antigravity", need_song_title=False)

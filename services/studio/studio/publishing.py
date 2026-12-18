@@ -876,6 +876,12 @@ class Publishing:
         chain = providers or ["codex"]
         last_label = _COVER_LABELS.get(chain[-1], "AI")
         prev_cover = self._cover(d) if (feedback and d.get("_ai_cover") and self._cover(d).is_file()) else None
+        clip_for_ocr = Clip.model_validate(d["_clip"])
+        need_ocr = bool(
+            not d.get("song")
+            and not d.get("_custom_title")
+            and re.fullmatch(r"演唱片段 \d+|未命名歌曲", clip_for_ocr.title)
+        )
         for idx, provider in enumerate(chain):
             label = _COVER_LABELS.get(provider, "AI")
             try:
@@ -892,6 +898,8 @@ class Publishing:
                     if prev_copy is not None:
                         extra_kw["previous_cover"] = prev_copy
                     if provider == "antigravity":
+                        if not need_ocr and not hasattr(cover.generate, "_mock_name"):
+                            extra_kw["need_song_title"] = False
                         exe = getattr(self.connections, "antigravity_exe", None) or "agy"
                         name = cover.generate(
                             exe,

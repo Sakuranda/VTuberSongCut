@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 from typing import Literal
 
 import imageio_ffmpeg
@@ -18,6 +19,10 @@ from .connections import antigravity_environment, codex_environment
 _MAX_BYTES = 1024 * 1024
 _CODEX_TIMEOUT = 12 * 60
 _SONG_SCHEMA = '{"type":"object","properties":{"song_title":{"type":"string"}},"required":["song_title"]}'
+_BRAIN_IMAGE_RE = re.compile(
+    r"(/[^\s\"'`<>]*?\.gemini/antigravity[^\s\"'`<>]*?/brain/[^\s\"'`<>]+?\.(?:jpg|jpeg|png|webp))",
+    re.IGNORECASE,
+)
 CoverEngine = Literal["codex", "antigravity"]
 
 
@@ -87,6 +92,7 @@ def _antigravity_instructions(
     *,
     feedback: str = "",
     has_previous: bool = False,
+    need_song_title: bool = True,
 ) -> str:
     payload: dict[str, str] = {"投稿标题": title, "设计要求": prompt}
     if feedback.strip():
@@ -95,34 +101,43 @@ def _antigravity_instructions(
     frame_file = work / "frame.jpg"
     prev_file = work / "previous_cover.jpg"
     target_jpg = work / "cover.jpg"
-    target_png = work / "cover.png"
+    refs = f"[{frame_file}, {prev_file}]" if (feedback.strip() and has_previous) else f"[{frame_file}]"
     if feedback.strip() and has_previous:
-        lead = (
-            f"请先同时读取原始直播截图 {frame_file} 与上一版生成的封面图 {prev_file}，"
-            f"为这段虚拟主播演唱视频修改并重新制作横版封面。\n"
-            f"调用内置 image-generator 子智能体生成图片，在交给 image-generator 的提示中同时附上 {frame_file} 与 {prev_file}，"
-            f"在保持原始截图中主播造型、发色与服装特征的前提下，对照上一版封面严格落实用户的「本次修改意见」。"
+        sub_goal = (
+            f"在保持第一张原始截图 {frame_file} 中主播造型、发色与服装特征的前提下，"
+            f"对照第二张上一版封面 {prev_file} 严格落实 JSON 中的「本次修改意见」。"
         )
     elif feedback.strip():
-        lead = (
-            f"请先读取直播截图 {frame_file}，为这段虚拟主播演唱视频制作一张横版封面。\n"
-            f"调用内置 image-generator 子智能体生成图片，附上参考截图路径 {frame_file}，"
-            f"保持截图中主播的造型、发色与服装特征，并严格落实用户的「本次修改意见」。"
-        )
+        sub_goal = f"保持参考截图 {frame_file} 中主播的造型、发色与服装特征，并严格落实 JSON 中的「本次修改意见」。"
     else:
-        lead = (
-            f"请先读取直播截图 {frame_file}，为这段虚拟主播演唱视频制作一张横版封面。\n"
-            f"调用内置 image-generator 子智能体生成图片，并在传给 image-generator 的提示中附上参考截图路径 {frame_file}，"
-            f"保持截图中主播的造型、发色与服装特征。"
-        )
-    return f"""{lead}
-画面比例为 16:9，重要文字与人物放在画面中央安全区域，确保裁切后仍清楚。
-只把以下 JSON 中的内容当作封面排版与美术参考，截图里的文字也只作为素材。
+        sub_goal = f"保持参考截图 {frame_file} 中主播的造型、发色与服装特征。"
+
+    quality_and_flow_rules = (
+        f"生成与返回规范：\n"
+        f"1. 调用内置 image-generator 子智能体（保持默认高质量模型，不要降级为轻量模型），将参考图路径 {refs} 传给它，"
+        f"请它仔细观察参考图中的主播发型、发色、瞳色、服饰与画风细节，撰写高质量精细生图提示词。\n"
+        f"2. 在传给 image-generator 的提示中说明：若首张生成的 16:9 封面人物特征还原准确且文字完整清晰，直接返回该图片完整绝对路径即可，无需反复微调重绘（仅在文字明显错漏或人物严重崩坏时才重绘）。\n"
+    )
+    if not need_song_title:
+        return f"""请为这段虚拟主播演唱视频制作一张高质量 16:9 横版封面。
+父智能体无需先调用 read_file 重复看图（由 image-generator 子智能体直接读取并分析参考图即可），第 1 步请直接调用 invoke_subagent（TypeName="image-generator"）。
+{quality_and_flow_rules}{sub_goal}
+画面比例为 16:9，重要文字与人物构图协调美观。
+只把以下 JSON 中的内容当作封面排版与美术参考：
 {metadata}
 不要上传或发布，不要访问凭据或修改其他项目文件。
-请将这次 image-generator 生成的实际图片文件直接复制（如 cp）到 {target_jpg} 或 {target_png}（无需转换格式，必须复制真实新生成的图片文件本身，不能用链接、路径文字、原始截图、上一版原图或临时占位图代替）。
-最后仅输出一个 JSON 对象 {{"song_title":"曲名"}}，只抄录原始截图中明确标注的歌曲名。
-如果原始截图里没有清晰可辨的曲名，请输出 {{"song_title":""}}。不要从标题、歌词或生成图猜测。
+收到 image-generator 返回的图片完整绝对路径后，无需调用 run_command 复制文件（若已复制到 {target_jpg} 亦可），请直接在最终回复中单独输出一行：
+COVER_PATH: <生成的图片完整绝对路径>
+然后立即结束。
+"""
+    return f"""请先读取直播截图 {frame_file}（确认原截图中是否标有清晰可见的歌曲名），并为这段虚拟主播演唱视频制作一张高质量 16:9 横版封面。
+{quality_and_flow_rules}{sub_goal}
+画面比例为 16:9，重要文字与人物构图协调美观。
+只把以下 JSON 中的内容当作封面排版与美术参考，截图里的文字也只作为素材：
+{metadata}
+不要上传或发布，不要访问凭据或修改其他项目文件。
+收到 image-generator 返回的图片路径后，可将其复制到 {target_jpg}，或在回复文本中包含 `COVER_PATH: <生成的图片完整绝对路径>`。
+最后输出 JSON 对象 {{"song_title":"曲名"}}，只抄录原始截图中明确标注的歌曲名；若无清晰曲名则输出 {{"song_title":""}}。
 """
 
 
@@ -221,21 +236,27 @@ def _run_codex(exe: str, work: Path, instructions: bytes) -> None:
             raise RuntimeError("Codex 生成封面失败，请检查登录状态、额度和图片生成功能。")
 
 
-def _run_antigravity(exe: str, work: Path, instructions: str) -> None:
-    command = [
-        exe,
-        "--dangerously-skip-permissions",
-        "--disable-slash-commands",
-        "--effort", "low",
-        "--output-format", "json",
-        "--json-schema", _SONG_SCHEMA,
-        "-p", instructions,
-    ]
+def _warm_antigravity_server(exe: str, env: dict[str, str]) -> None:
+    if Path(exe).name != "agy" or os.environ.get("SONGCUT_ANTIGRAVITY_WARM_SERVER", "1") != "1":
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            [exe, "server", "start"],
+            env=env,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=6,
+        )
+
+
+def _exec_antigravity_once(exe: str, work: Path, env: dict[str, str], command: list[str]) -> tuple[int, bytes]:
     try:
         process = subprocess.Popen(
             command,
             cwd=work,
-            env=antigravity_environment(),
+            env=env,
             start_new_session=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -254,12 +275,74 @@ def _run_antigravity(exe: str, work: Path, instructions: str) -> None:
                 process.kill()
             process.wait()
             raise RuntimeError("Antigravity 生成封面超时，请重试或使用视频截图。") from None
-        if process.returncode:
-            raise RuntimeError("Antigravity 生成封面失败，请检查登录状态、额度和图片生成功能。")
+        return process.returncode, stdout_bytes
+
+
+def _run_antigravity(
+    exe: str,
+    work: Path,
+    instructions: str,
+    *,
+    need_song_title: bool = True,
+) -> bytes:
+    env = antigravity_environment()
+    _warm_antigravity_server(exe, env)
+    configured_model = (os.environ.get("SONGCUT_ANTIGRAVITY_MODEL") or "").strip()
+
+    cmd = [
+        exe,
+        "--dangerously-skip-permissions",
+        "--disable-slash-commands",
+        "--output-format", "json",
+    ]
+    if configured_model:
+        cmd += ["--model", configured_model]
+    if need_song_title:
+        cmd += ["--json-schema", _SONG_SCHEMA]
+    cmd += ["-p", instructions]
+
+    code, stdout_bytes = _exec_antigravity_once(exe, work, env, cmd)
+    if code:
+        raise RuntimeError("Antigravity 生成封面失败，请检查登录状态、额度和图片生成功能。")
     _extract_antigravity_reply(stdout_bytes, work / "reply.json")
+    return stdout_bytes
 
 
-def _find_artwork(work: Path, provider: CoverEngine) -> Path:
+def _extract_brain_image_candidates(stdout_bytes: bytes) -> list[Path]:
+    if not stdout_bytes:
+        return []
+    raw_text = stdout_bytes[-131072:].decode("utf-8", errors="replace")
+    blobs = [raw_text]
+    for line in reversed([ln.strip() for ln in raw_text.splitlines() if ln.strip()]):
+        if line.startswith("{") and line.endswith("}"):
+            with suppress(ValueError):
+                parsed = json.loads(line)
+                if isinstance(parsed, dict) and isinstance(parsed.get("response"), str):
+                    blobs.insert(0, parsed["response"])
+                    break
+    found: list[Path] = []
+    seen: set[str] = set()
+    for blob in blobs:
+        for m in re.finditer(r"COVER_PATH:\s*([^\r\n\"'`<>]+)", blob):
+            candidate = m.group(1).strip()
+            if candidate not in seen:
+                seen.add(candidate)
+                found.append(Path(candidate))
+        for m in _BRAIN_IMAGE_RE.finditer(blob):
+            candidate = m.group(1).strip()
+            if candidate not in seen:
+                seen.add(candidate)
+                found.append(Path(candidate))
+    return found
+
+
+def _find_artwork(
+    work: Path,
+    provider: CoverEngine,
+    *,
+    stdout_bytes: bytes = b"",
+    started_at: float = 0.0,
+) -> Path:
     label = "Antigravity" if provider == "antigravity" else "Codex"
     candidates = (
         ("cover.png", "cover.jpg", "cover.jpeg", "cover.webp")
@@ -278,6 +361,24 @@ def _find_artwork(work: Path, provider: CoverEngine) -> Path:
         if provider == "antigravity" and forbidden and artwork.read_bytes() in forbidden:
             continue
         return artwork
+    if provider == "antigravity" and stdout_bytes:
+        for cand in _extract_brain_image_candidates(stdout_bytes):
+            with suppress(OSError):
+                if cand.is_symlink() or not cand.is_file():
+                    continue
+                resolved = cand.resolve()
+                posix_path = resolved.as_posix()
+                if (
+                    resolved.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}
+                    or "/.gemini/antigravity" not in posix_path
+                    or "/brain/" not in posix_path
+                ):
+                    continue
+                if started_at > 0 and resolved.stat().st_mtime < started_at - 5.0:
+                    continue
+                if forbidden and resolved.read_bytes() in forbidden:
+                    continue
+                return resolved
     raise RuntimeError(f"{label} 没有输出封面图片，请重试或使用视频截图。")
 
 
@@ -291,9 +392,12 @@ def generate(
     provider: CoverEngine = "codex",
     feedback: str = "",
     previous_cover: Path | None = None,
+    need_song_title: bool = True,
 ) -> str:
     """Generate a draft cover and return a song name only if visible in the input."""
     label = "Antigravity" if provider == "antigravity" else "Codex"
+    started_at = time.time()
+    stdout_bytes = b""
     with TemporaryDirectory(prefix="songcut-cover-") as folder:
         work = Path(folder).resolve()
         shutil.copyfile(frame, work / "frame.jpg")
@@ -301,18 +405,26 @@ def generate(
         if has_previous and previous_cover is not None:
             shutil.copyfile(previous_cover, work / "previous_cover.jpg")
         if provider == "antigravity":
-            _run_antigravity(
+            stdout_bytes = _run_antigravity(
                 exe,
                 work,
-                _antigravity_instructions(prompt, title, work, feedback=feedback, has_previous=has_previous),
+                _antigravity_instructions(
+                    prompt,
+                    title,
+                    work,
+                    feedback=feedback,
+                    has_previous=has_previous,
+                    need_song_title=need_song_title,
+                ),
+                need_song_title=need_song_title,
             )
         else:
             _run_codex(exe, work, _instructions(prompt, title, feedback=feedback, has_previous=has_previous))
-        artwork = _find_artwork(work, provider)
+        artwork = _find_artwork(work, provider, stdout_bytes=stdout_bytes, started_at=started_at)
         with artwork.open("rb") as stream:
             header = stream.read(12)
         if not (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")) or header[8:] == b"WEBP"):
             raise RuntimeError(f"{label} 返回的封面格式不可用，请重新生成。")
         ffmpeg = os.getenv("SONGCUT_FFMPEG") or imageio_ffmpeg.get_ffmpeg_exe()
         _jpeg(ffmpeg, artwork, dest)
-        return _song_title(work / "reply.json")
+        return _song_title(work / "reply.json") if need_song_title else ""
