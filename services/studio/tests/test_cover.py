@@ -270,3 +270,54 @@ def test_antigravity_fast_path_skips_json_schema_and_reads_brain_image_directly_
     bad_exe.chmod(0o700)
     with pytest.raises(RuntimeError, match="没有输出封面图片"):
         cover.generate(str(bad_exe), frame, tmp_path / "rejected.jpg", "", "x", provider="antigravity", need_song_title=False)
+
+
+def test_cover_pre_prompt_and_character_reference_are_prepended_in_turn_one(
+    tmp_path, ffmpeg, monkeypatch
+):
+    if os.name != "posix":
+        pytest.skip("executable test scripts require POSIX")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    frame, char_raw, char_ref, dest = (
+        tmp_path / "black_frame.jpg",
+        tmp_path / "char_sheet.png",
+        tmp_path / "char_norm.jpg",
+        tmp_path / "cover.jpg",
+    )
+    encode(ffmpeg, frame, "color=c=black:s=320x180")
+    encode(ffmpeg, char_raw, "color=c=pink:s=240x480")
+    cover.normalize_reference_image(ffmpeg, char_raw, char_ref)
+    assert char_ref.is_file() and char_ref.stat().st_size > 0
+
+    generated = tmp_path / "gen_out.jpg"
+    encode(ffmpeg, generated, "color=c=cyan:s=640x360")
+    exe = tmp_path / "mock-agy-preprompt"
+    exe.write_text(f"#!{sys.executable}\n" + dedent(f"""
+        import sys, shutil
+        from pathlib import Path
+        args = sys.argv[1:]
+        prompt = args[args.index("-p") + 1]
+        work = Path.cwd()
+        assert prompt.startswith("【最高优先级：第一轮前置设定（主人物外观与封面生成全局预设）】")
+        assert "浅金色长直发、齐刘海、暖琥珀色眼眸" in prompt
+        assert "一字不漏地放在传给 image-generator 的 Prompt 最开头" in prompt
+        assert (work / "character_reference.jpg").is_file()
+        assert "character_reference.jpg" in prompt
+        shutil.copyfile({str(generated)!r}, work / "cover.jpg")
+        print('{{"status":"SUCCESS","response":"ok"}}')
+    """), encoding="utf-8")
+    exe.chmod(0o700)
+
+    cover.generate(
+        str(exe),
+        frame,
+        dest,
+        "突出演唱会氛围",
+        "【ii7】做你的猫",
+        provider="antigravity",
+        pre_prompt="主角固定为虚拟主播 ii7：浅金色长直发、齐刘海、暖琥珀色眼眸。",
+        character_image=char_ref,
+        need_song_title=False,
+    )
+    rgb = pixels(ffmpeg, dest)
+    assert rgb[1] > 180 and rgb[2] > 180

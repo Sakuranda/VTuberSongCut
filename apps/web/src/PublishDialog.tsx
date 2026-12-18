@@ -4,9 +4,12 @@ import {
   Captions,
   Check,
   Download,
+  ImagePlus,
   Scissors,
   Send,
   Sparkles,
+  Trash2,
+  UserRound,
 } from "lucide-react";
 import { api, downloadLink } from "./api";
 import type {
@@ -167,7 +170,9 @@ function CommonFields({
         />
       </label>
       <label className="field">
-        封面提示词（Codex / Antigravity）
+        {defaults
+          ? "单稿默认补充要求（可在每条稿件复核时单独调整）"
+          : "本稿封面设计要求（补充在全局前置预提示词之后）"}
         <textarea
           name="cover_prompt"
           rows={3}
@@ -175,6 +180,123 @@ function CommonFields({
         />
       </label>
     </>
+  );
+}
+
+const PRE_PROMPT_PLACEHOLDER =
+  "【主人物外观设定】封面主角固定为虚拟主播 ii7：浅金色长直发、齐刘海、暖琥珀色眼眸、温柔甜美的日系二次元少女形象（即使直播截图未出现人物或仅是歌词/背景画面，也必须将该角色作为封面核心主角绘制）。\n" +
+  "【全局画风与排版预设】高清日系二次元插画质感，16:9 横版演唱舞台光影氛围，人物放在画面中央或中偏左，中文歌名字体醒目干净，不添加多余英文乱码或水印。";
+
+function CoverCharacterPresetFields({
+  prePrompt,
+  onPrePromptChange,
+  hasImage,
+  imageVersion,
+  disabled,
+  onImageChanged,
+  onError,
+}: {
+  prePrompt: string;
+  onPrePromptChange: (value: string) => void;
+  hasImage: boolean;
+  imageVersion: number;
+  disabled: boolean;
+  onImageChanged: (info: {
+    has_character_image: boolean;
+    character_image_v: number;
+  }) => void;
+  onError: (msg: string) => void;
+}) {
+  const [imgBusy, setImgBusy] = useState(false);
+  return (
+    <div className="cover-preset-box">
+      <label className="field">
+        第一轮对话前置预提示词（主人物长相描述 & 封面生成全局预设）
+        <textarea
+          rows={6}
+          value={prePrompt}
+          disabled={disabled || imgBusy}
+          placeholder={PRE_PROMPT_PLACEHOLDER}
+          onChange={(e) => onPrePromptChange(e.target.value)}
+        />
+        <small>
+          每次调用 Antigravity 或 Codex 生图时，这段设定会固定放在第一轮对话的最开头并完整透传。哪怕当前切片截图里没有出现主播本人，模型也会按这里设定的主人物外貌与预设风格绘制封面主角。
+        </small>
+      </label>
+      <div className="character-ref-bar">
+        {hasImage ? (
+          <a
+            href={api.characterImage(imageVersion)}
+            target="_blank"
+            rel="noreferrer"
+            className="character-ref-thumb"
+          >
+            <img
+              alt="主人物设定参考图"
+              src={api.characterImage(imageVersion)}
+            />
+          </a>
+        ) : (
+          <div className="character-ref-empty">未上传立绘参考</div>
+        )}
+        <div className="character-ref-meta">
+          <strong>主人物形象参考图（选填，立绘 / 设定图）</strong>
+          <small>
+            上传一张清晰的主播立绘或人设图后，每次生图会连同预提示词一起附给模型，直播截图黑屏或无人物时也能稳定还原同一张脸与发型服饰。
+          </small>
+          <div className="nas-actions">
+            <label className="file-btn">
+              <ImagePlus size={14} />
+              {imgBusy
+                ? "处理中…"
+                : hasImage
+                  ? "更换主人物参考图"
+                  : "上传主人物参考图"}
+              <input
+                type="file"
+                accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+                hidden
+                disabled={disabled || imgBusy}
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file) return;
+                  setImgBusy(true);
+                  onError("");
+                  try {
+                    onImageChanged(await api.uploadCharacterImage(file));
+                  } catch (err) {
+                    onError(errorText(err));
+                  } finally {
+                    setImgBusy(false);
+                  }
+                }}
+              />
+            </label>
+            {hasImage && (
+              <button
+                type="button"
+                disabled={disabled || imgBusy}
+                onClick={async () => {
+                  setImgBusy(true);
+                  onError("");
+                  try {
+                    onImageChanged(await api.deleteCharacterImage());
+                  } catch (err) {
+                    onError(errorText(err));
+                  } finally {
+                    setImgBusy(false);
+                  }
+                }}
+              >
+                <Trash2 size={14} />
+                移除参考图
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -198,9 +320,20 @@ function useChanges(onClose: () => void, extraChanges = false) {
   return { dirty, setDirty, busy, setBusy, error, setError, close };
 }
 type Props = { data: Publishing; onClose: () => void };
-export function PublishSettings({ data, onClose }: Props) {
+export function PublishSettings({
+  data,
+  onClose,
+  refresh,
+}: Props & { refresh?: () => void }) {
   const { settings } = data;
   const [template, setTemplate] = useState(settings.title_template);
+  const [coverPrePrompt, setCoverPrePrompt] = useState(
+    settings.cover_pre_prompt ?? "",
+  );
+  const [charImg, setCharImg] = useState({
+    has_character_image: Boolean(data.has_character_image),
+    character_image_v: data.character_image_v ?? 0,
+  });
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleDefaults>(() => ({
     ...DEFAULT_SUBTITLE_STYLE,
     ...(settings.subtitle_defaults ?? {}),
@@ -218,6 +351,7 @@ export function PublishSettings({ data, onClose }: Props) {
       await api.savePublishDefaults({
         ...commonValues(fields),
         title_template: String(fields.get("title_template")),
+        cover_pre_prompt: coverPrePrompt.trim(),
         ...(songSettings && {
           auto_identify: fields.has("auto_identify"),
           include_lyrics: fields.has("include_lyrics"),
@@ -228,6 +362,7 @@ export function PublishSettings({ data, onClose }: Props) {
         ) as CoverProvider,
         subtitle_defaults: subtitleStyle,
       });
+      refresh?.();
       onClose();
     } catch (err) {
       setError(errorText(err));
@@ -305,6 +440,44 @@ export function PublishSettings({ data, onClose }: Props) {
               </div>
             )}
             <CommonFields values={settings} data={data} defaults />
+            <details className="song-editor subtitle-review" open>
+              <summary className="section-head">
+                <strong>
+                  <UserRound size={15} />
+                  封面主人物设定 & 第一轮前置预提示词（全局预设）
+                </strong>
+                <span
+                  data-song={
+                    coverPrePrompt.trim() || charImg.has_character_image
+                      ? "matched"
+                      : "pending"
+                  }
+                >
+                  {coverPrePrompt.trim() && charImg.has_character_image
+                    ? "已配预提示词 + 主人物参考图"
+                    : coverPrePrompt.trim()
+                      ? "已配前置预提示词"
+                      : charImg.has_character_image
+                        ? "已配主人物参考图"
+                        : "待填写主人物设定"}
+                </span>
+              </summary>
+              <CoverCharacterPresetFields
+                prePrompt={coverPrePrompt}
+                onPrePromptChange={(next) => {
+                  setCoverPrePrompt(next);
+                  setDirty(true);
+                }}
+                hasImage={charImg.has_character_image}
+                imageVersion={charImg.character_image_v}
+                disabled={!!busy}
+                onImageChanged={(info) => {
+                  setCharImg(info);
+                  refresh?.();
+                }}
+                onError={setError}
+              />
+            </details>
             <label className="field">
               默认封面生成服务
               <select
@@ -391,6 +564,27 @@ export function DraftReview({
   const [coverFeedback, setCoverFeedback] = useState(
     initial.cover_feedback ?? "",
   );
+  const [prePromptDraft, setPrePromptDraft] = useState(
+    data.settings.cover_pre_prompt ?? "",
+  );
+  const [prePromptDirty, setPrePromptDirty] = useState(false);
+  const [savingPrePrompt, setSavingPrePrompt] = useState(false);
+  const [prePromptNotice, setPrePromptNotice] = useState("");
+  const [charImg, setCharImg] = useState({
+    has_character_image: Boolean(data.has_character_image),
+    character_image_v: data.character_image_v ?? 0,
+  });
+  useEffect(() => {
+    if (!prePromptDirty) {
+      setPrePromptDraft(data.settings.cover_pre_prompt ?? "");
+    }
+  }, [data.settings.cover_pre_prompt, prePromptDirty]);
+  useEffect(() => {
+    setCharImg({
+      has_character_image: Boolean(data.has_character_image),
+      character_image_v: data.character_image_v ?? 0,
+    });
+  }, [data.has_character_image, data.character_image_v]);
   const { dirty, setDirty, busy, setBusy, error, setError, close } = useChanges(
     onClose,
     !!songEdits,
@@ -651,8 +845,81 @@ export function DraftReview({
               </div>
             )}
             {(data.codex || data.antigravity) && !finalDraft(draft) && (
-              <label className="field">
-                修改意见（选填，不满意当前封面时可描述修改点后点击重新生成）
+              <>
+                <details
+                  className="song-editor subtitle-review"
+                  open={
+                    !data.settings.cover_pre_prompt?.trim() &&
+                    !charImg.has_character_image
+                  }
+                >
+                  <summary className="section-head">
+                    <strong>
+                      <UserRound size={15} />
+                      主人物 & 封面前置预提示词（全局）
+                    </strong>
+                    <span
+                      data-song={
+                        prePromptDirty
+                          ? "uncertain"
+                          : prePromptDraft.trim() || charImg.has_character_image
+                            ? "matched"
+                            : "pending"
+                      }
+                    >
+                      {prePromptDirty
+                        ? "未保存"
+                        : prePromptDraft.trim() || charImg.has_character_image
+                          ? "已生效"
+                          : "点此配置主人物"}
+                    </span>
+                  </summary>
+                  <CoverCharacterPresetFields
+                    prePrompt={prePromptDraft}
+                    onPrePromptChange={(next) => {
+                      setPrePromptDraft(next);
+                      setPrePromptDirty(true);
+                      setPrePromptNotice("");
+                    }}
+                    hasImage={charImg.has_character_image}
+                    imageVersion={charImg.character_image_v}
+                    disabled={readOnly || savingPrePrompt}
+                    onImageChanged={(info) => {
+                      setCharImg(info);
+                      refresh();
+                    }}
+                    onError={setError}
+                  />
+                  {prePromptNotice && <p className="hint">{prePromptNotice}</p>}
+                  <div className="nas-actions">
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={readOnly || savingPrePrompt || !prePromptDirty}
+                      onClick={async () => {
+                        setSavingPrePrompt(true);
+                        setError("");
+                        try {
+                          const res = await api.saveCoverPreset(prePromptDraft);
+                          setPrePromptDraft(res.cover_pre_prompt);
+                          setPrePromptDirty(false);
+                          setPrePromptNotice(
+                            "全局前置预提示词已保存，现在点击下方生成封面即可按最新人物设定出图。",
+                          );
+                          refresh();
+                        } catch (err) {
+                          setError(errorText(err));
+                        } finally {
+                          setSavingPrePrompt(false);
+                        }
+                      }}
+                    >
+                      {savingPrePrompt ? "保存中…" : "保存全局前置预提示词"}
+                    </button>
+                  </div>
+                </details>
+                <label className="field">
+                  修改意见（选填，不满意当前封面时可描述修改点后点击重新生成）
                 <textarea
                   rows={2}
                   value={coverFeedback}
@@ -661,6 +928,7 @@ export function DraftReview({
                   placeholder="例如：把歌名文字放大放中间、背景换成暖色星空舞台、去掉多余小字…"
                 />
               </label>
+              </>
             )}
             <div className="nas-actions">
               {draft.cover_review_required && draft.has_cover && (

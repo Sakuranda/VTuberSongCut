@@ -756,9 +756,15 @@ test("global subtitle style resolution, summary, and subtitle_stale review gatin
   try {
     await api.subtitleDefaults();
     await api.saveSubtitleDefaults(globalCustom);
+    await api.saveCoverPreset("主人物：浅金色长直发");
     assert.deepEqual(calls, [
       ["/api/subtitle-defaults", "GET", null],
       ["/api/subtitle-defaults", "PUT", globalCustom],
+      [
+        "/api/publishing/cover-preset",
+        "PUT",
+        { cover_pre_prompt: "主人物：浅金色长直发" },
+      ],
     ]);
   } finally {
     globalThis.fetch = old;

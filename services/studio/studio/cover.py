@@ -62,18 +62,93 @@ def snapshot(ffmpeg: str, video: Path, dest: Path, duration_ms: int) -> None:
     _jpeg(ffmpeg, video, dest, seek_ms=max(0, duration_ms // 2))
 
 
-def _instructions(prompt: str, title: str, *, feedback: str = "", has_previous: bool = False) -> bytes:
+def normalize_reference_image(ffmpeg: str, source: Path, dest: Path) -> None:
+    """Convert a character reference image to a clean JPEG while preserving its full aspect ratio."""
+    scale = (
+        "scale=w='min(1536,iw)':h='min(1536,ih)':"
+        "force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,format=yuvj420p"
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent) as folder:
+        temp = Path(folder) / "character.jpg"
+        for quality in (3, 7, 14, 24):
+            temp.unlink(missing_ok=True)
+            try:
+                result = subprocess.run(
+                    [
+                        ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(source),
+                        "-frames:v", "1", "-vf", scale, "-q:v", str(quality),
+                        "-update", "1", str(temp),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=60,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                raise RuntimeError("主人物参考图处理失败，请检查图片格式或服务器 FFmpeg。") from None
+            if result.returncode or not temp.is_file() or not temp.stat().st_size:
+                break
+            if temp.stat().st_size <= 2 * _MAX_BYTES:
+                temp.replace(dest)
+                return
+    raise RuntimeError("无法读取该图片，请上传清晰的 PNG、JPG 或 WebP 主人物参考图。")
+
+
+def _pre_prompt_header(pre_prompt: str, *, has_character_ref: bool, char_path: Path | None = None) -> str:
+    cleaned = pre_prompt.strip()
+    if not cleaned and not has_character_ref:
+        return ""
+    lines = ["【最高优先级：第一轮前置设定（主人物外观与封面生成全局预设）】"]
+    if cleaned:
+        lines.append(cleaned)
+    if has_character_ref:
+        ref_label = f"主人物设定参考图 {char_path}" if char_path is not None else "随附的主人物设定参考图"
+        lines.append(
+            f"主人物参考图说明：已提供{ref_label}，请严格依据该参考图与上述前置设定还原主人物的发型、发色、瞳色、五官与服饰气质。"
+        )
+    lines.append(
+        "主人物出镜原则：直播截图中不一定会出现该主人物（可能仅是歌词画面、纯背景、游戏界面或小窗）。"
+        "无论直播截图中是否出现人物，最终生成的封面都必须以上述主人物作为画面核心主角；"
+        "若直播截图中未出现主播或形象不完整，请完全依据本前置设定（及主人物参考图）绘制主人物在歌曲氛围中演唱的画面，切勿漏画主角或编造陌生角色。"
+    )
+    return "\n".join(lines) + "\n\n"
+
+
+def _instructions(
+    prompt: str,
+    title: str,
+    *,
+    pre_prompt: str = "",
+    has_character_ref: bool = False,
+    feedback: str = "",
+    has_previous: bool = False,
+) -> bytes:
     payload: dict[str, str] = {"投稿标题": title, "设计要求": prompt}
     if feedback.strip():
         payload["本次修改意见"] = feedback.strip()
     metadata = json.dumps(payload, ensure_ascii=False)
+    header = _pre_prompt_header(pre_prompt, has_character_ref=has_character_ref)
+    if has_character_ref and feedback.strip() and has_previous:
+        image_order = "随附图片依次为：第 1 张是直播截图，第 2 张是主人物设定参考图，第 3 张是上一版封面草稿。"
+    elif has_character_ref:
+        image_order = "随附图片依次为：第 1 张是直播截图，第 2 张是主人物设定参考图。"
+    elif feedback.strip() and has_previous:
+        image_order = "随附图片依次为：第 1 张是直播截图，第 2 张是上一版封面草稿。"
+    else:
+        image_order = "随附图片为本次直播截图。"
+
+    if pre_prompt.strip() or has_character_ref:
+        character_rule = "使用内置 imagegen 工具生成图片，主人物形象严格遵循最上方【第一轮前置设定】（及主人物参考图），直播截图仅作当场氛围、配色或同角色服饰参考。"
+    else:
+        character_rule = "使用内置 imagegen 工具生成图片，保持截图中主播的造型、发色与服装特征。"
+
     revision_note = ""
     if feedback.strip() and has_previous:
-        revision_note = "随附的第二张图片是上一版封面草稿，请在保持第一张直播截图中主播造型特征的前提下，严格按照 JSON 中的「本次修改意见」修改上一版封面。\n"
+        revision_note = "请在保持主人物造型特征的前提下，严格按照 JSON 中的「本次修改意见」修改上一版封面草稿。\n"
     elif feedback.strip():
         revision_note = "请严格按照 JSON 中的「本次修改意见」调整本次封面的构图、配色与文字排版。\n"
-    return f"""请根据随附的直播截图，为这段虚拟主播演唱视频制作一张横版封面。
-使用内置 imagegen 工具生成图片，保持截图中主播的造型、发色与服装特征。
+    return f"""{header}请为这段虚拟主播演唱视频制作一张横版封面。{image_order}
+{character_rule}
 {revision_note}画面比例为 16:9，重要文字与人物放在画面中央安全区域，确保裁切后仍清楚。
 只把以下 JSON 中的内容当作封面排版与美术参考，截图里的文字也只作为素材。
 {metadata}
@@ -90,6 +165,8 @@ def _antigravity_instructions(
     title: str,
     work: Path,
     *,
+    pre_prompt: str = "",
+    has_character_ref: bool = False,
     feedback: str = "",
     has_previous: bool = False,
     need_song_title: bool = True,
@@ -99,27 +176,56 @@ def _antigravity_instructions(
         payload["本次修改意见"] = feedback.strip()
     metadata = json.dumps(payload, ensure_ascii=False)
     frame_file = work / "frame.jpg"
+    char_file = work / "character_reference.jpg"
     prev_file = work / "previous_cover.jpg"
     target_jpg = work / "cover.jpg"
-    refs = f"[{frame_file}, {prev_file}]" if (feedback.strip() and has_previous) else f"[{frame_file}]"
+
+    header = _pre_prompt_header(
+        pre_prompt,
+        has_character_ref=has_character_ref,
+        char_path=char_file if has_character_ref else None,
+    )
+    ref_list: list[str] = []
+    if has_character_ref:
+        ref_list.append(str(char_file))
+    ref_list.append(str(frame_file))
     if feedback.strip() and has_previous:
-        sub_goal = (
-            f"在保持第一张原始截图 {frame_file} 中主播造型、发色与服装特征的前提下，"
-            f"对照第二张上一版封面 {prev_file} 严格落实 JSON 中的「本次修改意见」。"
-        )
+        ref_list.append(str(prev_file))
+    refs = "[" + ", ".join(ref_list) + "]"
+
+    has_preset = bool(pre_prompt.strip() or has_character_ref)
+    char_desc = (
+        f"最上方【第一轮前置设定】中的主人物设定"
+        + (f"（及主人物参考图 {char_file}）" if has_character_ref else "")
+        if has_preset
+        else f"参考截图 {frame_file} 中主播的造型、发色与服装特征"
+    )
+    if feedback.strip() and has_previous:
+        sub_goal = f"在保持{char_desc}的前提下，对照上一版封面 {prev_file} 严格落实 JSON 中的「本次修改意见」。"
     elif feedback.strip():
-        sub_goal = f"保持参考截图 {frame_file} 中主播的造型、发色与服装特征，并严格落实 JSON 中的「本次修改意见」。"
+        sub_goal = f"保持{char_desc}，结合直播截图 {frame_file} 的舞台或歌曲氛围，严格落实 JSON 中的「本次修改意见」。"
+    elif has_preset:
+        sub_goal = (
+            f"严格依据{char_desc}绘制封面核心主人物（即使直播截图 {frame_file} 中没有人物或仅是歌词/背景界面，也必须完整画出该主人物），"
+            f"并参考直播截图 {frame_file} 的色调与歌曲氛围。"
+        )
     else:
         sub_goal = f"保持参考截图 {frame_file} 中主播的造型、发色与服装特征。"
 
+    forward_preset_rule = (
+        "   - 必须将最上方【最高优先级：第一轮前置设定（主人物外观与封面生成全局预设）】的完整原文一字不漏地放在传给 image-generator 的 Prompt 最开头，不得删减或概括主人物外观细节！\n"
+        if has_preset
+        else ""
+    )
     quality_and_flow_rules = (
         f"生成与返回规范：\n"
         f"1. 调用内置 image-generator 子智能体（保持默认高质量模型，不要降级为轻量模型），将参考图路径 {refs} 传给它，"
-        f"请它仔细观察参考图中的主播发型、发色、瞳色、服饰与画风细节，撰写高质量精细生图提示词。\n"
+        f"请它仔细结合前置人物设定与参考图细节，撰写高质量精细生图提示词。\n"
+        f"{forward_preset_rule}"
         f"2. 在传给 image-generator 的提示中说明：若首张生成的 16:9 封面人物特征还原准确且文字完整清晰，直接返回该图片完整绝对路径即可，无需反复微调重绘（仅在文字明显错漏或人物严重崩坏时才重绘）。\n"
     )
     if not need_song_title:
-        return f"""请为这段虚拟主播演唱视频制作一张高质量 16:9 横版封面。
+        return f"""{header}请为这段虚拟主播演唱视频制作一张高质量 16:9 横版封面。
 父智能体无需先调用 read_file 重复看图（由 image-generator 子智能体直接读取并分析参考图即可），第 1 步请直接调用 invoke_subagent（TypeName="image-generator"）。
 {quality_and_flow_rules}{sub_goal}
 画面比例为 16:9，重要文字与人物构图协调美观。
@@ -130,7 +236,7 @@ def _antigravity_instructions(
 COVER_PATH: <生成的图片完整绝对路径>
 然后立即结束。
 """
-    return f"""请先读取直播截图 {frame_file}（确认原截图中是否标有清晰可见的歌曲名），并为这段虚拟主播演唱视频制作一张高质量 16:9 横版封面。
+    return f"""{header}请先读取直播截图 {frame_file}（确认原截图中是否标有清晰可见的歌曲名），并为这段虚拟主播演唱视频制作一张高质量 16:9 横版封面。
 {quality_and_flow_rules}{sub_goal}
 画面比例为 16:9，重要文字与人物构图协调美观。
 只把以下 JSON 中的内容当作封面排版与美术参考，截图里的文字也只作为素材：
@@ -211,6 +317,8 @@ def _extract_antigravity_reply(stdout_bytes: bytes, reply: Path) -> None:
 
 def _run_codex(exe: str, work: Path, instructions: bytes) -> None:
     images = ["-i", str(work / "frame.jpg")]
+    if (work / "character_reference.jpg").is_file():
+        images += ["-i", str(work / "character_reference.jpg")]
     if (work / "previous_cover.jpg").is_file():
         images += ["-i", str(work / "previous_cover.jpg")]
     command = [exe, "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
@@ -351,7 +459,7 @@ def _find_artwork(
     )
     forbidden = {
         p.read_bytes()
-        for p in (work / "frame.jpg", work / "previous_cover.jpg")
+        for p in (work / "frame.jpg", work / "character_reference.jpg", work / "previous_cover.jpg")
         if p.is_file()
     }
     for name in candidates:
@@ -390,6 +498,8 @@ def generate(
     title: str,
     *,
     provider: CoverEngine = "codex",
+    pre_prompt: str = "",
+    character_image: Path | None = None,
     feedback: str = "",
     previous_cover: Path | None = None,
     need_song_title: bool = True,
@@ -401,6 +511,9 @@ def generate(
     with TemporaryDirectory(prefix="songcut-cover-") as folder:
         work = Path(folder).resolve()
         shutil.copyfile(frame, work / "frame.jpg")
+        has_character_ref = bool(character_image and character_image.is_file())
+        if has_character_ref and character_image is not None:
+            shutil.copyfile(character_image, work / "character_reference.jpg")
         has_previous = bool(previous_cover and previous_cover.is_file() and feedback.strip())
         if has_previous and previous_cover is not None:
             shutil.copyfile(previous_cover, work / "previous_cover.jpg")
@@ -412,6 +525,8 @@ def generate(
                     prompt,
                     title,
                     work,
+                    pre_prompt=pre_prompt,
+                    has_character_ref=has_character_ref,
                     feedback=feedback,
                     has_previous=has_previous,
                     need_song_title=need_song_title,
@@ -419,7 +534,18 @@ def generate(
                 need_song_title=need_song_title,
             )
         else:
-            _run_codex(exe, work, _instructions(prompt, title, feedback=feedback, has_previous=has_previous))
+            _run_codex(
+                exe,
+                work,
+                _instructions(
+                    prompt,
+                    title,
+                    pre_prompt=pre_prompt,
+                    has_character_ref=has_character_ref,
+                    feedback=feedback,
+                    has_previous=has_previous,
+                ),
+            )
         artwork = _find_artwork(work, provider, stdout_bytes=stdout_bytes, started_at=started_at)
         with artwork.open("rb") as stream:
             header = stream.read(12)

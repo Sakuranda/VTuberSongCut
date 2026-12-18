@@ -241,6 +241,7 @@ export interface PublishFields {
 }
 export interface PublishDefaults extends PublishFields {
   title_template: string;
+  cover_pre_prompt?: string;
   auto_cover: boolean;
   cover_provider?: CoverProvider;
   auto_identify?: boolean;
@@ -311,6 +312,8 @@ export interface Publishing {
   accounts: { id: string; name: string }[];
   codex: boolean;
   antigravity?: boolean;
+  has_character_image?: boolean;
+  character_image_v?: number;
   settings: PublishDefaults;
   items: Draft[];
 }
@@ -479,6 +482,24 @@ export const api = {
     request<Publishing>("/publishing", { signal }),
   savePublishDefaults: (defaults: PublishDefaults) =>
     put<PublishDefaults>("/publishing/settings", defaults),
+  saveCoverPreset: (cover_pre_prompt: string) =>
+    put<{ cover_pre_prompt: string }>("/publishing/cover-preset", {
+      cover_pre_prompt,
+    }),
+  uploadCharacterImage: (file: File) => {
+    const body = new FormData();
+    body.append("file", file);
+    return request<{ has_character_image: boolean; character_image_v: number }>(
+      "/publishing/character-image",
+      { method: "POST", body },
+    );
+  },
+  deleteCharacterImage: () =>
+    request<{ has_character_image: boolean; character_image_v: number }>(
+      "/publishing/character-image",
+      { method: "DELETE" },
+    ),
+  characterImage: (v = 0) => `/api/publishing/character-image?v=${v}`,
   prepareDraft: (project: Project, clip: string) =>
     post<Draft>(
       `/projects/${encodeURIComponent(project.id)}/clips/${encodeURIComponent(clip)}/prepare`,

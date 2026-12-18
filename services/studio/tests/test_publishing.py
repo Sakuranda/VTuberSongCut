@@ -745,3 +745,28 @@ def test_default_copyright_is_self_made_and_ai_cover_requires_human_approval_wit
         assert d_fresh["subtitle_stale"] is False
         assert d_fresh["cover_review_required"] is False
         assert c.get(endpoint(d_fresh) + "/cover").content == ai_cover_bytes
+
+        # 7. Global cover pre-prompt (cover-preset) persists and forwards into cover.generate!
+        seen_pre = []
+        def capture_pre_prompt(
+            exe, frame, dest, prompt, title, *, provider="codex", pre_prompt="", character_image=None, feedback="", previous_cover=None
+        ):
+            seen_pre.append((provider, pre_prompt, character_image is not None))
+            dest.write_bytes(b"preset-" + frame.read_bytes())
+            return ""
+
+        local.generate.side_effect = capture_pre_prompt
+        preset_res = c.put(
+            "/api/publishing/cover-preset",
+            json={"cover_pre_prompt": "  主人物设定：浅金长发齐刘海，琥珀瞳色二次元少女  "},
+            headers=headers,
+        )
+        assert preset_res.status_code == 200
+        assert preset_res.json()["cover_pre_prompt"] == "主人物设定：浅金长发齐刘海，琥珀瞳色二次元少女"
+        assert c.get("/api/publishing").json()["settings"]["cover_pre_prompt"] == "主人物设定：浅金长发齐刘海，琥珀瞳色二次元少女"
+
+        cov_preset = act(c, d_fresh, "cover", provider="antigravity")
+        assert cov_preset.status_code == 200
+        service.covers.submit(lambda: None).result(timeout=5)
+        wait_draft_review(c, d_fresh["id"])
+        assert seen_pre[-1] == ("antigravity", "主人物设定：浅金长发齐刘海，琥珀瞳色二次元少女", False)

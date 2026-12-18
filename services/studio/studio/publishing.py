@@ -9,7 +9,7 @@ import re
 from tempfile import TemporaryDirectory
 import time
 
-from fastapi import APIRouter
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import Field, StrictBool
 from typing import Literal
@@ -136,11 +136,16 @@ def _sync_clip_song(d: dict, project: Project, old: Clip | None, clip: Clip) -> 
 
 class Defaults(Fields):
     title_template: str = Field(default=TITLE_FORMAT, min_length=1)
+    cover_pre_prompt: str = Field(default="", max_length=8000)
     auto_cover: bool = True
     cover_provider: CoverProvider = "auto"
     auto_identify: bool = False
     include_lyrics: bool = True
     subtitle_defaults: SubtitleDefaults = Field(default_factory=SubtitleDefaults)
+
+
+class CoverPresetUpdate(Record):
+    cover_pre_prompt: str = Field(default="", max_length=8000)
 
 
 class Revision(Record):
@@ -165,6 +170,7 @@ class Publishing:
     def __init__(self, config, store, media, runner):
         self.store, self.media, self.runner = store, media, runner
         self.folder = config.data / "publishing"
+        self.character_image_path = config.data / "cover-character.jpg"
         self.connections = Connections(config.data)
         self.stopping = Event()
         self._retry_wakeup = Event()
@@ -176,6 +182,10 @@ class Publishing:
         for path, func, method in [
             ("/publishing", self.listing, "GET"),
             ("/publishing/settings", self.save_settings, "PUT"),
+            ("/publishing/cover-preset", self.save_cover_preset, "PUT"),
+            ("/publishing/character-image", self.get_character_image, "GET"),
+            ("/publishing/character-image", self.upload_character_image, "POST"),
+            ("/publishing/character-image", self.delete_character_image, "DELETE"),
             ("/publishing/identify-retry", self.retry_identifications, "POST"),
             ("/projects/{ident}/sync", self.sync_project, "POST"),
             ("/projects/{ident}/clips/{clip_id}/prepare", self.prepare, "POST"),
@@ -309,6 +319,9 @@ class Publishing:
         if not body.title_template.strip() or re.search(r"[{}]", PLACEHOLDERS.sub("", body.title_template)):
             raise ValueError("请使用标题模板下方列出的变量")
         provided = set(body.model_fields_set)
+        existing = self.settings()
+        if "cover_pre_prompt" not in provided:
+            body.cover_pre_prompt = existing.cover_pre_prompt
         if "subtitle_defaults" in provided:
             body.subtitle_defaults = self.store.save_subtitle_defaults(body.subtitle_defaults)
         else:
@@ -316,8 +329,53 @@ class Publishing:
         with self.store.connect() as db:
             db.execute("INSERT OR REPLACE INTO publish_defaults VALUES (1,?)", (body.model_dump_json(),))
         return body.model_dump(
-            exclude={"auto_identify", "include_lyrics", "cover_provider", "subtitle_defaults"} - provided
+            exclude={"auto_identify", "include_lyrics", "cover_provider", "subtitle_defaults", "cover_pre_prompt"} - provided
         )
+
+    def save_cover_preset(self, body: CoverPresetUpdate):
+        current = self.settings()
+        current.cover_pre_prompt = body.cover_pre_prompt.strip()
+        with self.store.connect() as db:
+            db.execute("INSERT OR REPLACE INTO publish_defaults VALUES (1,?)", (current.model_dump_json(),))
+        return {"cover_pre_prompt": current.cover_pre_prompt}
+
+    def _character_image_info(self) -> dict[str, object]:
+        if self.character_image_path.is_file():
+            return {
+                "has_character_image": True,
+                "character_image_v": int(self.character_image_path.stat().st_mtime_ns // 1_000_000),
+            }
+        return {"has_character_image": False, "character_image_v": 0}
+
+    def get_character_image(self):
+        if not self.character_image_path.is_file():
+            raise HTTPException(404, "尚未上传主人物参考图")
+        return FileResponse(self.character_image_path, media_type="image/jpeg")
+
+    def upload_character_image(self, file: UploadFile = File(...)):
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
+            raise HTTPException(415, "请上传 PNG、JPG 或 WebP 格式的主人物参考图")
+        max_upload = 15 * 1024 * 1024
+        self.character_image_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with TemporaryDirectory(dir=self.character_image_path.parent) as tmp:
+                raw_path = Path(tmp) / ("upload" + suffix)
+                total = 0
+                with raw_path.open("wb") as out:
+                    while chunk := file.file.read(512 * 1024):
+                        total += len(chunk)
+                        if total > max_upload:
+                            raise HTTPException(413, "主人物参考图不能超过 15 MB")
+                        out.write(chunk)
+                cover.normalize_reference_image(self.media.ffmpeg, raw_path, self.character_image_path)
+        finally:
+            file.file.close()
+        return self._character_image_info()
+
+    def delete_character_image(self):
+        self.character_image_path.unlink(missing_ok=True)
+        return self._character_image_info()
 
     @staticmethod
     def _read(db, ident, revision=None):
@@ -382,6 +440,7 @@ class Publishing:
         return {
             "antigravity": False,
             **conn_status,
+            **self._character_image_info(),
             "settings": self.settings(),
             "items": items,
             "song_available": available,
@@ -437,6 +496,7 @@ class Publishing:
                 d = defaults.model_dump(
                     exclude={
                         "title_template",
+                        "cover_pre_prompt",
                         "auto_cover",
                         "cover_provider",
                         "auto_identify",
@@ -875,6 +935,9 @@ class Publishing:
     ):
         chain = providers or ["codex"]
         last_label = _COVER_LABELS.get(chain[-1], "AI")
+        current_defaults = self.settings()
+        pre_prompt = current_defaults.cover_pre_prompt.strip()
+        char_source = self.character_image_path if self.character_image_path.is_file() else None
         prev_cover = self._cover(d) if (feedback and d.get("_ai_cover") and self._cover(d).is_file()) else None
         clip_for_ocr = Clip.model_validate(d["_clip"])
         need_ocr = bool(
@@ -888,11 +951,19 @@ class Publishing:
                 with TemporaryDirectory() as tmp:
                     frame = Path(tmp) / "frame.jpg"
                     self._snapshot(d, frame)
+                    char_copy = None
+                    if char_source is not None and char_source.is_file():
+                        char_copy = Path(tmp) / "char.jpg"
+                        char_copy.write_bytes(char_source.read_bytes())
                     prev_copy = None
                     if prev_cover is not None and prev_cover.is_file():
                         prev_copy = Path(tmp) / "prev.jpg"
                         Path(prev_copy).write_bytes(prev_cover.read_bytes())
                     extra_kw: dict[str, object] = {}
+                    if pre_prompt:
+                        extra_kw["pre_prompt"] = pre_prompt
+                    if char_copy is not None:
+                        extra_kw["character_image"] = char_copy
                     if feedback:
                         extra_kw["feedback"] = feedback
                     if prev_copy is not None:

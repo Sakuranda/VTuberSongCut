@@ -345,6 +345,7 @@ function App() {
             <PublishSettings
               data={recordings.publishing}
               onClose={closePublish}
+              refresh={recordings.refresh}
             />
           ) : (
             <DraftReview
