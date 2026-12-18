@@ -15,6 +15,8 @@ import { api, downloadLink } from "./api";
 import type {
   CoverProvider,
   Draft,
+  PresetImageItem,
+  PresetImagesInfo,
   Project,
   PublishFields,
   Publishing,
@@ -184,34 +186,75 @@ function CommonFields({
 }
 
 const PRE_PROMPT_PLACEHOLDER =
-  "【主人物外观设定】封面主角固定为虚拟主播 ii7：浅金色长直发、齐刘海、暖琥珀色眼眸、温柔甜美的日系二次元少女形象（即使直播截图未出现人物或仅是歌词/背景画面，也必须将该角色作为封面核心主角绘制）。\n" +
-  "【全局画风与排版预设】高清日系二次元插画质感，16:9 横版演唱舞台光影氛围，人物放在画面中央或中偏左，中文歌名字体醒目干净，不添加多余英文乱码或水印。";
+  "【主人物外观设定】封面主角固定为虚拟主播 ii7（外貌请严格结合下方【预设图 1】立绘）：浅金色长直发、齐刘海、暖琥珀色眼眸、温柔甜美的日系二次元少女形象。即使直播截图未出现人物或仅是歌词/黑屏画面，也必须将该角色作为封面核心主角绘制。\n" +
+  "【全局画风与排版预设】高清日系二次元插画质感（可结合【预设图 2】的配色与构图风格），16:9 横版演唱舞台光影氛围，中文歌名字体醒目干净，不添加多余英文乱码或水印。";
 
 function CoverCharacterPresetFields({
   prePrompt,
   onPrePromptChange,
-  hasImage,
-  imageVersion,
+  images,
   disabled,
-  onImageChanged,
+  onImagesChanged,
   onError,
 }: {
   prePrompt: string;
   onPrePromptChange: (value: string) => void;
-  hasImage: boolean;
-  imageVersion: number;
+  images: PresetImageItem[];
   disabled: boolean;
-  onImageChanged: (info: {
-    has_character_image: boolean;
-    character_image_v: number;
-  }) => void;
+  onImagesChanged: (info: PresetImagesInfo) => void;
   onError: (msg: string) => void;
 }) {
   const [imgBusy, setImgBusy] = useState(false);
+  const [labels, setLabels] = useState<Record<string, string>>({});
+
+  async function addFiles(fileList: File[]) {
+    const valid = fileList.filter(
+      (f) => /\.(png|jpe?g|webp)$/i.test(f.name) || f.type.startsWith("image/"),
+    );
+    if (!valid.length || disabled || imgBusy) return;
+    setImgBusy(true);
+    onError("");
+    try {
+      let latest: PresetImagesInfo | null = null;
+      for (const rawFile of valid.slice(0, Math.max(0, 6 - images.length))) {
+        const ext =
+          /\.(png|jpe?g|webp)$/i.exec(rawFile.name)?.[0] ||
+          (rawFile.type === "image/webp"
+            ? ".webp"
+            : rawFile.type === "image/jpeg"
+              ? ".jpg"
+              : ".png");
+        const named = /\.(png|jpe?g|webp)$/i.test(rawFile.name)
+          ? rawFile
+          : new File([rawFile], `pasted-preset${ext}`, { type: rawFile.type });
+        latest = await api.uploadPresetImage(named);
+      }
+      if (latest) onImagesChanged(latest);
+    } catch (err) {
+      onError(errorText(err));
+    } finally {
+      setImgBusy(false);
+    }
+  }
+
   return (
-    <div className="cover-preset-box">
+    <div
+      className="cover-preset-box"
+      onPaste={(e) => {
+        const pastedFiles = Array.from(e.clipboardData?.items ?? [])
+          .filter(
+            (item) => item.kind === "file" && item.type.startsWith("image/"),
+          )
+          .map((item) => item.getAsFile())
+          .filter((f): f is File => f !== null);
+        if (pastedFiles.length > 0) {
+          e.preventDefault();
+          void addFiles(pastedFiles);
+        }
+      }}
+    >
       <label className="field">
-        第一轮对话前置预提示词（主人物长相描述 & 封面生成全局预设）
+        第一轮对话前置预提示词（主人物长相描述 & 封面生成全局预设，支持在此直接粘贴图片）
         <textarea
           rows={6}
           value={prePrompt}
@@ -220,81 +263,110 @@ function CoverCharacterPresetFields({
           onChange={(e) => onPrePromptChange(e.target.value)}
         />
         <small>
-          每次调用 Antigravity 或 Codex 生图时，这段设定会固定放在第一轮对话的最开头并完整透传。哪怕当前切片截图里没有出现主播本人，模型也会按这里设定的主人物外貌与预设风格绘制封面主角。
+          每次调用 Antigravity 或 Codex 生图时，这段文字与下方预设参考图会一起固定放在第一轮对话最开头。可在文字中直接按编号写「参考【预设图 1】的主人物立绘」「参考【预设图 2】的服装/封面版式」。
         </small>
       </label>
-      <div className="character-ref-bar">
-        {hasImage ? (
-          <a
-            href={api.characterImage(imageVersion)}
-            target="_blank"
-            rel="noreferrer"
-            className="character-ref-thumb"
+      <div className="preset-gallery-box">
+        <div className="section-head">
+          <strong>
+            预设参考图（已添加 {images.length}/6 张 · 支持多选上传或 Ctrl+V / ⌘+V 粘贴截图）
+          </strong>
+          <label
+            className="file-btn"
+            aria-disabled={disabled || imgBusy || images.length >= 6}
           >
-            <img
-              alt="主人物设定参考图"
-              src={api.characterImage(imageVersion)}
+            <ImagePlus size={14} />
+            {imgBusy
+              ? "上传处理中…"
+              : images.length >= 6
+                ? "已达 6 张上限"
+                : "添加参考图（立绘 / 服装 / 风格图）"}
+            <input
+              type="file"
+              accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+              multiple
+              hidden
+              disabled={disabled || imgBusy || images.length >= 6}
+              onChange={(e) => {
+                const chosen = Array.from(e.target.files ?? []);
+                e.target.value = "";
+                void addFiles(chosen);
+              }}
             />
-          </a>
-        ) : (
-          <div className="character-ref-empty">未上传立绘参考</div>
-        )}
-        <div className="character-ref-meta">
-          <strong>主人物形象参考图（选填，立绘 / 设定图）</strong>
-          <small>
-            上传一张清晰的主播立绘或人设图后，每次生图会连同预提示词一起附给模型，直播截图黑屏或无人物时也能稳定还原同一张脸与发型服饰。
-          </small>
-          <div className="nas-actions">
-            <label className="file-btn">
-              <ImagePlus size={14} />
-              {imgBusy
-                ? "处理中…"
-                : hasImage
-                  ? "更换主人物参考图"
-                  : "上传主人物参考图"}
-              <input
-                type="file"
-                accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
-                hidden
-                disabled={disabled || imgBusy}
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = "";
-                  if (!file) return;
-                  setImgBusy(true);
-                  onError("");
-                  try {
-                    onImageChanged(await api.uploadCharacterImage(file));
-                  } catch (err) {
-                    onError(errorText(err));
-                  } finally {
-                    setImgBusy(false);
-                  }
-                }}
-              />
-            </label>
-            {hasImage && (
-              <button
-                type="button"
-                disabled={disabled || imgBusy}
-                onClick={async () => {
-                  setImgBusy(true);
-                  onError("");
-                  try {
-                    onImageChanged(await api.deleteCharacterImage());
-                  } catch (err) {
-                    onError(errorText(err));
-                  } finally {
-                    setImgBusy(false);
-                  }
-                }}
-              >
-                <Trash2 size={14} />
-                移除参考图
-              </button>
-            )}
-          </div>
+          </label>
         </div>
+        {images.length === 0 ? (
+          <p className="hint" style={{ margin: 0 }}>
+            可上传多张图片，例如：预设图 1 放主播正面立绘、预设图 2 放头部特写或常服/歌衣、预设图 3 放理想的封面排版样图。直播切片黑屏或无人物时也能稳定绘出主角。
+          </p>
+        ) : (
+          <div className="preset-image-grid">
+            {images.map((item, idx) => {
+              const currentLabel = labels[item.id] ?? item.label;
+              return (
+                <div key={item.id} className="preset-image-card">
+                  <div className="preset-image-head">
+                    <span>预设图 {idx + 1}</span>
+                    <button
+                      type="button"
+                      className="text-action"
+                      disabled={disabled || imgBusy}
+                      title="删除此参考图"
+                      onClick={async () => {
+                        setImgBusy(true);
+                        onError("");
+                        try {
+                          onImagesChanged(await api.deletePresetImage(item.id));
+                        } catch (err) {
+                          onError(errorText(err));
+                        } finally {
+                          setImgBusy(false);
+                        }
+                      }}
+                    >
+                      <Trash2 size={13} />
+                      删除
+                    </button>
+                  </div>
+                  <a
+                    href={api.presetImage(item.id, item.v)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="preset-image-thumb"
+                  >
+                    <img
+                      alt={`预设图 ${idx + 1}`}
+                      src={api.presetImage(item.id, item.v)}
+                    />
+                  </a>
+                  <input
+                    aria-label={`预设图 ${idx + 1} 用途备注`}
+                    value={currentLabel}
+                    disabled={disabled || imgBusy}
+                    placeholder="用途说明（如：主人物立绘）"
+                    onChange={(e) =>
+                      setLabels((prev) => ({
+                        ...prev,
+                        [item.id]: e.target.value,
+                      }))
+                    }
+                    onBlur={async () => {
+                      const trimmed = (labels[item.id] ?? item.label).trim();
+                      if (trimmed === item.label) return;
+                      try {
+                        onImagesChanged(
+                          await api.updatePresetImageLabel(item.id, trimmed),
+                        );
+                      } catch (err) {
+                        onError(errorText(err));
+                      }
+                    }}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -330,10 +402,9 @@ export function PublishSettings({
   const [coverPrePrompt, setCoverPrePrompt] = useState(
     settings.cover_pre_prompt ?? "",
   );
-  const [charImg, setCharImg] = useState({
-    has_character_image: Boolean(data.has_character_image),
-    character_image_v: data.character_image_v ?? 0,
-  });
+  const [presetImgs, setPresetImgs] = useState<PresetImageItem[]>(
+    data.preset_images ?? [],
+  );
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleDefaults>(() => ({
     ...DEFAULT_SUBTITLE_STYLE,
     ...(settings.subtitle_defaults ?? {}),
@@ -448,17 +519,17 @@ export function PublishSettings({
                 </strong>
                 <span
                   data-song={
-                    coverPrePrompt.trim() || charImg.has_character_image
+                    coverPrePrompt.trim() || presetImgs.length > 0
                       ? "matched"
                       : "pending"
                   }
                 >
-                  {coverPrePrompt.trim() && charImg.has_character_image
-                    ? "已配预提示词 + 主人物参考图"
+                  {coverPrePrompt.trim() && presetImgs.length > 0
+                    ? `已配预提示词 + ${presetImgs.length} 张参考图`
                     : coverPrePrompt.trim()
                       ? "已配前置预提示词"
-                      : charImg.has_character_image
-                        ? "已配主人物参考图"
+                      : presetImgs.length > 0
+                        ? `已配 ${presetImgs.length} 张参考图`
                         : "待填写主人物设定"}
                 </span>
               </summary>
@@ -468,11 +539,10 @@ export function PublishSettings({
                   setCoverPrePrompt(next);
                   setDirty(true);
                 }}
-                hasImage={charImg.has_character_image}
-                imageVersion={charImg.character_image_v}
+                images={presetImgs}
                 disabled={!!busy}
-                onImageChanged={(info) => {
-                  setCharImg(info);
+                onImagesChanged={(info) => {
+                  setPresetImgs(info.preset_images);
                   refresh?.();
                 }}
                 onError={setError}
@@ -570,21 +640,17 @@ export function DraftReview({
   const [prePromptDirty, setPrePromptDirty] = useState(false);
   const [savingPrePrompt, setSavingPrePrompt] = useState(false);
   const [prePromptNotice, setPrePromptNotice] = useState("");
-  const [charImg, setCharImg] = useState({
-    has_character_image: Boolean(data.has_character_image),
-    character_image_v: data.character_image_v ?? 0,
-  });
+  const [presetImgs, setPresetImgs] = useState<PresetImageItem[]>(
+    data.preset_images ?? [],
+  );
   useEffect(() => {
     if (!prePromptDirty) {
       setPrePromptDraft(data.settings.cover_pre_prompt ?? "");
     }
   }, [data.settings.cover_pre_prompt, prePromptDirty]);
   useEffect(() => {
-    setCharImg({
-      has_character_image: Boolean(data.has_character_image),
-      character_image_v: data.character_image_v ?? 0,
-    });
-  }, [data.has_character_image, data.character_image_v]);
+    setPresetImgs(data.preset_images ?? []);
+  }, [data.preset_images]);
   const { dirty, setDirty, busy, setBusy, error, setError, close } = useChanges(
     onClose,
     !!songEdits,
@@ -850,7 +916,7 @@ export function DraftReview({
                   className="song-editor subtitle-review"
                   open={
                     !data.settings.cover_pre_prompt?.trim() &&
-                    !charImg.has_character_image
+                    presetImgs.length === 0
                   }
                 >
                   <summary className="section-head">
@@ -862,16 +928,18 @@ export function DraftReview({
                       data-song={
                         prePromptDirty
                           ? "uncertain"
-                          : prePromptDraft.trim() || charImg.has_character_image
+                          : prePromptDraft.trim() || presetImgs.length > 0
                             ? "matched"
                             : "pending"
                       }
                     >
                       {prePromptDirty
-                        ? "未保存"
-                        : prePromptDraft.trim() || charImg.has_character_image
-                          ? "已生效"
-                          : "点此配置主人物"}
+                        ? "文字待保存"
+                        : prePromptDraft.trim() && presetImgs.length > 0
+                          ? `已生效（含 ${presetImgs.length} 张图）`
+                          : prePromptDraft.trim() || presetImgs.length > 0
+                            ? "已生效"
+                            : "点此配置主人物与图片"}
                     </span>
                   </summary>
                   <CoverCharacterPresetFields
@@ -881,11 +949,10 @@ export function DraftReview({
                       setPrePromptDirty(true);
                       setPrePromptNotice("");
                     }}
-                    hasImage={charImg.has_character_image}
-                    imageVersion={charImg.character_image_v}
+                    images={presetImgs}
                     disabled={readOnly || savingPrePrompt}
-                    onImageChanged={(info) => {
-                      setCharImg(info);
+                    onImagesChanged={(info) => {
+                      setPresetImgs(info.preset_images);
                       refresh();
                     }}
                     onError={setError}

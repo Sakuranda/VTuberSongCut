@@ -94,22 +94,31 @@ def normalize_reference_image(ffmpeg: str, source: Path, dest: Path) -> None:
     raise RuntimeError("无法读取该图片，请上传清晰的 PNG、JPG 或 WebP 主人物参考图。")
 
 
-def _pre_prompt_header(pre_prompt: str, *, has_character_ref: bool, char_path: Path | None = None) -> str:
+def _pre_prompt_header(
+    pre_prompt: str,
+    *,
+    preset_refs: list[tuple[Path, str]] | None = None,
+) -> str:
     cleaned = pre_prompt.strip()
-    if not cleaned and not has_character_ref:
+    refs = preset_refs or []
+    if not cleaned and not refs:
         return ""
     lines = ["【最高优先级：第一轮前置设定（主人物外观与封面生成全局预设）】"]
     if cleaned:
         lines.append(cleaned)
-    if has_character_ref:
-        ref_label = f"主人物设定参考图 {char_path}" if char_path is not None else "随附的主人物设定参考图"
+    if refs:
+        lines.append("已提供的全局预设参考图（可在前置预提示词中按编号对应参考）：")
+        for idx, (ref_path, label) in enumerate(refs, 1):
+            tag = f"（{label}）" if label.strip() else ""
+            loc = f"：{ref_path}" if str(ref_path) else ""
+            lines.append(f"  - 预设图 {idx}{tag}{loc}")
         lines.append(
-            f"主人物参考图说明：已提供{ref_label}，请严格依据该参考图与上述前置设定还原主人物的发型、发色、瞳色、五官与服饰气质。"
+            "预设参考图使用要求：请严格结合上述预设参考图与文字设定还原主人物的发型、发色、瞳色、五官、服饰细节及预设美术风格。"
         )
     lines.append(
         "主人物出镜原则：直播截图中不一定会出现该主人物（可能仅是歌词画面、纯背景、游戏界面或小窗）。"
         "无论直播截图中是否出现人物，最终生成的封面都必须以上述主人物作为画面核心主角；"
-        "若直播截图中未出现主播或形象不完整，请完全依据本前置设定（及主人物参考图）绘制主人物在歌曲氛围中演唱的画面，切勿漏画主角或编造陌生角色。"
+        "若直播截图中未出现主播或形象不完整，请完全依据本前置设定（及预设参考图）绘制主人物在歌曲氛围中演唱的画面，切勿漏画主角或编造陌生角色。"
     )
     return "\n".join(lines) + "\n\n"
 
@@ -119,7 +128,7 @@ def _instructions(
     title: str,
     *,
     pre_prompt: str = "",
-    has_character_ref: bool = False,
+    preset_labels: list[str] | None = None,
     feedback: str = "",
     has_previous: bool = False,
 ) -> bytes:
@@ -127,18 +136,23 @@ def _instructions(
     if feedback.strip():
         payload["本次修改意见"] = feedback.strip()
     metadata = json.dumps(payload, ensure_ascii=False)
-    header = _pre_prompt_header(pre_prompt, has_character_ref=has_character_ref)
-    if has_character_ref and feedback.strip() and has_previous:
-        image_order = "随附图片依次为：第 1 张是直播截图，第 2 张是主人物设定参考图，第 3 张是上一版封面草稿。"
-    elif has_character_ref:
-        image_order = "随附图片依次为：第 1 张是直播截图，第 2 张是主人物设定参考图。"
-    elif feedback.strip() and has_previous:
-        image_order = "随附图片依次为：第 1 张是直播截图，第 2 张是上一版封面草稿。"
-    else:
-        image_order = "随附图片为本次直播截图。"
+    labels = preset_labels or []
+    header = _pre_prompt_header(
+        pre_prompt,
+        preset_refs=[(Path(""), lbl) for lbl in labels],
+    )
+    order_parts = ["第 1 张是本次直播截图"]
+    next_idx = 2
+    for i, lbl in enumerate(labels, 1):
+        tag = f"（{lbl}）" if lbl.strip() else ""
+        order_parts.append(f"第 {next_idx} 张是预设图 {i}{tag}")
+        next_idx += 1
+    if feedback.strip() and has_previous:
+        order_parts.append(f"第 {next_idx} 张是上一版封面草稿")
+    image_order = "随附图片依次为：" + "，".join(order_parts) + "。"
 
-    if pre_prompt.strip() or has_character_ref:
-        character_rule = "使用内置 imagegen 工具生成图片，主人物形象严格遵循最上方【第一轮前置设定】（及主人物参考图），直播截图仅作当场氛围、配色或同角色服饰参考。"
+    if pre_prompt.strip() or labels:
+        character_rule = "使用内置 imagegen 工具生成图片，主人物形象与全局风格严格遵循最上方【第一轮前置设定】（及预设参考图），直播截图仅作当场氛围、配色或同角色服饰参考。"
     else:
         character_rule = "使用内置 imagegen 工具生成图片，保持截图中主播的造型、发色与服装特征。"
 
@@ -166,7 +180,7 @@ def _antigravity_instructions(
     work: Path,
     *,
     pre_prompt: str = "",
-    has_character_ref: bool = False,
+    preset_refs: list[tuple[Path, str]] | None = None,
     feedback: str = "",
     has_previous: bool = False,
     need_song_title: bool = True,
@@ -176,27 +190,21 @@ def _antigravity_instructions(
         payload["本次修改意见"] = feedback.strip()
     metadata = json.dumps(payload, ensure_ascii=False)
     frame_file = work / "frame.jpg"
-    char_file = work / "character_reference.jpg"
     prev_file = work / "previous_cover.jpg"
     target_jpg = work / "cover.jpg"
+    p_refs = preset_refs or []
 
-    header = _pre_prompt_header(
-        pre_prompt,
-        has_character_ref=has_character_ref,
-        char_path=char_file if has_character_ref else None,
-    )
-    ref_list: list[str] = []
-    if has_character_ref:
-        ref_list.append(str(char_file))
+    header = _pre_prompt_header(pre_prompt, preset_refs=p_refs)
+    ref_list: list[str] = [str(p) for p, _ in p_refs]
     ref_list.append(str(frame_file))
     if feedback.strip() and has_previous:
         ref_list.append(str(prev_file))
     refs = "[" + ", ".join(ref_list) + "]"
 
-    has_preset = bool(pre_prompt.strip() or has_character_ref)
+    has_preset = bool(pre_prompt.strip() or p_refs)
     char_desc = (
-        f"最上方【第一轮前置设定】中的主人物设定"
-        + (f"（及主人物参考图 {char_file}）" if has_character_ref else "")
+        "最上方【第一轮前置设定】中的主人物设定"
+        + (f"（及 {len(p_refs)} 张预设参考图）" if p_refs else "")
         if has_preset
         else f"参考截图 {frame_file} 中主播的造型、发色与服装特征"
     )
@@ -315,10 +323,11 @@ def _extract_antigravity_reply(stdout_bytes: bytes, reply: Path) -> None:
                     return
 
 
-def _run_codex(exe: str, work: Path, instructions: bytes) -> None:
+def _run_codex(exe: str, work: Path, instructions: bytes, preset_files: list[Path] | None = None) -> None:
     images = ["-i", str(work / "frame.jpg")]
-    if (work / "character_reference.jpg").is_file():
-        images += ["-i", str(work / "character_reference.jpg")]
+    for pf in preset_files or []:
+        if pf.is_file():
+            images += ["-i", str(pf)]
     if (work / "previous_cover.jpg").is_file():
         images += ["-i", str(work / "previous_cover.jpg")]
     command = [exe, "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "workspace-write",
@@ -459,7 +468,12 @@ def _find_artwork(
     )
     forbidden = {
         p.read_bytes()
-        for p in (work / "frame.jpg", work / "character_reference.jpg", work / "previous_cover.jpg")
+        for p in (
+            work / "frame.jpg",
+            work / "character_reference.jpg",
+            work / "previous_cover.jpg",
+            *work.glob("preset_reference_*.jpg"),
+        )
         if p.is_file()
     }
     for name in candidates:
@@ -500,6 +514,7 @@ def generate(
     provider: CoverEngine = "codex",
     pre_prompt: str = "",
     character_image: Path | None = None,
+    preset_images: list[tuple[Path, str]] | None = None,
     feedback: str = "",
     previous_cover: Path | None = None,
     need_song_title: bool = True,
@@ -511,9 +526,19 @@ def generate(
     with TemporaryDirectory(prefix="songcut-cover-") as folder:
         work = Path(folder).resolve()
         shutil.copyfile(frame, work / "frame.jpg")
-        has_character_ref = bool(character_image and character_image.is_file())
-        if has_character_ref and character_image is not None:
-            shutil.copyfile(character_image, work / "character_reference.jpg")
+        staged_presets: list[tuple[Path, str]] = []
+        raw_presets: list[tuple[Path, str]] = list(preset_images or [])
+        if not raw_presets and character_image is not None and character_image.is_file():
+            raw_presets.append((character_image, "主人物设定参考图"))
+        for idx, (src_path, lbl) in enumerate(raw_presets[:6], 1):
+            if src_path and src_path.is_file():
+                target_ref = (
+                    work / "character_reference.jpg"
+                    if len(raw_presets) == 1 and idx == 1 and lbl == "主人物设定参考图"
+                    else work / f"preset_reference_{idx}.jpg"
+                )
+                shutil.copyfile(src_path, target_ref)
+                staged_presets.append((target_ref, lbl))
         has_previous = bool(previous_cover and previous_cover.is_file() and feedback.strip())
         if has_previous and previous_cover is not None:
             shutil.copyfile(previous_cover, work / "previous_cover.jpg")
@@ -526,7 +551,7 @@ def generate(
                     title,
                     work,
                     pre_prompt=pre_prompt,
-                    has_character_ref=has_character_ref,
+                    preset_refs=staged_presets,
                     feedback=feedback,
                     has_previous=has_previous,
                     need_song_title=need_song_title,
@@ -541,10 +566,11 @@ def generate(
                     prompt,
                     title,
                     pre_prompt=pre_prompt,
-                    has_character_ref=has_character_ref,
+                    preset_labels=[lbl for _, lbl in staged_presets],
                     feedback=feedback,
                     has_previous=has_previous,
                 ),
+                preset_files=[p for p, _ in staged_presets],
             )
         artwork = _find_artwork(work, provider, stdout_bytes=stdout_bytes, started_at=started_at)
         with artwork.open("rb") as stream:

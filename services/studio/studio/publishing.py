@@ -9,7 +9,7 @@ import re
 from tempfile import TemporaryDirectory
 import time
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import Field, StrictBool
 from typing import Literal
@@ -148,6 +148,10 @@ class CoverPresetUpdate(Record):
     cover_pre_prompt: str = Field(default="", max_length=8000)
 
 
+class PresetImageLabel(Record):
+    label: str = Field(default="", max_length=80)
+
+
 class Revision(Record):
     revision: int
 
@@ -171,6 +175,8 @@ class Publishing:
         self.store, self.media, self.runner = store, media, runner
         self.folder = config.data / "publishing"
         self.character_image_path = config.data / "cover-character.jpg"
+        self.preset_images_dir = config.data / "cover-presets"
+        self._preset_lock = Lock()
         self.connections = Connections(config.data)
         self.stopping = Event()
         self._retry_wakeup = Event()
@@ -183,6 +189,10 @@ class Publishing:
             ("/publishing", self.listing, "GET"),
             ("/publishing/settings", self.save_settings, "PUT"),
             ("/publishing/cover-preset", self.save_cover_preset, "PUT"),
+            ("/publishing/preset-images", self.upload_preset_image, "POST"),
+            ("/publishing/preset-images/{img_id}", self.get_preset_image, "GET"),
+            ("/publishing/preset-images/{img_id}", self.update_preset_image, "PUT"),
+            ("/publishing/preset-images/{img_id}", self.delete_preset_image, "DELETE"),
             ("/publishing/character-image", self.get_character_image, "GET"),
             ("/publishing/character-image", self.upload_character_image, "POST"),
             ("/publishing/character-image", self.delete_character_image, "DELETE"),
@@ -339,43 +349,143 @@ class Publishing:
             db.execute("INSERT OR REPLACE INTO publish_defaults VALUES (1,?)", (current.model_dump_json(),))
         return {"cover_pre_prompt": current.cover_pre_prompt}
 
+    def _load_preset_manifest(self) -> list[dict[str, object]]:
+        manifest = self.preset_images_dir / "manifest.json"
+        items: list[dict[str, object]] = []
+        if manifest.is_file():
+            try:
+                raw = json.loads(manifest.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    for row in raw:
+                        if isinstance(row, dict) and isinstance(row.get("id"), str) and re.fullmatch(r"[0-9a-f]{12,32}", row["id"]):
+                            img_path = self.preset_images_dir / f"{row['id']}.jpg"
+                            if img_path.is_file():
+                                items.append({
+                                    "id": row["id"],
+                                    "label": str(row.get("label") or "").strip()[:80],
+                                    "v": int(img_path.stat().st_mtime_ns // 1_000_000),
+                                })
+            except (OSError, ValueError):
+                items = []
+        elif self.character_image_path.is_file():
+            self.preset_images_dir.mkdir(parents=True, exist_ok=True)
+            migrated_id = uid()[:16]
+            dest = self.preset_images_dir / f"{migrated_id}.jpg"
+            dest.write_bytes(self.character_image_path.read_bytes())
+            items = [{
+                "id": migrated_id,
+                "label": "主人物设定参考图",
+                "v": int(dest.stat().st_mtime_ns // 1_000_000),
+            }]
+            manifest.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        return items[:6]
+
+    def _save_preset_manifest(self, items: list[dict[str, object]]) -> None:
+        self.preset_images_dir.mkdir(parents=True, exist_ok=True)
+        manifest = self.preset_images_dir / "manifest.json"
+        clean = [{"id": str(i["id"]), "label": str(i.get("label") or "").strip()[:80]} for i in items[:6]]
+        manifest.write_text(json.dumps(clean, ensure_ascii=False), encoding="utf-8")
+
     def _character_image_info(self) -> dict[str, object]:
+        items = self._load_preset_manifest()
+        if items:
+            return {
+                "preset_images": items,
+                "has_character_image": True,
+                "character_image_v": int(items[0]["v"]),
+            }
         if self.character_image_path.is_file():
             return {
+                "preset_images": [],
                 "has_character_image": True,
                 "character_image_v": int(self.character_image_path.stat().st_mtime_ns // 1_000_000),
             }
-        return {"has_character_image": False, "character_image_v": 0}
+        return {"preset_images": [], "has_character_image": False, "character_image_v": 0}
+
+    def _validate_preset_id(self, img_id: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{12,32}", img_id):
+            raise HTTPException(404, "未找到该预设参考图")
+        path = self.preset_images_dir / f"{img_id}.jpg"
+        if not path.is_file():
+            raise HTTPException(404, "未找到该预设参考图")
+        return path
+
+    def get_preset_image(self, img_id: str):
+        return FileResponse(self._validate_preset_id(img_id), media_type="image/jpeg")
+
+    def upload_preset_image(self, file: UploadFile = File(...), label: str = Form("")):
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
+            raise HTTPException(415, "请上传 PNG、JPG 或 WebP 格式的预设参考图")
+        max_upload = 15 * 1024 * 1024
+        with self._preset_lock:
+            current = self._load_preset_manifest()
+            if len(current) >= 6:
+                file.file.close()
+                raise ValueError("最多可添加 6 张全局预设参考图，请先删除旧图后再添加")
+            self.preset_images_dir.mkdir(parents=True, exist_ok=True)
+            img_id = uid()[:16]
+            dest = self.preset_images_dir / f"{img_id}.jpg"
+            try:
+                with TemporaryDirectory(dir=self.preset_images_dir) as tmp:
+                    raw_path = Path(tmp) / ("upload" + suffix)
+                    total = 0
+                    with raw_path.open("wb") as out:
+                        while chunk := file.file.read(512 * 1024):
+                            total += len(chunk)
+                            if total > max_upload:
+                                raise HTTPException(413, "单张参考图不能超过 15 MB")
+                            out.write(chunk)
+                    cover.normalize_reference_image(self.media.ffmpeg, raw_path, dest)
+            finally:
+                file.file.close()
+            default_label = label.strip()[:80] or ("主人物立绘" if not current else f"参考图 {len(current) + 1}")
+            current.append({"id": img_id, "label": default_label})
+            self._save_preset_manifest(current)
+            return self._character_image_info()
+
+    def update_preset_image(self, img_id: str, body: PresetImageLabel):
+        with self._preset_lock:
+            self._validate_preset_id(img_id)
+            current = self._load_preset_manifest()
+            for item in current:
+                if item["id"] == img_id:
+                    item["label"] = body.label.strip()[:80]
+                    break
+            else:
+                raise HTTPException(404, "未找到该预设参考图")
+            self._save_preset_manifest(current)
+            return self._character_image_info()
+
+    def delete_preset_image(self, img_id: str):
+        with self._preset_lock:
+            path = self.preset_images_dir / f"{img_id}.jpg"
+            if re.fullmatch(r"[0-9a-f]{12,32}", img_id):
+                path.unlink(missing_ok=True)
+            current = [i for i in self._load_preset_manifest() if i["id"] != img_id]
+            self._save_preset_manifest(current)
+            if not current:
+                self.character_image_path.unlink(missing_ok=True)
+            return self._character_image_info()
 
     def get_character_image(self):
+        items = self._load_preset_manifest()
+        if items:
+            return FileResponse(self.preset_images_dir / f"{items[0]['id']}.jpg", media_type="image/jpeg")
         if not self.character_image_path.is_file():
             raise HTTPException(404, "尚未上传主人物参考图")
         return FileResponse(self.character_image_path, media_type="image/jpeg")
 
     def upload_character_image(self, file: UploadFile = File(...)):
-        suffix = Path(file.filename or "").suffix.lower()
-        if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
-            raise HTTPException(415, "请上传 PNG、JPG 或 WebP 格式的主人物参考图")
-        max_upload = 15 * 1024 * 1024
-        self.character_image_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with TemporaryDirectory(dir=self.character_image_path.parent) as tmp:
-                raw_path = Path(tmp) / ("upload" + suffix)
-                total = 0
-                with raw_path.open("wb") as out:
-                    while chunk := file.file.read(512 * 1024):
-                        total += len(chunk)
-                        if total > max_upload:
-                            raise HTTPException(413, "主人物参考图不能超过 15 MB")
-                        out.write(chunk)
-                cover.normalize_reference_image(self.media.ffmpeg, raw_path, self.character_image_path)
-        finally:
-            file.file.close()
-        return self._character_image_info()
+        return self.upload_preset_image(file=file, label="主人物设定参考图")
 
     def delete_character_image(self):
-        self.character_image_path.unlink(missing_ok=True)
-        return self._character_image_info()
+        with self._preset_lock:
+            for item in self._load_preset_manifest():
+                (self.preset_images_dir / f"{item['id']}.jpg").unlink(missing_ok=True)
+            (self.preset_images_dir / "manifest.json").unlink(missing_ok=True)
+            self.character_image_path.unlink(missing_ok=True)
+            return self._character_image_info()
 
     @staticmethod
     def _read(db, ident, revision=None):
@@ -937,7 +1047,12 @@ class Publishing:
         last_label = _COVER_LABELS.get(chain[-1], "AI")
         current_defaults = self.settings()
         pre_prompt = current_defaults.cover_pre_prompt.strip()
-        char_source = self.character_image_path if self.character_image_path.is_file() else None
+        preset_manifest = self._load_preset_manifest()
+        char_source = (
+            self.character_image_path
+            if (not preset_manifest and self.character_image_path.is_file())
+            else None
+        )
         prev_cover = self._cover(d) if (feedback and d.get("_ai_cover") and self._cover(d).is_file()) else None
         clip_for_ocr = Clip.model_validate(d["_clip"])
         need_ocr = bool(
@@ -951,6 +1066,13 @@ class Publishing:
                 with TemporaryDirectory() as tmp:
                     frame = Path(tmp) / "frame.jpg"
                     self._snapshot(d, frame)
+                    staged_presets: list[tuple[Path, str]] = []
+                    for p_idx, item in enumerate(preset_manifest, 1):
+                        src_img = self.preset_images_dir / f"{item['id']}.jpg"
+                        if src_img.is_file():
+                            p_copy = Path(tmp) / f"preset_{p_idx}.jpg"
+                            p_copy.write_bytes(src_img.read_bytes())
+                            staged_presets.append((p_copy, str(item.get("label") or "")))
                     char_copy = None
                     if char_source is not None and char_source.is_file():
                         char_copy = Path(tmp) / "char.jpg"
@@ -962,7 +1084,9 @@ class Publishing:
                     extra_kw: dict[str, object] = {}
                     if pre_prompt:
                         extra_kw["pre_prompt"] = pre_prompt
-                    if char_copy is not None:
+                    if staged_presets:
+                        extra_kw["preset_images"] = staged_presets
+                    elif char_copy is not None:
                         extra_kw["character_image"] = char_copy
                     if feedback:
                         extra_kw["feedback"] = feedback

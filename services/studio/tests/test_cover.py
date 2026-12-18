@@ -321,3 +321,33 @@ def test_cover_pre_prompt_and_character_reference_are_prepended_in_turn_one(
     )
     rgb = pixels(ffmpeg, dest)
     assert rgb[1] > 180 and rgb[2] > 180
+
+    # Multi-image preset gallery (e.g. character sheet + cover layout reference)
+    style_ref = tmp_path / "style_ref.jpg"
+    encode(ffmpeg, style_ref, "color=c=orange:s=320x180")
+    multi_exe = tmp_path / "mock-agy-multipreset"
+    multi_exe.write_text(f"#!{sys.executable}\n" + dedent(f"""
+        import sys, shutil
+        from pathlib import Path
+        args = sys.argv[1:]
+        prompt = args[args.index("-p") + 1]
+        work = Path.cwd()
+        assert (work / "preset_reference_1.jpg").is_file()
+        assert (work / "preset_reference_2.jpg").is_file()
+        assert "预设图 1（主人物正面立绘）" in prompt
+        assert "预设图 2（封面排版风格参考）" in prompt
+        shutil.copyfile({str(generated)!r}, work / "cover.jpg")
+        print('{{"status":"SUCCESS","response":"ok"}}')
+    """), encoding="utf-8")
+    multi_exe.chmod(0o700)
+    cover.generate(
+        str(multi_exe),
+        frame,
+        dest,
+        "舞台灯光",
+        "【ii7】做你的猫",
+        provider="antigravity",
+        pre_prompt="主角参考【预设图 1】，构图参考【预设图 2】。",
+        preset_images=[(char_ref, "主人物正面立绘"), (style_ref, "封面排版风格参考")],
+        need_song_title=False,
+    )

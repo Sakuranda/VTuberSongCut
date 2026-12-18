@@ -305,6 +305,16 @@ export interface Draft extends PublishEdits {
   start_ms: number;
   end_ms: number;
 }
+export interface PresetImageItem {
+  id: string;
+  label: string;
+  v: number;
+}
+export interface PresetImagesInfo {
+  preset_images: PresetImageItem[];
+  has_character_image: boolean;
+  character_image_v: number;
+}
 export interface Publishing {
   ready: boolean;
   song_available?: boolean;
@@ -312,6 +322,7 @@ export interface Publishing {
   accounts: { id: string; name: string }[];
   codex: boolean;
   antigravity?: boolean;
+  preset_images?: PresetImageItem[];
   has_character_image?: boolean;
   character_image_v?: number;
   settings: PublishDefaults;
@@ -486,16 +497,37 @@ export const api = {
     put<{ cover_pre_prompt: string }>("/publishing/cover-preset", {
       cover_pre_prompt,
     }),
+  uploadPresetImage: (file: File, label = "") => {
+    const body = new FormData();
+    body.append("file", file);
+    if (label.trim()) body.append("label", label.trim());
+    return request<PresetImagesInfo>("/publishing/preset-images", {
+      method: "POST",
+      body,
+    });
+  },
+  updatePresetImageLabel: (id: string, label: string) =>
+    put<PresetImagesInfo>(
+      `/publishing/preset-images/${encodeURIComponent(id)}`,
+      { label },
+    ),
+  deletePresetImage: (id: string) =>
+    request<PresetImagesInfo>(
+      `/publishing/preset-images/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+  presetImage: (id: string, v = 0) =>
+    `/api/publishing/preset-images/${encodeURIComponent(id)}?v=${v}`,
   uploadCharacterImage: (file: File) => {
     const body = new FormData();
     body.append("file", file);
-    return request<{ has_character_image: boolean; character_image_v: number }>(
+    return request<PresetImagesInfo>(
       "/publishing/character-image",
       { method: "POST", body },
     );
   },
   deleteCharacterImage: () =>
-    request<{ has_character_image: boolean; character_image_v: number }>(
+    request<PresetImagesInfo>(
       "/publishing/character-image",
       { method: "DELETE" },
     ),
