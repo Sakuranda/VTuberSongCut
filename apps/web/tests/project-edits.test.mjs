@@ -561,3 +561,63 @@ test("antigravity OAuth links and explicit cover engine selection validate stric
     globalThis.fetch = old;
   }
 });
+
+test("unsyncedClips detects trimmed or new editor clips and syncProject posts project revision", async () => {
+  const { unsyncedClips } = await sourceModule("../src/recordings.ts");
+  const proj = {
+    id: "p1",
+    revision: 12,
+    has_video: true,
+    clips: [
+      { id: "c1", start_ms: 1000, end_ms: 5000, title: "做你的猫" },
+      { id: "c2", start_ms: 8000, end_ms: 12000, title: "布灵布灵" },
+      { id: "c3", start_ms: 15000, end_ms: 19000, title: "新加片段" },
+    ],
+  };
+  const drafts = [
+    {
+      id: "d1",
+      project_id: "p1",
+      clip_id: "c1",
+      clip_title: "做你的猫",
+      start_ms: 1000,
+      end_ms: 5000,
+      has_video: true,
+      status: "review",
+      project_revision: 12,
+    },
+    {
+      id: "d2",
+      project_id: "p1",
+      clip_id: "c2",
+      clip_title: "布灵布灵",
+      start_ms: 8200,
+      end_ms: 12000,
+      has_video: true,
+      status: "review",
+      project_revision: 9,
+    },
+  ];
+  assert.deepEqual(
+    unsyncedClips(proj, drafts).map((c) => c.id),
+    ["c2", "c3"],
+  );
+  assert.deepEqual(unsyncedClips({ ...proj, has_video: false }, drafts), []);
+
+  const old = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    if (url === "/api/session") return Response.json({ token: "mock" });
+    calls.push([url, init.method, JSON.parse(init.body)]);
+    return Response.json({ queued: 2, items: [] });
+  };
+  try {
+    const res = await api.syncProject(proj);
+    assert.equal(res.queued, 2);
+    assert.deepEqual(calls, [
+      ["/api/projects/p1/sync", "POST", { revision: 12 }],
+    ]);
+  } finally {
+    globalThis.fetch = old;
+  }
+});

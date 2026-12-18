@@ -11,6 +11,7 @@ import {
   History,
   LibraryBig,
   MicVocal,
+  RefreshCw,
   Send,
   Scissors,
   X,
@@ -31,6 +32,7 @@ import { ExportDialog, JobInfo, Modal } from "./Output";
 import { useRecording } from "./useRecording";
 import { modelForUpload } from "./editing";
 import { RecordingLibrary, useLibrary, errorText } from "./RecordingLibrary";
+import { unsyncedClips } from "./recordings";
 import { DraftReview, PublishSettings } from "./PublishDialog";
 import "./styles.css";
 import "./training.css";
@@ -42,6 +44,7 @@ function App() {
   const [selectedWorkspace, setWorkspace] = useState<Workspace | null>(null);
   const [publish, setPublish] = useState<Draft | "settings" | null>(null);
   const [preparing, setPreparing] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [focusClip, setFocusClip] = useState<{ project: string; id: string }>();
   const recordings = useLibrary(
     !selectedWorkspace ||
@@ -54,7 +57,11 @@ function App() {
   const opening =
     !selectedWorkspace && !recordings.catalog && !recordings.error;
   const cutting = workspace === "cut" && !opening;
-  const studio = useRecording(cutting, recordings.publishing?.items);
+  const studio = useRecording(
+    cutting,
+    recordings.publishing?.items,
+    recordings.refresh,
+  );
   const { project, locked, busy, jobs, runningJob, capabilities } = studio;
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [catalogError, setCatalogError] = useState("");
@@ -82,9 +89,43 @@ function App() {
     document.addEventListener("visibilitychange", refresh);
     return () => document.removeEventListener("visibilitychange", refresh);
   }, [workspace]);
+  const pendingSync = nas
+    ? unsyncedClips(project, recordings.publishing?.items)
+    : [];
+  async function syncToLibrary(silentConflict = false) {
+    if (!nas || syncing) return;
+    setSyncing(true);
+    studio.setError("");
+    try {
+      const current = await studio.saveCurrent();
+      if (!current || !current.has_video) return;
+      const synced = await api.syncProject(current);
+      recordings.setPublishing(synced);
+      recordings.refresh();
+      if (synced.queued > 0) await studio.refreshJobs(current.id);
+    } catch (err) {
+      const isConflict =
+        typeof err === "object" &&
+        err !== null &&
+        "status" in err &&
+        (err as { status?: number }).status === 409;
+      if (!(silentConflict && isConflict)) studio.setError(errorText(err));
+    } finally {
+      setSyncing(false);
+    }
+  }
   async function enterLibrary() {
     try {
-      await studio.saveCurrent();
+      const current = await studio.saveCurrent();
+      if (
+        nas &&
+        current &&
+        unsyncedClips(current, recordings.publishing?.items).length > 0
+      ) {
+        await syncToLibrary(true);
+      } else {
+        recordings.refresh();
+      }
       change("library");
     } catch (err) {
       studio.setError(errorText(err));
@@ -448,12 +489,30 @@ function App() {
                   <Download size={16} />
                   导出
                 </button>
+                {nas && pendingSync.length > 0 && (
+                  <button
+                    disabled={
+                      studio.blocked ||
+                      preparing ||
+                      syncing ||
+                      !capabilities?.ffmpeg
+                    }
+                    title="将调整了前后切点或新添加的片段重新切片并同步到录播库"
+                    onClick={() => void syncToLibrary()}
+                  >
+                    <RefreshCw size={16} />
+                    {syncing
+                      ? "同步中…"
+                      : `同步到录播库（${pendingSync.length}）`}
+                  </button>
+                )}
                 {nas && (
                   <button
                     disabled={
                       !clip ||
                       studio.blocked ||
                       preparing ||
+                      syncing ||
                       !capabilities?.ffmpeg
                     }
                     onClick={() => void reviewClip()}

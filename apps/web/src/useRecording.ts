@@ -18,7 +18,11 @@ export const jobRunning = (job: Job) =>
 const message = (err: unknown) =>
   err instanceof Error ? err.message : "操作失败，请重试";
 
-export function useRecording(active: boolean, drafts: Draft[] = []) {
+export function useRecording(
+  active: boolean,
+  drafts: Draft[] = [],
+  onSaved?: () => void,
+) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -105,6 +109,7 @@ export function useRecording(active: boolean, drafts: Draft[] = []) {
           baseline.current = normalizeProject(raw);
           apply({ ...current.current, revision: raw.revision });
         }
+        onSaved?.();
       })
       .catch((reason) => {
         setSaveFailed(true);
@@ -240,6 +245,13 @@ export function useRecording(active: boolean, drafts: Draft[] = []) {
       try {
         const list = await api.jobs(project.id, signal);
         if (signal.aborted || current.current?.id !== project.id) return;
+        const finishedPrepare = list.some(
+          (job) =>
+            job.status === "succeeded" &&
+            job.kind === "prepare" &&
+            jobs.some((old) => old.id === job.id && jobRunning(old)),
+        );
+        if (finishedPrepare) onSaved?.();
         const finished = list.find(
           (job) =>
             job.status === "succeeded" &&
@@ -352,6 +364,12 @@ export function useRecording(active: boolean, drafts: Draft[] = []) {
     edit,
     lyrics,
     run,
+    refreshJobs: async (projectId?: string) => {
+      const targetId = projectId ?? current.current?.id;
+      if (!targetId) return;
+      const list = await api.jobs(targetId);
+      if (current.current?.id === targetId) setJobs(list);
+    },
     saveCurrent: save,
     save: () =>
       guarded("保存修改", async () => {

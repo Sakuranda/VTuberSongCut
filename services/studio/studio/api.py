@@ -208,7 +208,10 @@ def create_app(settings: Settings | None = None):
             project.detector_model_id = body.detector_model_id
         if "detector_device" in body.model_fields_set:
             project.detector_device = body.detector_device
-        return store.save(project, body.revision)
+        saved = store.save(project, body.revision)
+        if publishing:
+            publishing.on_project_saved(saved)
+        return saved
 
     @app.post("/api/projects/{ident}/detect", status_code=202)
     def detect(ident: str) -> Job:

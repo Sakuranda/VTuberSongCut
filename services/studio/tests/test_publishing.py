@@ -554,3 +554,56 @@ def test_antigravity_cover_generation_selection_and_auto_failover(local):
         assert recovered["status"] == "review" and "Antigravity" in recovered["message"]
         assert calls == [("codex", "mock-codex"), ("antigravity", "mock-agy")]
         local.submit.assert_not_called()
+
+
+def test_editor_song_rename_and_cut_sync_update_library_cleanly(local):
+    from studio.song_titles import TITLE_FORMAT
+
+    with local.open() as c:
+        assert c.put(QUEUE + "/settings", json={"title_template": TITLE_FORMAT, "auto_cover": False}).is_success
+        d = export(c, local)
+        assert d["title"] == "【主播】演唱片段 01（26.10.05）"
+
+        # 1. Renaming only the song title/artist in the editor syncs immediately without invalidating the MP4.
+        renamed_clip = local.project.clips[0].model_dump()
+        renamed_clip["title"] = "做你的猫"
+        renamed_clip["original_artist"] = "满舒克"
+        rev1 = save_clips(c, 0, [renamed_clip])
+        synced = draft(c)
+        assert synced["title"] == "【主播】做你的猫（26.10.05）"
+        assert synced["clip_title"] == "做你的猫"
+        assert synced["song"]["status"] == "manual"
+        assert synced["song"]["title"] == "做你的猫"
+        assert synced["song"]["artist"] == "满舒克"
+        assert synced["project_revision"] == rev1
+        # No video re-cut required when only song metadata changed.
+        assert c.post("/api/projects/show/sync", json={"revision": rev1}).json()["queued"] == 0
+
+        # 2. Adjusting timestamps and adding a second clip queues only changed/new clips on sync.
+        trimmed_clip = {**renamed_clip, "start_ms": 60000, "end_ms": 145000}
+        added_clip = Clip(id="song-2", start_ms=160000, end_ms=210000, title="布灵布灵", performer="主播").model_dump()
+        rev2 = save_clips(c, rev1, [trimmed_clip, added_clip])
+        # Before video re-cut finishes, trimmed clip keeps its old render revision to block stale submission.
+        items_before = {item["clip_id"]: item for item in c.get(QUEUE).json()["items"]}
+        assert items_before["song"]["project_revision"] != rev2
+
+        batch = c.post("/api/projects/show/sync", json={"revision": rev2})
+        assert batch.status_code == 200 and batch.json()["queued"] == 2
+        c.app.state.publishing.runner.pool.submit(lambda: None).result(timeout=5)
+
+        items_after = {item["clip_id"]: item for item in c.get(QUEUE).json()["items"]}
+        assert items_after["song"]["status"] == "review"
+        assert items_after["song"]["start_ms"] == 60000 and items_after["song"]["end_ms"] == 145000
+        assert items_after["song"]["project_revision"] == rev2
+        assert items_after["song"]["title"] == "【主播】做你的猫（26.10.05）"
+        assert c.get(endpoint(items_after["song"]) + "/video").content == b"60000"
+
+        assert items_after["song-2"]["status"] == "review"
+        assert items_after["song-2"]["title"] == "【主播】布灵布灵（26.10.05）"
+        assert items_after["song-2"]["song"]["title"] == "布灵布灵"
+        assert items_after["song-2"]["project_revision"] == rev2
+        assert c.get(endpoint(items_after["song-2"]) + "/video").content == b"160000"
+
+        # Running sync again is a no-op once all clips match their rendered MP4s.
+        assert c.post("/api/projects/show/sync", json={"revision": rev2}).json()["queued"] == 0
+        local.submit.assert_not_called()

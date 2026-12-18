@@ -88,6 +88,51 @@ CoverEngine = Literal["codex", "antigravity"]
 _COVER_LABELS: dict[str, str] = {"codex": "Codex", "antigravity": "Antigravity"}
 
 
+def _render_changed(old: Clip, current: Clip) -> bool:
+    return (
+        old.start_ms != current.start_ms
+        or old.end_ms != current.end_ms
+        or old.lyrics != current.lyrics
+        or old.subtitle != current.subtitle
+    )
+
+
+def _sync_clip_song(d: dict, project: Project, old: Clip | None, clip: Clip) -> bool:
+    prev_song = Song.model_validate(d.get("song") or {})
+    clean_title = clip.title.strip()
+    clean_artist = clip.original_artist.strip()
+    is_named = bool(clean_title) and DEFAULT_TITLE.fullmatch(clean_title) is None
+    prev_rendered = render_title(d["_template"], project, old, lyric=prev_song.lyric) if old else ""
+    if is_named:
+        if (
+            prev_song.title != clean_title
+            or prev_song.artist != clean_artist
+            or prev_song.status not in {"matched", "manual"}
+        ):
+            same_title = prev_song.title == clean_title
+            prev_song = Song(
+                status="manual",
+                title=clean_title,
+                artist=clean_artist,
+                lyric=prev_song.lyric if same_title else "",
+                lyric_source=prev_song.lyric_source if same_title else "",
+                candidates=prev_song.candidates,
+                message="已从剪辑台同步歌名",
+            )
+            d["song"] = prev_song.model_dump()
+    elif prev_song.title:
+        prev_song = Song()
+        d.pop("song", None)
+    if old is None or clip.title != old.title or clip.performer != old.performer:
+        if not d.get("_custom_title") or (prev_rendered and d.get("title") == prev_rendered):
+            new_title = render_title(d["_template"], project, clip, lyric=prev_song.lyric)
+            d["_custom_title"] = False
+            changed = d.get("title") != new_title
+            d["title"] = new_title
+            return changed
+    return False
+
+
 class Defaults(Fields):
     title_template: str = Field(default=TITLE_FORMAT, min_length=1)
     auto_cover: bool = True
@@ -129,6 +174,7 @@ class Publishing:
             ("/publishing", self.listing, "GET"),
             ("/publishing/settings", self.save_settings, "PUT"),
             ("/publishing/identify-retry", self.retry_identifications, "POST"),
+            ("/projects/{ident}/sync", self.sync_project, "POST"),
             ("/projects/{ident}/clips/{clip_id}/prepare", self.prepare, "POST"),
             ("/publishing/{ident}", self.edit, "PUT"),
             ("/publishing/{ident}/identify", self.identify, "POST"),
@@ -363,15 +409,136 @@ class Publishing:
             self._clear_retry(d["id"])
             d.pop("_song_retries", None)
             song = Song.model_validate(d.get("song") or {})
-            if song.title and clip.title != song.title:
-                song = Song()
+            clean_title = clip.title.strip()
+            is_named = bool(clean_title) and DEFAULT_TITLE.fullmatch(clean_title) is None
+            if song.title and clean_title != song.title:
+                song = Song(candidates=song.candidates)
                 d.pop("song", None)
+            if is_named and song.title != clean_title:
+                song = Song(
+                    status="manual",
+                    title=clean_title,
+                    artist=clip.original_artist.strip(),
+                    candidates=song.candidates,
+                    message="已从剪辑台同步歌名",
+                )
+                d["song"] = song.model_dump()
             if not d["_custom_title"]:
                 d["title"] = render_title(d["_template"], project, clip, lyric=song.lyric)
             d["_auto_identify"] = defaults.auto_identify and DEFAULT_TITLE.fullmatch(clip.title) is not None
             d.update(project_revision=project.revision, _clip=clip.model_dump(), _video="", _auto=defaults.auto_cover)
             self._write(db, d, "preparing", "正在准备 MP4 和视频截图")
         return d
+
+    def on_project_saved(self, project: Project) -> None:
+        clips_by_id = {c.id: c for c in project.clips}
+        to_link: list[dict] = []
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("SELECT data FROM drafts WHERE project_id=?", (project.id,)).fetchall()
+            for (raw,) in rows:
+                d = json.loads(raw)
+                if d.get("_identifying") or d.get("status") not in {"review", "failed"}:
+                    continue
+                clip = clips_by_id.get(d["clip_id"])
+                if clip is None:
+                    continue
+                old = Clip.model_validate(d["_clip"])
+                render_changed = _render_changed(old, clip)
+                meta_changed = (
+                    clip.title != old.title
+                    or clip.original_artist != old.original_artist
+                    or clip.performer != old.performer
+                )
+                if not render_changed and clip == old:
+                    continue
+                dirty = False
+                title_changed = False
+                if meta_changed:
+                    self._clear_retry(d["id"])
+                    d.pop("_song_retries", None)
+                    title_changed = _sync_clip_song(d, project, old, clip)
+                    dirty = True
+                if not render_changed:
+                    d["_clip"] = clip.model_dump()
+                    d["project_revision"] = project.revision
+                    dirty = True
+                if dirty:
+                    if render_changed and meta_changed:
+                        msg = "已同步歌名，切点有调整，同步或重导出后更新成片"
+                    elif meta_changed:
+                        msg = "已从剪辑台同步歌名"
+                    else:
+                        msg = d["message"]
+                    self._write(db, d, d["status"], msg)
+                    if title_changed and not render_changed and d.get("_video") and Path(d["_video"]).is_file():
+                        to_link.append(d.copy())
+        for item in to_link:
+            self._named_copy(item)
+
+    def sync_project(self, ident: str, body: Revision):
+        project = self.store.get(ident)
+        if project.revision != body.revision:
+            raise ConflictError("录播已修改，请重新载入")
+        self.on_project_saved(project)
+        if not project.has_video:
+            return {**self.listing(), "queued": 0}
+        with self.store.connect() as db:
+            rows = db.execute("SELECT data FROM drafts WHERE project_id=?", (project.id,)).fetchall()
+        drafts_by_clip = {json.loads(raw)["clip_id"]: json.loads(raw) for (raw,) in rows}
+        to_render: list[Clip] = []
+        for clip in project.clips:
+            d = drafts_by_clip.get(clip.id)
+            if d is None:
+                to_render.append(clip)
+                continue
+            if d.get("_identifying") or d.get("status") not in {"review", "failed"}:
+                continue
+            old = Clip.model_validate(d["_clip"])
+            has_video = bool(d.get("_video") and Path(d["_video"]).is_file())
+            if not has_video or _render_changed(old, clip):
+                to_render.append(clip)
+        if not to_render:
+            return {**self.listing(), "queued": 0}
+        with self.runner.reserve(project.id):
+            claimed: list[tuple[dict, Clip]] = []
+            for clip in to_render:
+                claimed.append((self._begin(project, clip), clip))
+
+            def render_batch(job):
+                total = len(claimed)
+                for idx, (draft_item, clip_item) in enumerate(claimed):
+                    folder = self.folder / draft_item["id"]
+                    try:
+                        folder.mkdir(parents=True, exist_ok=True)
+                        self.runner.update_progress(
+                            job,
+                            idx / total,
+                            f"正在同步成片 {idx + 1}/{total} · {clip_item.title}",
+                        )
+                        with TemporaryDirectory(dir=folder) as tmp:
+                            video = self.media.review_video(
+                                project,
+                                clip_item,
+                                Path(tmp),
+                                on_progress=lambda value, i=idx: self.runner.update_progress(
+                                    job, (i + value) / total
+                                ),
+                            )
+                            video.replace(folder / "video.mp4")
+                        self._ready(draft_item, folder / "video.mp4")
+                    except Exception:
+                        self._finish(draft_item, "failed", "成片准备失败，请检查视频、字幕设置和磁盘空间后重试")
+                        raise
+                return []
+
+            try:
+                self.runner.submit(project.id, "prepare", render_batch, project.revision)
+            except Exception:
+                for draft_item, _ in claimed:
+                    self._finish(draft_item, "failed", "无法启动成片同步任务，请稍后重试")
+                raise
+        return {**self.listing(), "queued": len(claimed)}
 
     def prepare(self, ident: str, clip_id: str, body: Revision):
         project = self.store.get(ident)

@@ -90,6 +90,27 @@ export const activeDraft = (d: Draft) =>
 export const finalDraft = (d: Draft) =>
   ["submitting", "submitted", "uncertain"].includes(d.status);
 
+export function unsyncedClips(project: Project | null, drafts: Draft[] = []) {
+  if (!project || !project.has_video) return [];
+  const byClip = new Map(
+    drafts
+      .filter((d) => d.project_id === project.id)
+      .map((d) => [d.clip_id, d]),
+  );
+  return project.clips.filter((clip) => {
+    const d = byClip.get(clip.id);
+    if (!d) return true;
+    if (activeDraft(d) || finalDraft(d) || songState(d) === "recognizing")
+      return false;
+    return (
+      !d.has_video ||
+      d.start_ms !== clip.start_ms ||
+      d.end_ms !== clip.end_ms ||
+      d.clip_title !== clip.title
+    );
+  });
+}
+
 export function splitTags(tags: string) {
   return [
     ...new Set(

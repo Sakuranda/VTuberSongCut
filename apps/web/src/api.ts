@@ -452,6 +452,11 @@ export const api = {
       `/projects/${encodeURIComponent(project.id)}/clips/${encodeURIComponent(clip)}/prepare`,
       { revision: project.revision },
     ),
+  syncProject: (project: Project) =>
+    post<Publishing & { queued: number }>(
+      `/projects/${encodeURIComponent(project.id)}/sync`,
+      { revision: project.revision },
+    ),
   saveDraft: (id: string, edits: PublishEdits) =>
     put<Draft>(`/publishing/${encodeURIComponent(id)}`, edits),
   identifySong: (draft: Draft) =>
