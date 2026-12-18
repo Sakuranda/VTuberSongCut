@@ -9,7 +9,7 @@
 | 路径（相对 `$HOME/songcut`） | 用途 |
 | --- | --- |
 | `app/` | 项目源码、已构建的 `apps/web/dist/` 和 `upstream/AutoSlicer-v2/` |
-| `bin/`、`.venv/` | FFmpeg、FFprobe、可选的 Codex CLI 和 Python 虚拟环境 |
+| `bin/`、`.venv/` | FFmpeg、FFprobe、可选的 Codex CLI / Antigravity CLI（`agy`）和 Python 虚拟环境 |
 | `data/` | 数据库、模型、预览、导出、投稿草稿和登录资料 |
 | `cache/`、`run/` | 缓存、服务日志、PID 和进程锁 |
 | `service.env`、`start.sh` | 用户配置和定时任务入口 |
@@ -119,7 +119,7 @@ export SONGCUT_PORT=8765
 1. `SONGCUT_BILIUP_URL` 填从 NAS 可访问的 biliup 网页根地址，不附登录信息和 `/v1`。将 `SONGCUT_BILIUP_WORKDIR` 设为同一录播目录在 biliup 容器内的绝对路径，例如 `/opt`。提交时工作台需要在共享目录创建 MP4 和封面副本，biliup 进程须有权读取这两个文件。
 2. 在工作台连接 biliup 网页账户。该账户需要文件查看、模板编辑、账号管理和投稿权限。B 站账号在 biliup 中添加并登录。网页连接资料保存在 `data/biliup-login.json`，限制该文件访问权限。
 3. `SONGCUT_PERFORMER` 提供默认主播名，`SONGCUT_SOURCE_URL` 提供首次配置时的稿件来源。「投稿设置」可配置账号、分区、标签、来源、封面提示词及标题模板，如 `【{performer}】{title} · {date}`。
-4. 可选安装 Codex CLI，放到 `bin/` 或设置 `SONGCUT_CODEX`，在工作台完成设备授权。初始设置启用自动封面，连接后 Codex 会收到片段截图、标题和提示词。如希望仅在本机处理素材，先在「投稿设置」关闭自动生成封面，复核时选「使用视频截图」。
+4. 可选安装 Codex CLI（`codex`）或 Gemini Antigravity CLI（`agy`），放到 `bin/` 或设置 `SONGCUT_CODEX` / `SONGCUT_ANTIGRAVITY`，在工作台「账号连接」中完成 Codex 设备码授权或 Antigravity Google OAuth 无浏览器授权。初始设置启用自动封面，连接后可按「投稿设置」中的默认封面服务（自动选择 / Antigravity / Codex）调用对应引擎生成封面；同时登录两者时，复核窗口也可单独指定由 Codex 或 Antigravity 重新生成，自动模式下主服务失败会自动切换至另一已登录服务。如希望仅在本机处理素材，先在「投稿设置」关闭自动生成封面，复核时选「使用视频截图」。
 5. 从「待复核」打开稿件，播放成片并检查切点，必要时调整后重新导出。核对歌名、稿件类型、来源、封面、账号与标签。定时时间使用浏览器显示的时区，允许 2 小时至 15 天后，留空则即时提交。保存稿件并人工确认后才调用 biliup 投稿。
 6. 「已提交」表示已交给 biliup 排队，最终结果从其上传队列查看。若请求超时或回执不明确，先按 `songcut-publish-` 文件名核对队列，避免重复投稿。排队和结果未明时保留共享目录中的投稿副本。
 

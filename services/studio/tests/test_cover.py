@@ -122,3 +122,62 @@ def test_timeout_cleans_up_the_generation(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="超时"):
         cover.generate(exe, frame, tmp_path / "cover.jpg", "", "")
     assert not list(tmp_path.glob("songcut-cover-*"))
+
+
+@pytest.mark.parametrize(("stdout_payload", "expected"), [
+    ('{"status":"SUCCESS","structured_output":{"song_title":"晴天"}}', "晴天"),
+    ('{"status":"SUCCESS","response":"Done\\n{\\"song_title\\":\\"夜曲\\"}"}', "夜曲"),
+    ('{"status":"SUCCESS","structured_output":{"song_title":""}}', ""),
+])
+def test_antigravity_generates_cover_from_jpg_output_and_json_envelope(
+    tmp_path, ffmpeg, monkeypatch, stdout_payload, expected
+):
+    if os.name != "posix":
+        pytest.skip("executable test scripts require POSIX")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("SONGCUT_TEST_SECRET", "test-only")
+    frame, dest = tmp_path / "frame-src.jpg", tmp_path / "cover.jpg"
+    encode(ffmpeg, frame, "color=c=red:s=160x240")
+    art = tmp_path / "generated.jpg"
+    encode(ffmpeg, art, "color=c=green:s=320x180")
+    exe = tmp_path / "mock-agy"
+    exe.write_text(f"#!{sys.executable}\n" + dedent(f"""
+        import os, sys, shutil
+        from pathlib import Path
+        args = sys.argv[1:]
+        assert "--dangerously-skip-permissions" in args
+        assert "--output-format" in args and "json" in args
+        assert "-p" in args
+        prompt = args[args.index("-p") + 1]
+        assert "舞台" in prompt and "image-generator" in prompt
+        assert "SONGCUT_TEST_SECRET" not in os.environ
+        assert os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"
+        work = Path.cwd()
+        assert (work / "frame.jpg").is_file()
+        shutil.copyfile({str(art)!r}, work / "cover.jpg")
+        print({stdout_payload!r})
+    """), encoding="utf-8")
+    exe.chmod(0o700)
+    assert cover.generate(str(exe), frame, dest, "舞台", "《晴天》", provider="antigravity") == expected
+    assert pixels(ffmpeg, dest)[1] > 100
+    assert not list(tmp_path.glob("songcut-cover-*"))
+
+
+def test_antigravity_rejects_unmodified_frame_copy_as_cover(tmp_path, ffmpeg, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("executable test scripts require POSIX")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    frame, dest = tmp_path / "frame-src.jpg", tmp_path / "cover.jpg"
+    encode(ffmpeg, frame, "color=c=red:s=160x240")
+    dest.write_bytes(b"existing-cover")
+    exe = tmp_path / "mock-agy-cheat"
+    exe.write_text(f"#!{sys.executable}\n" + dedent("""
+        import shutil
+        from pathlib import Path
+        shutil.copyfile("frame.jpg", "cover.jpg")
+        print('{"status":"SUCCESS","structured_output":{"song_title":""}}')
+    """), encoding="utf-8")
+    exe.chmod(0o700)
+    with pytest.raises(RuntimeError, match="Antigravity"):
+        cover.generate(str(exe), frame, dest, "", "", provider="antigravity")
+    assert dest.read_bytes() == b"existing-cover"

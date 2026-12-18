@@ -146,7 +146,14 @@ export function reviewIssue(
   return "";
 }
 
-export function deviceLink(value: string) {
+export function deviceLink(
+  value: string,
+  provider: "codex" | "antigravity" = "codex",
+) {
+  const hosts =
+    provider === "antigravity"
+      ? ["accounts.google.com", "antigravity.google"]
+      : ["auth.openai.com", "chatgpt.com"];
   try {
     const url = new URL(value);
     if (
@@ -154,7 +161,7 @@ export function deviceLink(value: string) {
       !url.port &&
       !url.username &&
       !url.password &&
-      ["auth.openai.com", "chatgpt.com"].includes(url.hostname)
+      hosts.includes(url.hostname)
     )
       return url.href;
   } catch {

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Camera, Download, Scissors, Send, Sparkles } from "lucide-react";
 import { api, downloadLink } from "./api";
 import type {
+  CoverProvider,
   Draft,
   Project,
   PublishFields,
@@ -150,7 +151,7 @@ function CommonFields({
         />
       </label>
       <label className="field">
-        Codex 封面提示词
+        封面提示词（Codex / Antigravity）
         <textarea
           name="cover_prompt"
           rows={3}
@@ -202,6 +203,9 @@ export function PublishSettings({ data, onClose }: Props) {
           include_lyrics: fields.has("include_lyrics"),
         }),
         auto_cover: fields.has("auto_cover"),
+        cover_provider: String(
+          fields.get("cover_provider") || "auto",
+        ) as CoverProvider,
       });
       onClose();
     } catch (err) {
@@ -280,16 +284,31 @@ export function PublishSettings({ data, onClose }: Props) {
               </div>
             )}
             <CommonFields values={settings} data={data} defaults />
+            <label className="field">
+              默认封面生成服务
+              <select
+                name="cover_provider"
+                defaultValue={settings.cover_provider ?? "auto"}
+              >
+                <option value="auto">
+                  自动选择（优先已登录服务，失败自动切换）
+                </option>
+                <option value="antigravity">Gemini Antigravity</option>
+                <option value="codex">OpenAI Codex</option>
+              </select>
+            </label>
             <label className="publish-check">
               <input
                 type="checkbox"
                 name="auto_cover"
                 defaultChecked={settings.auto_cover}
               />
-              导出后自动调用 Codex 生成封面
+              导出后自动调用已连接的 AI 服务生成封面
             </label>
-            {!data.codex && (
-              <p className="hint">Codex 暂不可用。复核时可以使用视频截图。</p>
+            {!data.codex && !data.antigravity && (
+              <p className="hint">
+                Codex 与 Antigravity 暂未连接。复核时可以使用视频截图。
+              </p>
             )}
           </fieldset>
         </form>
@@ -398,6 +417,8 @@ export function DraftReview({
       | "prepare"
       | "frame"
       | "cover"
+      | "cover-codex"
+      | "cover-antigravity"
       | "submit"
       | "edit"
       | "identify",
@@ -427,6 +448,8 @@ export function DraftReview({
         prepare: "准备成片…",
         frame: "截取封面…",
         cover: "请求生成封面…",
+        "cover-codex": "请求 Codex 生成封面…",
+        "cover-antigravity": "请求 Antigravity 生成封面…",
         submit: "提交中…",
         edit: "打开剪辑台…",
       }[action],
@@ -465,6 +488,10 @@ export function DraftReview({
       if (action === "identify") current = await api.identifySong(current);
       if (action === "frame" || action === "cover")
         current = await api.generateCover(current, action);
+      if (action === "cover-codex")
+        current = await api.generateCover(current, "cover", "codex");
+      if (action === "cover-antigravity")
+        current = await api.generateCover(current, "cover", "antigravity");
       if (action === "submit") current = await api.submitDraft(current);
       setDraft(current);
       setFormRevision(current.revision);
@@ -552,16 +579,55 @@ export function DraftReview({
                 <Camera size={15} />
                 使用视频截图
               </button>
-              <button
-                disabled={!data.codex || !canCover}
-                onClick={() => void act("cover")}
-              >
-                <Sparkles size={15} />
-                {draft.has_cover ? "重新生成" : "生成封面"}
-              </button>
+              {data.codex && data.antigravity ? (
+                <>
+                  <button
+                    disabled={!canCover}
+                    onClick={() => void act("cover-codex")}
+                  >
+                    <Sparkles size={15} />
+                    Codex 生成
+                  </button>
+                  <button
+                    disabled={!canCover}
+                    onClick={() => void act("cover-antigravity")}
+                  >
+                    <Sparkles size={15} />
+                    Antigravity 生成
+                  </button>
+                </>
+              ) : data.antigravity ? (
+                <button
+                  disabled={!canCover}
+                  onClick={() => void act("cover-antigravity")}
+                >
+                  <Sparkles size={15} />
+                  {draft.has_cover
+                    ? "Antigravity 重新生成"
+                    : "Antigravity 生成封面"}
+                </button>
+              ) : (
+                <button
+                  disabled={!data.codex || !canCover}
+                  onClick={() =>
+                    void act(data.codex ? "cover-codex" : "cover")
+                  }
+                >
+                  <Sparkles size={15} />
+                  {draft.has_cover
+                    ? data.codex
+                      ? "Codex 重新生成"
+                      : "重新生成"
+                    : data.codex
+                      ? "Codex 生成封面"
+                      : "生成封面"}
+                </button>
+              )}
             </div>
-            {!data.codex && (
-              <p className="hint">Codex 暂不可用，可用视频截图作为封面。</p>
+            {!data.codex && !data.antigravity && (
+              <p className="hint">
+                Codex 与 Antigravity 暂不可用，可用视频截图作为封面。
+              </p>
             )}
           </div>
         </div>

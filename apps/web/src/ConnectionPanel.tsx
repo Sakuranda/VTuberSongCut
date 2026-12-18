@@ -11,35 +11,39 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [readError, setReadError] = useState("");
+  const [authCode, setAuthCode] = useState("");
   const [count, setCount] = useState(0);
   const codex = data?.codex,
+    antigravity = data?.antigravity,
     biliup = data?.biliup;
-  const url = deviceLink(codex?.url ?? "");
+  const url = deviceLink(codex?.url ?? "", "codex");
+  const agyUrl = deviceLink(antigravity?.url ?? "", "antigravity");
   usePolling(
     async (signal) => {
       try {
         const next = await api.connections(signal);
         if (signal.aborted) return;
-        if (codex?.pending && !next.codex.pending) onChange();
+        const wasPending = Boolean(codex?.pending || antigravity?.pending);
+        const nowPending = Boolean(
+          next.codex.pending || next.antigravity?.pending,
+        );
+        if (wasPending && !nowPending) onChange();
         setData(next);
         setReadError("");
-        return next.codex.pending;
+        return nowPending;
       } catch (err) {
         if (!signal.aborted)
           setReadError(
             err instanceof Error ? err.message : "无法读取连接状态。",
           );
-        return !!codex?.pending;
+        return Boolean(codex?.pending || antigravity?.pending);
       }
     },
     !busy,
     3000,
     String(count),
   );
-  async function connect(
-    service: "start" | "cancel" | "biliup",
-    work: () => Promise<Connections>,
-  ) {
+  async function connect(service: string, work: () => Promise<Connections>) {
     if (busy) return;
     setBusy(service);
     setError("");
@@ -48,6 +52,7 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
       onChange();
     } catch (err) {
       setError(err instanceof Error ? err.message : "连接失败，请重试。");
+      setCount((k) => k + 1);
     } finally {
       setBusy("");
     }
@@ -63,6 +68,13 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
       ),
     );
   }
+  function submitAntigravity(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const code = authCode.trim();
+    if (!code) return;
+    setAuthCode("");
+    void connect("agy-submit", () => api.antigravitySubmit(code));
+  }
   return (
     <details className="panel nas-connections">
       <summary>
@@ -75,6 +87,16 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
           {codex?.connected
             ? "已登录"
             : codex?.pending
+              ? "等待授权"
+              : data
+                ? "未登录"
+                : "…"}
+        </span>
+        <span className="connection" data-online={antigravity?.connected}>
+          Antigravity{" "}
+          {antigravity?.connected
+            ? "已登录"
+            : antigravity?.pending
               ? "等待授权"
               : data
                 ? "未登录"
@@ -125,6 +147,86 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
                 : codex?.connected
                   ? "已登录 Codex"
                   : "登录 Codex"}
+            </button>
+          )}
+        </section>
+        <section>
+          <h3>Antigravity · 生成封面</h3>
+          <p className="hint">
+            {antigravity?.message ||
+              "通过 Google 账号无浏览器授权绑定 Gemini Antigravity，用于生成封面。"}
+          </p>
+          {antigravity?.pending ? (
+            <>
+              {agyUrl ? (
+                <div className="device-link">
+                  <a href={agyUrl} target="_blank" rel="noopener noreferrer">
+                    打开 Google 授权页
+                    <ArrowUpRight size={15} />
+                  </a>
+                </div>
+              ) : (
+                <p className="hint">正在生成 Google 授权链接…</p>
+              )}
+              <form className="agy-auth-form" onSubmit={submitAntigravity}>
+                <label className="field">
+                  授权码或回调网址
+                  <input
+                    name="code"
+                    value={authCode}
+                    onChange={(e) => setAuthCode(e.target.value)}
+                    placeholder="粘贴页面授权码或完整回调链接"
+                    autoComplete="off"
+                    required
+                  />
+                </label>
+                <div className="nas-actions">
+                  <button
+                    className="primary"
+                    disabled={!!busy || !authCode.trim()}
+                  >
+                    {busy === "agy-submit" ? "验证中…" : "完成绑定"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!!busy}
+                    onClick={() => {
+                      setAuthCode("");
+                      void connect("agy-cancel", () =>
+                        api.antigravityLogin("cancel"),
+                      );
+                    }}
+                  >
+                    取消登录
+                  </button>
+                </div>
+              </form>
+            </>
+          ) : antigravity?.connected ? (
+            <div className="nas-actions">
+              <button disabled>已登录 Antigravity</button>
+              <button
+                type="button"
+                className="text-action"
+                disabled={!!busy}
+                onClick={() =>
+                  void connect("agy-logout", () =>
+                    api.antigravityLogin("logout"),
+                  )
+                }
+              >
+                {busy === "agy-logout" ? "退出中…" : "切换账号"}
+              </button>
+            </div>
+          ) : (
+            <button
+              disabled={!!busy || !antigravity?.installed}
+              onClick={() => {
+                setAuthCode("");
+                void connect("agy-start", () => api.antigravityLogin("start"));
+              }}
+            >
+              {busy === "agy-start" ? "请求授权链接…" : "登录 Antigravity"}
             </button>
           )}
         </section>

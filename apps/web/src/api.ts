@@ -180,6 +180,9 @@ export interface Recording {
   project_id: string | null;
   clips: number;
 }
+export type CoverEngine = "codex" | "antigravity";
+export type CoverProvider = "auto" | CoverEngine;
+
 export interface Connections {
   codex: {
     installed: boolean;
@@ -187,6 +190,13 @@ export interface Connections {
     pending: boolean;
     url: string;
     code: string;
+    message: string;
+  };
+  antigravity?: {
+    installed: boolean;
+    connected: boolean;
+    pending: boolean;
+    url: string;
     message: string;
   };
   biliup: { configured: boolean; connected: boolean; message: string };
@@ -209,6 +219,7 @@ export interface PublishFields {
 export interface PublishDefaults extends PublishFields {
   title_template: string;
   auto_cover: boolean;
+  cover_provider?: CoverProvider;
   auto_identify?: boolean;
   include_lyrics?: boolean;
 }
@@ -269,6 +280,7 @@ export interface Publishing {
   message: string;
   accounts: { id: string; name: string }[];
   codex: boolean;
+  antigravity?: boolean;
   settings: PublishDefaults;
   items: Draft[];
 }
@@ -419,6 +431,10 @@ export const api = {
     request<Connections>("/connections", { signal }),
   codexLogin: (action: "start" | "cancel") =>
     post<Connections>(`/connections/codex/${action}`),
+  antigravityLogin: (action: "start" | "cancel" | "logout") =>
+    post<Connections>(`/connections/antigravity/${action}`),
+  antigravitySubmit: (code: string) =>
+    post<Connections>("/connections/antigravity/submit", { code }),
   biliupLogin: (username: string, password: string) =>
     put<Connections>("/connections/biliup", { username, password }),
   recordings: (signal?: AbortSignal) =>
@@ -451,9 +467,14 @@ export const api = {
       artist: song.artist.trim(),
       lyric: song.lyric.trim(),
     }),
-  generateCover: (draft: Draft, action: "frame" | "cover") =>
+  generateCover: (
+    draft: Draft,
+    action: "frame" | "cover",
+    provider?: CoverEngine,
+  ) =>
     post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/${action}`, {
       revision: draft.revision,
+      ...(action === "cover" && provider ? { provider } : {}),
     }),
   submitDraft: (draft: Draft) =>
     post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/submit`, {

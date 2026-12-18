@@ -73,7 +73,7 @@
   border-top: 1px solid var(--line);
   padding: 18px 0;
   display: grid;
-  grid-template-columns: 1fr 1.35fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr) minmax(0, 1.35fr);
   gap: 20px;
 }
 .connection-grid section {
@@ -91,6 +91,13 @@
 .connection-grid form label {
   flex: 1;
   min-width: 125px;
+}
+.connection-grid form.agy-auth-form {
+  display: grid;
+  gap: 10px;
+}
+.connection-grid form.agy-auth-form label {
+  width: 100%;
 }
 .connection-footer {
   padding-bottom: 14px;
@@ -371,6 +378,9 @@
   flex: 1 1 245px;
 }
 @media (max-width: 1020px) {
+  .connection-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .is-nas .brand small,
   .is-nas .app-info .connection {
     display: none;

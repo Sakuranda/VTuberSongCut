@@ -29,6 +29,7 @@ def test_login_replacement_preserves_previous_credentials_and_refresh(tmp_path, 
     monkeypatch.setenv("SONGCUT_BILIUP_URL", "http://test.invalid")
     monkeypatch.setenv("SONGCUT_RECORDINGS", str(tmp_path))
     monkeypatch.setenv("SONGCUT_CODEX", "missing-program")
+    monkeypatch.setenv("SONGCUT_ANTIGRAVITY", "missing-agy-program")
     monkeypatch.setenv("SONGCUT_SERVER", "0")
     real = connections.Biliup
     monkeypatch.setattr(connections, "Biliup", lambda login: real(login=login, transport=httpx.MockTransport(handle)))
@@ -52,6 +53,7 @@ def test_login_replacement_preserves_previous_credentials_and_refresh(tmp_path, 
         assert client.get("/api/connections").json()["biliup"]["connected"]
         assert client.get("/api/publishing").json()["accounts"] == [{"id":"3", "name":"账号 #3"}]
         assert client.post("/api/connections/codex/start").status_code == 422
+        assert client.post("/api/connections/antigravity/start").status_code == 422
 
 
 @pytest.mark.skipif(os.name != "posix", reason="uses shell test double")
@@ -81,3 +83,67 @@ exec sleep 20
         assert not state["pending"] and not state["code"] and not state["url"]
     finally:
         port.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses shell test double")
+def test_antigravity_no_browser_oauth_submit_cancel_and_logout(tmp_path, monkeypatch):
+    marker = tmp_path / "agy-authed"
+    exe = tmp_path / "mock-agy"
+    exe.write_text(f"""#!/bin/sh
+[ -z "$SONGCUT_SERVER_PASSWORD" ] || exit 9
+[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ] || exit 8
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+    [ -f "{marker}" ] && exit 0 || exit 1
+fi
+if [ "$1" = "logout" ]; then
+    rm -f "{marker}"
+    exit 0
+fi
+if [ "$1" = "login" ] && [ "$2" = "--no-browser" ]; then
+    echo "Open this URL in a browser to sign in with Google:"
+    echo "  https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
+    echo "Paste the authorization code (or full callback URL) and press Enter:"
+    IFS= read -r code
+    if [ "$code" = "valid-oauth-code-123" ]; then
+        touch "{marker}"
+        exit 0
+    fi
+    exit 1
+fi
+exit 2
+""")
+    exe.chmod(0o700)
+    monkeypatch.setenv("SONGCUT_SERVER_PASSWORD", "should-not-be-inherited")
+    monkeypatch.setenv("SONGCUT_CODEX", "missing-codex")
+    monkeypatch.setenv("SONGCUT_ANTIGRAVITY", str(exe))
+    monkeypatch.delenv("SONGCUT_BILIUP_URL", raising=False)
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(tmp_path))
+    monkeypatch.setenv("SONGCUT_SERVER", "0")
+    cfg = Settings(tmp_path, tmp_path / "data", tmp_path / "src", tmp_path / "model")
+    with TestClient(create_app(cfg)) as client:
+        client.headers["x-studio-token"] = client.get("/api/session").json()["token"]
+        initial = client.get("/api/connections").json()["antigravity"]
+        assert initial["installed"] and not initial["connected"] and not initial["pending"]
+
+        started = client.post("/api/connections/antigravity/start").json()["antigravity"]
+        assert started["pending"]
+        assert started["url"].startswith("https://accounts.google.com/o/oauth2/auth?")
+
+        cancelled = client.post("/api/connections/antigravity/cancel").json()["antigravity"]
+        assert not cancelled["pending"] and cancelled["url"] == ""
+
+        # Reject invalid authorization code without leaking the secret value in error output.
+        client.post("/api/connections/antigravity/start")
+        bad = client.post("/api/connections/antigravity/submit", json={"code": "wrong-secret-code"})
+        assert bad.status_code == 422 and "wrong-secret-code" not in bad.text
+
+        # Complete valid OAuth flow and verify logout clears connection state.
+        restarted = client.post("/api/connections/antigravity/start").json()["antigravity"]
+        assert restarted["pending"]
+        done = client.post("/api/connections/antigravity/submit", json={"code": "valid-oauth-code-123"})
+        assert done.status_code == 200 and "valid-oauth-code-123" not in done.text
+        assert done.json()["antigravity"]["connected"] and not done.json()["antigravity"]["pending"]
+        assert client.get("/api/publishing").json()["antigravity"] is True
+
+        logged_out = client.post("/api/connections/antigravity/logout").json()["antigravity"]
+        assert not logged_out["connected"]

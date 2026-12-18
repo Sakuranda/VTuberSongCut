@@ -511,3 +511,46 @@ def test_batch_retry_endpoint_queues_failed_and_degraded_drafts_only(local, monk
             sleep(0.05)
         assert draft(c)["song"]["title"] == "批量重试成功"
         assert c.post(QUEUE + "/identify-retry").json()["queued"] == 0
+
+
+def test_antigravity_cover_generation_selection_and_auto_failover(local):
+    calls = []
+
+    def dual_generate(exe, frame, dest, prompt, title, *, provider="codex"):
+        calls.append((provider, exe))
+        if provider == "codex" and len(calls) == 1:
+            raise RuntimeError("codex quota exceeded")
+        dest.write_bytes(f"{provider}-".encode() + frame.read_bytes())
+        return "双引擎歌名"
+
+    local.generate.side_effect = dual_generate
+    local.status["codex"] = False
+    local.status["antigravity"] = True
+    with local.open() as c:
+        service = c.app.state.publishing
+        service.connections.antigravity_exe = "mock-agy"
+
+        # 1. Explicit codex request fails cleanly when only Antigravity is logged in.
+        assert c.put(QUEUE + "/settings", json={"auto_cover": False, "cover_provider": "antigravity"}).json()["cover_provider"] == "antigravity"
+        d = export(c, local)
+        assert act(c, d, "cover", provider="codex").status_code == 422
+
+        # 2. Explicit Antigravity request generates cover via Antigravity.
+        covering = act(c, d, "cover", provider="antigravity")
+        assert covering.status_code == 200 and covering.json()["status"] == "covering"
+        service.covers.submit(lambda: None).result(timeout=5)
+        art = draft(c)
+        assert art["status"] == "review" and "Antigravity" in art["message"]
+        assert c.get(endpoint(d) + "/cover").content == b"antigravity-frame-export"
+        assert calls == [("antigravity", "mock-agy")]
+
+        # 3. Auto mode fails over from Codex to Antigravity when both are online and Codex errors.
+        calls.clear()
+        local.status["codex"] = True
+        assert c.put(QUEUE + "/settings", json={"auto_cover": True, "cover_provider": "auto"}).json()["cover_provider"] == "auto"
+        assert act(c, art, "cover").json()["status"] == "covering"
+        service.covers.submit(lambda: None).result(timeout=5)
+        recovered = draft(c)
+        assert recovered["status"] == "review" and "Antigravity" in recovered["message"]
+        assert calls == [("codex", "mock-codex"), ("antigravity", "mock-agy")]
+        local.submit.assert_not_called()

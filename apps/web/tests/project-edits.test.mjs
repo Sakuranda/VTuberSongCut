@@ -493,3 +493,71 @@ test("retryableSong flags transient API and busy failures and skips permanent or
     globalThis.fetch = old;
   }
 });
+
+test("antigravity OAuth links and explicit cover engine selection validate strictly", async () => {
+  const googleAuth =
+    "https://accounts.google.com/o/oauth2/auth?client_id=123&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback";
+  assert.equal(deviceLink(googleAuth, "antigravity"), googleAuth);
+  assert.equal(
+    deviceLink("https://antigravity.google/oauth-callback", "antigravity"),
+    "https://antigravity.google/oauth-callback",
+  );
+  // Cross-provider or untrusted links are rejected.
+  assert.equal(deviceLink(googleAuth, "codex"), "");
+  assert.equal(
+    deviceLink("https://auth.openai.com/codex/device", "antigravity"),
+    "",
+  );
+  for (const bad of [
+    "http://accounts.google.com/o/oauth2/auth",
+    "https://accounts.google.com:8443/o/oauth2/auth",
+    "https://accounts.google.com.evil.example/o/oauth2/auth",
+    "https://user:pass@accounts.google.com/o/oauth2/auth",
+  ]) {
+    assert.equal(deviceLink(bad, "antigravity"), "");
+  }
+
+  const old = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    if (url === "/api/session") return Response.json({ token: "mock" });
+    calls.push([
+      url,
+      init.method,
+      init.headers.has("X-Studio-Token"),
+      init.body ? JSON.parse(init.body) : null,
+    ]);
+    return Response.json({ token: "mock" });
+  };
+  try {
+    await api.antigravityLogin("start");
+    await api.antigravitySubmit("oauth-code-xyz");
+    await api.antigravityLogin("cancel");
+    await api.generateCover(readyDraft, "cover", "antigravity");
+    await api.generateCover(readyDraft, "cover", "codex");
+    assert.deepEqual(calls, [
+      ["/api/connections/antigravity/start", "POST", true, null],
+      [
+        "/api/connections/antigravity/submit",
+        "POST",
+        true,
+        { code: "oauth-code-xyz" },
+      ],
+      ["/api/connections/antigravity/cancel", "POST", true, null],
+      [
+        "/api/publishing/d1/cover",
+        "POST",
+        true,
+        { revision: 3, provider: "antigravity" },
+      ],
+      [
+        "/api/publishing/d1/cover",
+        "POST",
+        true,
+        { revision: 3, provider: "codex" },
+      ],
+    ]);
+  } finally {
+    globalThis.fetch = old;
+  }
+});
