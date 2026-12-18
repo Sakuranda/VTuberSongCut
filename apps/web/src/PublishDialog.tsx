@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Camera, Download, Scissors, Send, Sparkles } from "lucide-react";
+import {
+  Camera,
+  Check,
+  Download,
+  Scissors,
+  Send,
+  Sparkles,
+} from "lucide-react";
 import { api, downloadLink } from "./api";
 import type {
   CoverProvider,
@@ -11,6 +18,7 @@ import type {
 } from "./api";
 import { Modal } from "./Output";
 import { SongEditor } from "./SongEditor";
+import { SubtitleReview } from "./SubtitleReview";
 import { errorText } from "./RecordingLibrary";
 import {
   activeDraft,
@@ -90,8 +98,8 @@ function CommonFields({
             value={copy}
             onChange={(e) => setCopy(Number(e.target.value))}
           >
-            <option value={2}>转载</option>
             <option value={1}>自制</option>
+            <option value={2}>转载</option>
           </select>
         </label>
       </div>
@@ -104,10 +112,13 @@ function CommonFields({
             defaultValue={values.source}
             placeholder={
               defaults
-                ? "留空时尝试使用录播对应的直播间地址"
+                ? "填写原直播间或原视频链接"
                 : "粘贴直播间或原视频地址"
             }
           />
+          <small>
+            注：B 站官方会对「转载」稿件强制把此链接加到简介第一行；如需仅保留下方所填简介，请选择「自制」。
+          </small>
         </label>
       )}
       <div>
@@ -345,6 +356,9 @@ export function DraftReview({
 }) {
   const [songEdits, setSongEdits] = useState<SongEdits | null>(null);
   const [titleEdit, setTitleEdit] = useState<string | null>(null);
+  const [coverFeedback, setCoverFeedback] = useState(
+    initial.cover_feedback ?? "",
+  );
   const { dirty, setDirty, busy, setBusy, error, setError, close } = useChanges(
     onClose,
     !!songEdits,
@@ -419,6 +433,7 @@ export function DraftReview({
       | "cover"
       | "cover-codex"
       | "cover-antigravity"
+      | "cover-approve"
       | "submit"
       | "edit"
       | "identify",
@@ -450,6 +465,7 @@ export function DraftReview({
         cover: "请求生成封面…",
         "cover-codex": "请求 Codex 生成封面…",
         "cover-antigravity": "请求 Antigravity 生成封面…",
+        "cover-approve": "确认封面中…",
         submit: "提交中…",
         edit: "打开剪辑台…",
       }[action],
@@ -486,12 +502,29 @@ export function DraftReview({
         current = await api.prepareDraft({ ...project, revision }, draft.clip_id);
       }
       if (action === "identify") current = await api.identifySong(current);
-      if (action === "frame" || action === "cover")
-        current = await api.generateCover(current, action);
+      if (action === "frame") current = await api.generateCover(current, "frame");
+      if (action === "cover")
+        current = await api.generateCover(
+          current,
+          "cover",
+          undefined,
+          coverFeedback,
+        );
       if (action === "cover-codex")
-        current = await api.generateCover(current, "cover", "codex");
+        current = await api.generateCover(
+          current,
+          "cover",
+          "codex",
+          coverFeedback,
+        );
       if (action === "cover-antigravity")
-        current = await api.generateCover(current, "cover", "antigravity");
+        current = await api.generateCover(
+          current,
+          "cover",
+          "antigravity",
+          coverFeedback,
+        );
+      if (action === "cover-approve") current = await api.approveCover(current);
       if (action === "submit") current = await api.submitDraft(current);
       setDraft(current);
       setFormRevision(current.revision);
@@ -560,7 +593,18 @@ export function DraftReview({
             </p>
           )}
           <div className="publish-cover">
-            <h3>投稿封面</h3>
+            <div className="section-head">
+              <h3>投稿封面</h3>
+              {draft.has_cover && (
+                <span
+                  data-song={
+                    draft.cover_review_required ? "uncertain" : "matched"
+                  }
+                >
+                  {draft.cover_review_required ? "待人工确认" : "封面已确认"}
+                </span>
+              )}
+            </div>
             {draft.has_cover ? (
               <a
                 href={api.draftAsset(draft, "cover")}
@@ -574,7 +618,29 @@ export function DraftReview({
                 {draft.status === "covering" ? "正在生成封面…" : "尚未选择封面"}
               </div>
             )}
+            {(data.codex || data.antigravity) && !finalDraft(draft) && (
+              <label className="field">
+                修改意见（选填，不满意当前封面时可描述修改点后点击重新生成）
+                <textarea
+                  rows={2}
+                  value={coverFeedback}
+                  disabled={!canCover}
+                  onChange={(e) => setCoverFeedback(e.target.value)}
+                  placeholder="例如：把歌名文字放大放中间、背景换成暖色星空舞台、去掉多余小字…"
+                />
+              </label>
+            )}
             <div className="nas-actions">
+              {draft.cover_review_required && draft.has_cover && (
+                <button
+                  className="primary"
+                  disabled={!canCover}
+                  onClick={() => void act("cover-approve")}
+                >
+                  <Check size={15} />
+                  确认使用此封面
+                </button>
+              )}
               <button disabled={!canCover} onClick={() => void act("frame")}>
                 <Camera size={15} />
                 使用视频截图
@@ -583,17 +649,19 @@ export function DraftReview({
                 <>
                   <button
                     disabled={!canCover}
-                    onClick={() => void act("cover-codex")}
-                  >
-                    <Sparkles size={15} />
-                    Codex 生成
-                  </button>
-                  <button
-                    disabled={!canCover}
                     onClick={() => void act("cover-antigravity")}
                   >
                     <Sparkles size={15} />
-                    Antigravity 生成
+                    {coverFeedback.trim()
+                      ? "Antigravity 按意见重生成"
+                      : "Antigravity 生成"}
+                  </button>
+                  <button
+                    disabled={!canCover}
+                    onClick={() => void act("cover-codex")}
+                  >
+                    <Sparkles size={15} />
+                    {coverFeedback.trim() ? "Codex 按意见重生成" : "Codex 生成"}
                   </button>
                 </>
               ) : data.antigravity ? (
@@ -602,9 +670,11 @@ export function DraftReview({
                   onClick={() => void act("cover-antigravity")}
                 >
                   <Sparkles size={15} />
-                  {draft.has_cover
-                    ? "Antigravity 重新生成"
-                    : "Antigravity 生成封面"}
+                  {coverFeedback.trim()
+                    ? "Antigravity 按意见重生成"
+                    : draft.has_cover
+                      ? "Antigravity 重新生成"
+                      : "Antigravity 生成封面"}
                 </button>
               ) : (
                 <button
@@ -614,16 +684,23 @@ export function DraftReview({
                   }
                 >
                   <Sparkles size={15} />
-                  {draft.has_cover
-                    ? data.codex
-                      ? "Codex 重新生成"
-                      : "重新生成"
-                    : data.codex
-                      ? "Codex 生成封面"
-                      : "生成封面"}
+                  {coverFeedback.trim()
+                    ? "按意见重新生成"
+                    : draft.has_cover
+                      ? data.codex
+                        ? "Codex 重新生成"
+                        : "重新生成"
+                      : data.codex
+                        ? "Codex 生成封面"
+                        : "生成封面"}
                 </button>
               )}
             </div>
+            {draft.cover_review_required && (
+              <p className="hint">
+                点击封面可查看高清原图。满意请点「确认使用此封面」解锁投稿，不满意可填写修改意见继续迭代。
+              </p>
+            )}
             {!data.codex && !data.antigravity && (
               <p className="hint">
                 Codex 与 Antigravity 暂不可用，可用视频截图作为封面。
@@ -640,6 +717,24 @@ export function DraftReview({
               edits={songEdits}
               onChange={setSongEdits}
               onIdentify={() => void act("identify")}
+            />
+          )}
+          {!finalDraft(draft) && (
+            <SubtitleReview
+              project={project}
+              clip={clip}
+              draft={draft}
+              disabled={readOnly}
+              onApplyAndRender={async (updatedProject) => {
+                setProject(updatedProject);
+                const nextDraft = await api.prepareDraft(
+                  updatedProject,
+                  draft.clip_id,
+                );
+                setDraft(nextDraft);
+                setFormRevision(nextDraft.revision);
+                refresh();
+              }}
             />
           )}
           <form

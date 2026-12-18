@@ -607,3 +607,81 @@ def test_editor_song_rename_and_cut_sync_update_library_cleanly(local):
         # Running sync again is a no-op once all clips match their rendered MP4s.
         assert c.post("/api/projects/show/sync", json={"revision": rev2}).json()["queued"] == 0
         local.submit.assert_not_called()
+
+
+def test_default_copyright_is_self_made_and_ai_cover_requires_human_approval_with_feedback_loop(
+    local, monkeypatch
+):
+    feedbacks = []
+
+    def generate_with_feedback(
+        exe, frame, dest, prompt, title, *, provider="codex", feedback="", previous_cover=None
+    ):
+        feedbacks.append((provider, feedback, previous_cover is not None and previous_cover.is_file()))
+        dest.write_bytes(f"v{len(feedbacks)}-".encode() + frame.read_bytes())
+        return ""
+
+    local.generate.side_effect = generate_with_feedback
+    local.status["antigravity"] = True
+    with local.open() as c:
+        service = c.app.state.publishing
+        service.connections.antigravity_exe = "mock-agy"
+        # 1. Default copyright is 1 (自制) with empty source so no live-room URL is prepended by Bilibili.
+        defaults = c.get(QUEUE).json()["settings"]
+        assert defaults["copyright"] == 1 and defaults["source"] == ""
+
+        d = export(c, local)
+        service.covers.submit(lambda: None).result(timeout=5)
+        generated = draft(c)
+        assert generated["copyright"] == 1 and generated["source"] == ""
+        assert generated["cover_review_required"] is True
+
+        # 2. Cannot submit while AI cover has not been reviewed/approved by the user.
+        ready_meta = {**METADATA, "copyright": 1, "source": "", "revision": generated["revision"]}
+        saved = c.put(endpoint(d), json=ready_meta).json()
+        blocked = act(c, saved, confirmed=True)
+        assert blocked.status_code == 422 or ("确认" in blocked.json().get("message", ""))
+        local.submit.assert_not_called()
+
+        # 3. User submits revision feedback -> passes previous cover + feedback to Antigravity.
+        latest = draft(c)
+        regen = act(c, latest, "cover", provider="antigravity", feedback="歌名居中放大，暖色背景")
+        assert regen.status_code == 200 and regen.json()["status"] == "covering"
+        service.covers.submit(lambda: None).result(timeout=5)
+        revised = draft(c)
+        assert revised["cover_review_required"] is True
+        assert revised["cover_feedback"] == "歌名居中放大，暖色背景"
+        assert feedbacks[-1] == ("antigravity", "歌名居中放大，暖色背景", True)
+        assert c.get(endpoint(d) + "/cover").content == b"v2-frame-export"
+
+        # 4. Approving the cover unlocks Bilibili submission with empty copyright_source.
+        approved = act(c, revised, "cover-approve").json()
+        assert approved["cover_review_required"] is False
+        submitted = act(c, approved, confirmed=True).json()
+        assert submitted["status"] == "submitted"
+        assert local.submit.call_args.kwargs["copyright"] == 1
+        assert local.submit.call_args.kwargs["source"] == ""
+
+    # 5. Also verify video subtitle LRC fetch, roundtrip formatting, and subtitle save invalidation.
+    monkeypatch.setattr(
+        "studio.song_lyrics.fetch_synced_lrc",
+        lambda title, artist="": ("[00:05.00]第一句测试歌词\n[00:10.50]第二句测试歌词\n[00:16.00]第三句测试歌词", "LRCLIB"),
+    )
+    with local.open() as c:
+        c.app.state.studio.store.create(local.project.model_copy(update={"id": "subproj"}))
+        fetched = c.post("/api/projects/subproj/clips/song/lyrics/fetch", json={"title": "做你的猫"})
+        assert fetched.status_code == 200 and fetched.json()["source"] == "LRCLIB"
+        updated_proj = c.put(
+            "/api/projects/subproj/clips/song/subtitles",
+            json={
+                "revision": 0,
+                "lrc": fetched.json()["lrc"],
+                "offset_ms": 1000,
+                "enabled": True,
+                "layout": "double",
+            },
+        )
+        assert updated_proj.status_code == 200
+        lrc_back = c.get("/api/projects/subproj/clips/song/lyrics/lrc").json()
+        assert lrc_back["lines"] == 3 and lrc_back["subtitle"]["enabled"] is True
+        assert "[00:06.00]第一句测试歌词" in lrc_back["lrc"]

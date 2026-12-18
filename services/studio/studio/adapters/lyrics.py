@@ -43,6 +43,26 @@ def ass_time(ms: int) -> str:
     return f"{hours}:{minute:02}:{sec:02}.{cs:02}"
 
 
+def lrc_stamp(ms: int) -> str:
+    centiseconds = max(0, round(ms / 10))
+    seconds, cs = divmod(centiseconds, 100)
+    minutes, sec = divmod(seconds, 60)
+    return f"[{minutes:02}:{sec:02}.{cs:02}]"
+
+
+def format_lrc(clip: Clip) -> str:
+    rows: list[str] = []
+    for cue in sorted(clip.lyrics, key=lambda c: c.start_ms):
+        if cue.end_ms <= clip.start_ms or cue.start_ms >= clip.end_ms:
+            continue
+        rel_ms = max(0, cue.start_ms - clip.start_ms)
+        for part in cue.text.splitlines():
+            clean = part.strip()
+            if clean:
+                rows.append(f"{lrc_stamp(rel_ms)}{clean}")
+    return "\n".join(rows)
+
+
 def escape_ass(text: str) -> str:
     # Strip override syntax from user-supplied lyrics and normalize line breaks.
     return text.replace("\\", "＼").replace("{", "｛").replace("}", "｝").replace("\r", "").replace("\n", " ")

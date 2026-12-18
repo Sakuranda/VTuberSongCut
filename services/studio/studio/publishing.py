@@ -79,7 +79,7 @@ class Fields(Record):
     tid: int = Field(default=31, ge=1)
     account: str = ""
     cover_prompt: str = "保留主播形象，突出舞台灯光和现场演唱氛围。只在曲名明确时加上简洁清晰的中文歌名。"
-    copyright: int = Field(default=2, ge=1, le=2)
+    copyright: int = Field(default=1, ge=1, le=2)
     source: str = ""
 
 
@@ -147,6 +147,7 @@ class Revision(Record):
 
 class CoverRequest(Revision):
     provider: CoverEngine | None = None
+    feedback: str = Field(default="", max_length=1000)
 
 
 class Edits(Fields, Revision):
@@ -180,6 +181,7 @@ class Publishing:
             ("/publishing/{ident}/identify", self.identify, "POST"),
             ("/publishing/{ident}/song", self.edit_song, "PUT"),
             ("/publishing/{ident}/cover", self.generate, "POST"),
+            ("/publishing/{ident}/cover-approve", self.approve_cover, "POST"),
             ("/publishing/{ident}/frame", self.frame, "POST"),
             ("/publishing/{ident}/submit", self.submit, "POST"),
             ("/publishing/{ident}/{asset}", self.asset, "GET"),
@@ -297,7 +299,7 @@ class Publishing:
     def settings(self):
         with self.store.connect() as db:
             row = db.execute("SELECT data FROM publish_defaults WHERE id=1").fetchone()
-        return Defaults.model_validate_json(row[0]) if row else Defaults(source=os.getenv("SONGCUT_SOURCE_URL", ""))
+        return Defaults.model_validate_json(row[0]) if row else Defaults()
 
     def save_settings(self, body: Defaults):
         if not body.title_template.strip() or re.search(r"[{}]", PLACEHOLDERS.sub("", body.title_template)):
@@ -337,6 +339,8 @@ class Publishing:
         result.update(song=song.model_dump(), filename=filename(d["title"]),
                       has_video=bool(d["_video"] and Path(d["_video"]).is_file()),
                       has_cover=self._cover(d).is_file(), clip_title=clip.title,
+                      subtitle_enabled=bool(clip.subtitle.enabled and clip.lyrics),
+                      subtitle_lines=len(clip.lyrics),
                       start_ms=clip.start_ms, end_ms=clip.end_ms, source_name=project.source_name)
         if clip in project.clips:
             result["project_revision"] = project.revision
@@ -405,7 +409,10 @@ class Publishing:
                 )
                 d.update(id=uid(), revision=0, project_id=project.id, clip_id=clip.id,
                          _template=defaults.title_template, _custom_title=False, scheduled_at=None)
-                d["source"] = d["source"] or os.getenv("SONGCUT_SOURCE_URL", "")
+                if d.get("copyright") == 2:
+                    d["source"] = d["source"] or os.getenv("SONGCUT_SOURCE_URL", "")
+                else:
+                    d["source"] = ""
             self._clear_retry(d["id"])
             d.pop("_song_retries", None)
             song = Song.model_validate(d.get("song") or {})
@@ -426,6 +433,8 @@ class Publishing:
             if not d["_custom_title"]:
                 d["title"] = render_title(d["_template"], project, clip, lyric=song.lyric)
             d["_auto_identify"] = defaults.auto_identify and DEFAULT_TITLE.fullmatch(clip.title) is not None
+            d["cover_review_required"] = False
+            d["_ai_cover"] = False
             d.update(project_revision=project.revision, _clip=clip.model_dump(), _video="", _auto=defaults.auto_cover)
             self._write(db, d, "preparing", "正在准备 MP4 和视频截图")
         return d
@@ -766,7 +775,20 @@ class Publishing:
             self._snapshot(d, self._cover(d))
         except Exception:
             return self._finish(d, "failed", "截取失败，请检查成片后重试")
-        return self._finish(d, "review", "已更新视频截图，请复核")
+        d["cover_review_required"] = False
+        d["_ai_cover"] = False
+        d.pop("cover_feedback", None)
+        return self._finish(d, "review", "已切换为视频截图封面，请复核")
+
+    def approve_cover(self, ident: str, body: Revision):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            d = self._read(db, ident, body.revision)
+            if not self._cover(d).is_file():
+                raise ValueError("尚未生成可确认的封面图片")
+            d["cover_review_required"] = False
+            self._write(db, d, d["status"], "封面已人工确认，可提交投稿")
+        return self._view(d)
 
     def generate(self, ident: str, body: CoverRequest):
         providers = self._available_cover_providers(body.provider)
@@ -777,24 +799,47 @@ class Publishing:
             if target == "antigravity":
                 raise ValueError("请先在账号连接中登录 Antigravity")
             raise ValueError("请先在账号连接中登录 Codex 或 Antigravity")
-        return self._start_cover(self._claim_cover(ident, body), providers)
+        return self._start_cover(self._claim_cover(ident, body), providers, body.feedback.strip())
 
-    def _start_cover(self, d, providers: list[CoverEngine] | None = None):
+    def _start_cover(
+        self,
+        d,
+        providers: list[CoverEngine] | None = None,
+        feedback: str = "",
+    ):
         chain = providers or ["codex"]
         label = _COVER_LABELS.get(chain[0], "AI")
-        view = self._finish(d, "covering", f"{label} 正在生成封面")
-        self.covers.submit(self._generate, d, chain)
+        if feedback:
+            d["cover_feedback"] = feedback
+        action_text = f"{label} 正在按修改意见重新生成封面" if feedback else f"{label} 正在生成封面"
+        view = self._finish(d, "covering", action_text)
+        self.covers.submit(self._generate, d, chain, feedback)
         return view
 
-    def _generate(self, d, providers: list[CoverEngine] | None = None):
+    def _generate(
+        self,
+        d,
+        providers: list[CoverEngine] | None = None,
+        feedback: str = "",
+    ):
         chain = providers or ["codex"]
         last_label = _COVER_LABELS.get(chain[-1], "AI")
+        prev_cover = self._cover(d) if (feedback and d.get("_ai_cover") and self._cover(d).is_file()) else None
         for idx, provider in enumerate(chain):
             label = _COVER_LABELS.get(provider, "AI")
             try:
                 with TemporaryDirectory() as tmp:
                     frame = Path(tmp) / "frame.jpg"
                     self._snapshot(d, frame)
+                    prev_copy = None
+                    if prev_cover is not None and prev_cover.is_file():
+                        prev_copy = Path(tmp) / "prev.jpg"
+                        Path(prev_copy).write_bytes(prev_cover.read_bytes())
+                    extra_kw: dict[str, object] = {}
+                    if feedback:
+                        extra_kw["feedback"] = feedback
+                    if prev_copy is not None:
+                        extra_kw["previous_cover"] = prev_copy
                     if provider == "antigravity":
                         exe = getattr(self.connections, "antigravity_exe", None) or "agy"
                         name = cover.generate(
@@ -804,6 +849,7 @@ class Publishing:
                             d["cover_prompt"],
                             d["title"],
                             provider="antigravity",
+                            **extra_kw,
                         )
                     else:
                         name = cover.generate(
@@ -812,12 +858,19 @@ class Publishing:
                             self._cover(d),
                             d["cover_prompt"],
                             d["title"],
+                            **extra_kw,
                         )
                 clip = Clip.model_validate(d["_clip"])
                 if name and not d.get("song") and not d["_custom_title"] and re.fullmatch(r"演唱片段 \d+|未命名歌曲", clip.title):
                     d["title"] = render_title(d["_template"], self.store.get(d["project_id"]), clip, name)
                     self._named_copy(d)
-                self._finish(d, "review", f"已由 {label} 生成封面，请检查图片和曲名")
+                d["_ai_cover"] = True
+                d["cover_review_required"] = True
+                self._finish(
+                    d,
+                    "review",
+                    f"已由 {label} 生成封面，请复核封面效果（可提修改意见重生成，确认后解锁投稿）",
+                )
                 return
             except Exception:
                 log.exception("Cannot generate cover via %s for draft %s", provider, d["id"])
@@ -838,6 +891,8 @@ class Publishing:
                                                                (d["project_id"],)).fetchone()[0])
             if d["status"] != "review" or Clip.model_validate(d["_clip"]) not in project.clips:
                 raise ConflictError("成片未准备好或原片段已修改，请重新导出并复核")
+            if d.get("cover_review_required"):
+                raise ValueError("请先复核并确认当前生成的封面，或切换为视频截图后再提交投稿")
             self._write(db, d, "submitting", "正在交给 biliup")
         try:
             with self.connections.lock:

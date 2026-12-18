@@ -181,3 +181,42 @@ def test_antigravity_rejects_unmodified_frame_copy_as_cover(tmp_path, ffmpeg, mo
     with pytest.raises(RuntimeError, match="Antigravity"):
         cover.generate(str(exe), frame, dest, "", "", provider="antigravity")
     assert dest.read_bytes() == b"existing-cover"
+
+
+def test_antigravity_iterative_feedback_passes_previous_cover_and_rejects_unmodified_previous(
+    tmp_path, ffmpeg, monkeypatch
+):
+    if os.name != "posix":
+        pytest.skip("executable test scripts require POSIX")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    frame, prev, dest = tmp_path / "frame.jpg", tmp_path / "prev.jpg", tmp_path / "cover.jpg"
+    encode(ffmpeg, frame, "color=c=red:s=160x240")
+    encode(ffmpeg, prev, "color=c=blue:s=320x180")
+    revised = tmp_path / "revised.jpg"
+    encode(ffmpeg, revised, "color=c=yellow:s=320x180")
+    exe = tmp_path / "mock-agy-revise"
+    exe.write_text(f"#!{sys.executable}\n" + dedent(f"""
+        import sys, shutil
+        from pathlib import Path
+        args = sys.argv[1:]
+        prompt = args[args.index("-p") + 1]
+        work = Path.cwd()
+        assert (work / "frame.jpg").is_file()
+        assert (work / "previous_cover.jpg").is_file()
+        assert "把歌名放大" in prompt and "previous_cover.jpg" in prompt
+        shutil.copyfile({str(revised)!r}, work / "cover.jpg")
+        print('{{"status":"SUCCESS","structured_output":{{"song_title":""}}}}')
+    """), encoding="utf-8")
+    exe.chmod(0o700)
+    cover.generate(
+        str(exe),
+        frame,
+        dest,
+        "舞台灯光",
+        "《做你的猫》",
+        provider="antigravity",
+        feedback="把歌名放大",
+        previous_cover=prev,
+    )
+    rgb = pixels(ffmpeg, dest)
+    assert rgb[0] > 200 and rgb[1] > 200

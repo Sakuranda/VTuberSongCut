@@ -146,6 +146,8 @@ export function reviewIssue(
     return "剪辑工程已更新，请重新准备成片。";
   if (!d.has_video) return "请先准备成片。";
   if (!d.has_cover) return "请生成封面或使用视频截图。";
+  if (d.cover_review_required)
+    return "请先复核并确认当前生成的封面，或输入修改意见重新生成。";
   if (d.status !== "review") return "当前稿件尚未就绪。";
   if (!data.ready) return data.message || "投稿服务尚未就绪。";
   if (!data.accounts.some((a) => a.id === d.account))

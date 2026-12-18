@@ -10,6 +10,7 @@ from threading import Lock
 from typing import Literal
 from uuid import uuid4
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Form
+from pydantic import Field
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
@@ -22,6 +23,7 @@ from .store import Store, ConflictError
 from .jobs import JobRunner
 from .service import Studio, preview_path
 from .adapters.autoslicer import AutoSlicerDetector
+from .adapters.lyrics import format_lrc, parse_lrc
 from .adapters.media import FFmpegMedia
 from .adapters.waveform import waveform
 from .model_library import ModelLibrary, ModelInfo, MAX_MODEL_BYTES
@@ -45,6 +47,23 @@ class SaveProject(Record):
 class ImportLyrics(Record):
     text: str
     offset_ms: int = 0
+
+
+class FetchLyrics(Record):
+    title: str = Field(default="", max_length=120)
+    artist: str = Field(default="", max_length=120)
+
+
+class UpdateSubtitles(Record):
+    revision: int
+    lrc: str = Field(default="", max_length=200000)
+    offset_ms: int = 0
+    enabled: bool = False
+    layout: Literal["single", "double", "ktv"] = "single"
+    font_size: int = Field(default=52, ge=16, le=100)
+    margin_bottom: int = Field(default=64, ge=0, le=400)
+    color: str = Field(default="#FFFFFF", pattern=r"^#[0-9a-fA-F]{6}$")
+    highlight: str = Field(default="#FFE066", pattern=r"^#[0-9a-fA-F]{6}$")
 
 
 class CreateDataset(Record):
@@ -242,7 +261,55 @@ def create_app(settings: Settings | None = None):
 
     @app.post("/api/projects/{ident}/clips/{clip_id}/lyrics")
     def lyrics(ident: str, clip_id: str, body: ImportLyrics) -> Project:
-        return studio.lyrics(ident, clip_id, body.text, body.offset_ms)
+        saved = studio.lyrics(ident, clip_id, body.text, body.offset_ms)
+        if publishing:
+            publishing.on_project_saved(saved)
+        return saved
+
+    @app.get("/api/projects/{ident}/clips/{clip_id}/lyrics/lrc")
+    def clip_lrc(ident: str, clip_id: str):
+        project = store.get(ident)
+        clip = studio.find_clip(project, clip_id)
+        return {
+            "lrc": format_lrc(clip),
+            "lines": len(clip.lyrics),
+            "subtitle": clip.subtitle.model_dump(),
+        }
+
+    @app.post("/api/projects/{ident}/clips/{clip_id}/lyrics/fetch")
+    def fetch_clip_lrc(ident: str, clip_id: str, body: FetchLyrics):
+        from . import song_lyrics
+        project = store.get(ident)
+        clip = studio.find_clip(project, clip_id)
+        title = (body.title or clip.title).strip()
+        artist = (body.artist or clip.original_artist).strip()
+        if not title:
+            raise ValueError("请先填写歌名再获取 LRC 歌词")
+        lrc, provider = song_lyrics.fetch_synced_lrc(title, artist)
+        if not lrc:
+            raise ValueError("未找到匹配的带时间轴 LRC 歌词，可导入本地 .lrc 文件或手动粘贴")
+        return {"lrc": lrc, "source": provider}
+
+    @app.put("/api/projects/{ident}/clips/{clip_id}/subtitles")
+    def update_clip_subtitles(ident: str, clip_id: str, body: UpdateSubtitles) -> Project:
+        project = store.get(ident)
+        clip = studio.find_clip(project, clip_id)
+        if body.lrc.strip():
+            clip.lyrics = parse_lrc(body.lrc, clip.start_ms + body.offset_ms, project.duration_ms)
+        else:
+            clip.lyrics = []
+        if body.enabled and not clip.lyrics:
+            raise ValueError("开启视频硬字幕前，请先填写或拉取带时间标签的 LRC 歌词")
+        clip.subtitle.enabled = body.enabled
+        clip.subtitle.layout = body.layout
+        clip.subtitle.font_size = body.font_size
+        clip.subtitle.margin_bottom = body.margin_bottom
+        clip.subtitle.color = body.color
+        clip.subtitle.highlight = body.highlight
+        saved = store.save(project, body.revision)
+        if publishing:
+            publishing.on_project_saved(saved)
+        return saved
 
     @app.get("/api/projects/{ident}/media")
     def source_media(ident: str):

@@ -199,6 +199,7 @@ export interface Connections {
     url: string;
     message: string;
   };
+  proxy?: string;
   biliup: { configured: boolean; connected: boolean; message: string };
 }
 export interface RecordingLibrary {
@@ -268,6 +269,10 @@ export interface Draft extends PublishEdits {
   message: string;
   project_revision: number;
   has_cover: boolean;
+  cover_review_required?: boolean;
+  cover_feedback?: string;
+  subtitle_enabled?: boolean;
+  subtitle_lines?: number;
   has_video: boolean;
   source_name: string;
   clip_title: string;
@@ -435,6 +440,8 @@ export const api = {
     post<Connections>(`/connections/antigravity/${action}`),
   antigravitySubmit: (code: string) =>
     post<Connections>("/connections/antigravity/submit", { code }),
+  saveAiProxy: (proxy: string) =>
+    put<Connections>("/connections/proxy", { proxy }),
   biliupLogin: (username: string, password: string) =>
     put<Connections>("/connections/biliup", { username, password }),
   recordings: (signal?: AbortSignal) =>
@@ -476,11 +483,53 @@ export const api = {
     draft: Draft,
     action: "frame" | "cover",
     provider?: CoverEngine,
+    feedback?: string,
   ) =>
     post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/${action}`, {
       revision: draft.revision,
       ...(action === "cover" && provider ? { provider } : {}),
+      ...(action === "cover" && feedback?.trim()
+        ? { feedback: feedback.trim() }
+        : {}),
     }),
+  approveCover: (draft: Draft) =>
+    post<Draft>(
+      `/publishing/${encodeURIComponent(draft.id)}/cover-approve`,
+      { revision: draft.revision },
+    ),
+  clipLrc: (projectId: string, clipId: string, signal?: AbortSignal) =>
+    request<{ lrc: string; lines: number; subtitle: Subtitle }>(
+      `/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/lyrics/lrc`,
+      { signal },
+    ),
+  fetchClipLrc: (
+    projectId: string,
+    clipId: string,
+    title = "",
+    artist = "",
+  ) =>
+    post<{ lrc: string; source: string }>(
+      `/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/lyrics/fetch`,
+      { title, artist },
+    ),
+  saveClipSubtitles: (
+    project: Project,
+    clipId: string,
+    payload: {
+      lrc: string;
+      offset_ms: number;
+      enabled: boolean;
+      layout: Subtitle["layout"];
+      font_size: number;
+      margin_bottom: number;
+      color: string;
+      highlight: string;
+    },
+  ) =>
+    put<Project>(
+      `/projects/${encodeURIComponent(project.id)}/clips/${encodeURIComponent(clipId)}/subtitles`,
+      { revision: project.revision, ...payload },
+    ),
   submitDraft: (draft: Draft) =>
     post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/submit`, {
       revision: draft.revision,

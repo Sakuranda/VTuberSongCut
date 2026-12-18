@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { Captions, Music2, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Captions, DownloadCloud, Music2, Trash2 } from "lucide-react";
+import { api } from "./api";
 import type { Clip } from "./api";
 import { formatTimecode as format } from "./editing";
 import type { useRecording } from "./useRecording";
@@ -20,7 +21,43 @@ export function Inspector({
   const [lrc, setLrc] = useState("");
   const [offset, setOffset] = useState(0);
   const [lyricsTab, setLyricsTab] = useState(false);
-  const { blocked, locked: busy, capabilities: caps } = studio;
+  const [fetchingLrc, setFetchingLrc] = useState(false);
+  const { project, blocked, locked: busy, capabilities: caps } = studio;
+  useEffect(() => {
+    if (!project || !lyricsTab) return;
+    const ctrl = new AbortController();
+    api
+      .clipLrc(project.id, clip.id, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted && res.lrc) {
+          setLrc(res.lrc);
+          setOffset(0);
+        }
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [project?.id, clip.id, clip.lyrics.length, lyricsTab]);
+  async function fetchOnlineLrc() {
+    if (!project || fetchingLrc) return;
+    setFetchingLrc(true);
+    studio.setError("");
+    try {
+      const res = await api.fetchClipLrc(
+        project.id,
+        clip.id,
+        clip.title,
+        clip.original_artist,
+      );
+      setLrc(res.lrc);
+      setOffset(0);
+    } catch (err) {
+      studio.setError(
+        err instanceof Error ? err.message : "未能在线获取到 LRC 歌词。",
+      );
+    } finally {
+      setFetchingLrc(false);
+    }
+  }
   const fail = () => studio.setError("读取歌词失败，请选择本地 LRC 文本文件。");
   const importLyrics = () =>
     studio.lyrics(clip, lrc, Math.round(offset * 1000));
@@ -86,6 +123,15 @@ export function Inspector({
         </div>
       ) : (
         <div className="inspector-content">
+          <button
+            type="button"
+            className="button full"
+            disabled={blocked || fetchingLrc || !clip.title.trim()}
+            onClick={() => void fetchOnlineLrc()}
+          >
+            <DownloadCloud size={15} />
+            {fetchingLrc ? "在线拉取中…" : "按歌名在线拉取 LRC 歌词"}
+          </button>
           <label className="field file-pick">
             导入 .lrc 文件
             <input

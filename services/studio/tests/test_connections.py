@@ -147,3 +147,33 @@ exit 2
 
         logged_out = client.post("/api/connections/antigravity/logout").json()["antigravity"]
         assert not logged_out["connected"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses shell test double")
+def test_ai_proxy_persists_masks_secret_and_passes_only_to_ai_clis(tmp_path, monkeypatch):
+    proxy_seen = tmp_path / "proxy.txt"
+    exe = tmp_path / "mock-agy-proxy"
+    exe.write_text(f"""#!/bin/sh
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+    printf '%s' "$HTTPS_PROXY" > "{proxy_seen}"
+    [ "$HTTPS_PROXY" = "http://user:topsecret@192.168.31.133:7890" ] && exit 0 || exit 1
+fi
+exit 1
+""")
+    exe.chmod(0o700)
+    monkeypatch.setenv("SONGCUT_CODEX", "missing-codex")
+    monkeypatch.setenv("SONGCUT_ANTIGRAVITY", str(exe))
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(tmp_path))
+    monkeypatch.setenv("SONGCUT_SERVER", "0")
+    cfg = Settings(tmp_path, tmp_path / "data", tmp_path / "src", tmp_path / "model")
+    with TestClient(create_app(cfg)) as client:
+        client.headers["x-studio-token"] = client.get("/api/session").json()["token"]
+        assert client.put("/api/connections/proxy", json={"proxy": "not-a-valid-proxy"}).status_code == 422
+        res = client.put("/api/connections/proxy", json={"proxy": "http://user:topsecret@192.168.31.133:7890"})
+        assert res.status_code == 200
+        assert "topsecret" not in res.text
+        assert res.json()["proxy"] == "http://user:***@192.168.31.133:7890"
+        assert res.json()["antigravity"]["connected"] is True
+        assert proxy_seen.read_text() == "http://user:topsecret@192.168.31.133:7890"
+        cleared = client.put("/api/connections/proxy", json={"proxy": ""})
+        assert cleared.status_code == 200 and cleared.json()["proxy"] == ""

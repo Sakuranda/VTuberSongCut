@@ -621,3 +621,63 @@ test("unsyncedClips detects trimmed or new editor clips and syncProject posts pr
     globalThis.fetch = old;
   }
 });
+
+test("cover_review_required blocks submission until approved and cover feedback / subtitle APIs send expected payloads", async () => {
+  const { reviewIssue } = await sourceModule("../src/recordings.ts");
+  const unapproved = { ...readyDraft, cover_review_required: true };
+  assert.match(
+    reviewIssue(unapproved, publishData, projectForReview),
+    /确认.*封面/,
+  );
+  assert.equal(
+    reviewIssue(
+      { ...readyDraft, cover_review_required: false },
+      publishData,
+      projectForReview,
+    ),
+    "",
+  );
+
+  const old = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    if (url === "/api/session") return Response.json({ token: "mock" });
+    calls.push([
+      url,
+      init.method || "GET",
+      init?.body ? JSON.parse(init.body) : null,
+    ]);
+    return Response.json({ ok: true });
+  };
+  try {
+    await api.saveAiProxy("http://192.168.31.133:7890");
+    await api.generateCover(
+      readyDraft,
+      "cover",
+      "antigravity",
+      " 字体调大一点 ",
+    );
+    await api.approveCover(readyDraft);
+    await api.fetchClipLrc("r", "c", "做你的猫", "");
+    assert.deepEqual(calls, [
+      [
+        "/api/connections/proxy",
+        "PUT",
+        { proxy: "http://192.168.31.133:7890" },
+      ],
+      [
+        "/api/publishing/d1/cover",
+        "POST",
+        { revision: 3, provider: "antigravity", feedback: "字体调大一点" },
+      ],
+      ["/api/publishing/d1/cover-approve", "POST", { revision: 3 }],
+      [
+        "/api/projects/r/clips/c/lyrics/fetch",
+        "POST",
+        { title: "做你的猫", artist: "" },
+      ],
+    ]);
+  } finally {
+    globalThis.fetch = old;
+  }
+});

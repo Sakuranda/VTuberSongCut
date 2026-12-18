@@ -6,14 +6,19 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from threading import Event, RLock, Thread, Timer
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter
 from pydantic import Field, SecretStr
 
 from .biliup import Biliup
 from .domain import Record
+
+
+_configured_proxy = ""
 
 
 class Login(Record):
@@ -25,24 +30,73 @@ class AuthCode(Record):
     code: SecretStr = Field(min_length=1, max_length=4096)
 
 
-def codex_environment():
+class ProxyConfig(Record):
+    proxy: str = Field(default="", max_length=300)
+
+
+def validate_ai_proxy(raw: str) -> str:
+    value = raw.strip()
+    if not value:
+        return ""
+    if any(ch.isspace() for ch in value):
+        raise ValueError("代理地址不能包含空格或换行")
+    parsed = urlsplit(value)
+    if (
+        parsed.scheme not in {"http", "https", "socks5", "socks5h"}
+        or not parsed.hostname
+        or parsed.port is None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("请填写形如 http://192.168.31.133:7890 或 socks5://127.0.0.1:7890 的代理地址")
+    return value.rstrip("/")
+
+
+def mask_proxy(value: str) -> str:
+    if not value:
+        return ""
+    parsed = urlsplit(value)
+    if not parsed.password:
+        return value
+    host = f"[{parsed.hostname}]" if ":" in (parsed.hostname or "") else (parsed.hostname or "")
+    user = f"{parsed.username}:***@" if parsed.username else "***@"
+    netloc = f"{user}{host}:{parsed.port}" if parsed.port else f"{user}{host}"
+    return urlunsplit((parsed.scheme, netloc, "", "", ""))
+
+
+def _apply_ai_proxy(env: dict[str, str], proxy: str | None = None) -> dict[str, str]:
+    effective = _configured_proxy if proxy is None else proxy
+    if not effective and proxy is None:
+        effective = os.environ.get("SONGCUT_AI_PROXY", "").strip()
+    if effective:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env[key] = effective
+    return env
+
+
+def codex_environment(proxy: str | None = None):
     keep = {"PATH", "HOME", "LANG", "USER", "TMPDIR", "CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY",
             "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "XDG_RUNTIME_DIR"}
-    return {**{k: v for k, v in os.environ.items() if k in keep}, "NO_COLOR": "1", "TERM": "dumb"}
+    env = {**{k: v for k, v in os.environ.items() if k in keep}, "NO_COLOR": "1", "TERM": "dumb"}
+    return _apply_ai_proxy(env, proxy)
 
 
-def antigravity_environment():
+def antigravity_environment(proxy: str | None = None):
     keep = {"PATH", "HOME", "LANG", "USER", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY",
             "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS", "AGY_ADC_AUTH", "AGY_ACCOUNT",
+            "XDG_DATA_HOME", "AGY_ADC_AUTH", "AGY_ACCOUNT",
             "AGY_CA_CERT", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GEMINI_BASE_URL",
             "GEMINI_API_KEY"}
-    return {
+    if not sys.platform.startswith("linux") or os.environ.get("SONGCUT_USE_SYSTEM_KEYRING") == "1":
+        keep.add("DBUS_SESSION_BUS_ADDRESS")
+    env = {
         **{k: v for k, v in os.environ.items() if k in keep},
         "NO_COLOR": "1",
         "TERM": "dumb",
         "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
     }
+    return _apply_ai_proxy(env, proxy)
 
 
 def resolve_antigravity_exe() -> str | None:
@@ -65,8 +119,12 @@ def resolve_antigravity_exe() -> str | None:
 
 class Connections:
     def __init__(self, data: Path):
+        global _configured_proxy
         self.file = data / "biliup-login.json"
+        self.proxy_file = data / "ai-proxy.json"
         self.lock = RLock()
+        self.proxy = self._load_proxy()
+        _configured_proxy = self.proxy
         self.bili = Biliup(login=json.loads(self.file.read_text()) if self.file.is_file() else None)
         self.exe = shutil.which(os.environ.get("SONGCUT_CODEX", "codex"))
         self.antigravity_exe = resolve_antigravity_exe()
@@ -81,6 +139,7 @@ class Connections:
         self.router = APIRouter(prefix="/api/connections")
         self.router.add_api_route("", self.refresh, methods=["GET"])
         self.router.add_api_route("/biliup", self.login, methods=["PUT"])
+        self.router.add_api_route("/proxy", self.save_proxy, methods=["PUT"])
         self.router.add_api_route("/codex/start", self.start, methods=["POST"])
         self.router.add_api_route("/codex/cancel", self.cancel, methods=["POST"])
         self.router.add_api_route("/antigravity/start", self.antigravity_start, methods=["POST"])
@@ -88,11 +147,38 @@ class Connections:
         self.router.add_api_route("/antigravity/cancel", self.antigravity_cancel, methods=["POST"])
         self.router.add_api_route("/antigravity/logout", self.antigravity_logout, methods=["POST"])
 
+    def _load_proxy(self) -> str:
+        if self.proxy_file.is_file():
+            with suppress(OSError, ValueError, TypeError):
+                saved = json.loads(self.proxy_file.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and isinstance(saved.get("proxy"), str):
+                    return validate_ai_proxy(saved["proxy"])
+        with suppress(ValueError):
+            return validate_ai_proxy(os.environ.get("SONGCUT_AI_PROXY", ""))
+        return ""
+
+    def save_proxy(self, body: ProxyConfig):
+        global _configured_proxy
+        cleaned = validate_ai_proxy(body.proxy)
+        with self.lock:
+            self.proxy_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.proxy_file.with_suffix(".tmp")
+            try:
+                with open(tmp, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+                    json.dump({"proxy": cleaned}, stream)
+                tmp.replace(self.proxy_file)
+            finally:
+                tmp.unlink(missing_ok=True)
+            self.proxy = cleaned
+            _configured_proxy = cleaned
+            self.cache_until = 0
+        return self.view()
+
     def _logged_in(self):
         if self.exe:
             with suppress(OSError, subprocess.TimeoutExpired):
                 return subprocess.run([self.exe, "login", "status"], timeout=8, stdin=subprocess.DEVNULL,
-                                      capture_output=True, env=codex_environment()).returncode == 0
+                                      capture_output=True, env=codex_environment(self.proxy)).returncode == 0
         return False
 
     def _antigravity_logged_in(self):
@@ -100,7 +186,7 @@ class Connections:
             with suppress(OSError, subprocess.TimeoutExpired):
                 return subprocess.run([self.antigravity_exe, "login", "--status"], timeout=8,
                                       stdin=subprocess.DEVNULL, capture_output=True,
-                                      env=antigravity_environment()).returncode == 0
+                                      env=antigravity_environment(self.proxy)).returncode == 0
         return False
 
     def status(self):
@@ -134,6 +220,7 @@ class Connections:
             return dict(
                 codex=codex,
                 antigravity=antigravity,
+                proxy=mask_proxy(self.proxy),
                 biliup=dict(
                     configured=self.file.is_file() or bool(
                         os.getenv("SONGCUT_BILIUP_USERNAME") or os.getenv("SONGCUT_BILIUP_COOKIE_FILE")
@@ -176,7 +263,7 @@ class Connections:
             if not self.pending and not self._logged_in():
                 self.code = self.url = ""
                 self.message = "正在申请设备验证码"
-                self.pending = subprocess.Popen([self.exe, "login", "--device-auth"], env=codex_environment(),
+                self.pending = subprocess.Popen([self.exe, "login", "--device-auth"], env=codex_environment(self.proxy),
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
                 Thread(target=self._read, args=(self.pending,), daemon=True).start()
         return self.view()
@@ -234,7 +321,7 @@ class Connections:
                 self._agy_done = Event()
                 self.agy_pending = subprocess.Popen(
                     [self.antigravity_exe, "login", "--no-browser"],
-                    env=antigravity_environment(),
+                    env=antigravity_environment(self.proxy),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -255,9 +342,15 @@ class Connections:
         timer = Timer(900, process.kill)
         timer.daemon = True
         timer.start()
+        diag = ""
         try:
             for line in process.stdout:
                 clean = re.sub(r"\x1b\[[0-9;]*[mK]", "", line)
+                low = clean.lower()
+                if "invalid_grant" in low:
+                    diag = "Google 授权码无效或已过期，请重新点击登录获取最新链接并粘贴授权码"
+                elif any(k in low for k in ("timed out", "timeout", "deadline exceeded", "connection refused", "network is unreachable")):
+                    diag = "服务器连接 Google 服务超时，请在下方填写可用的 AI 代理地址后重试"
                 with self.lock:
                     if self.agy_pending is not process:
                         break
@@ -282,7 +375,7 @@ class Connections:
                 self.agy_url = ""
                 self.agy_message = (
                     "" if result == 0
-                    else "Google 授权未完成，请核对授权码或检查服务器到 Google 的网络连接"
+                    else (diag or "Google 授权未完成，请核对授权码或检查下方 AI 代理地址设置")
                 )
                 self.cache_until = 0
             done_event.set()
@@ -350,13 +443,15 @@ class Connections:
                     timeout=10,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
-                    env=antigravity_environment(),
+                    env=antigravity_environment(self.proxy),
                 )
             self.agy_message = ""
             self.cache_until = 0
         return self.view()
 
     def close(self):
+        global _configured_proxy
+        _configured_proxy = ""
         self._cancel()
         self._cancel_antigravity()
         self.bili.close()

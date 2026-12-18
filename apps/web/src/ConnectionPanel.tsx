@@ -12,6 +12,7 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
   const [error, setError] = useState("");
   const [readError, setReadError] = useState("");
   const [authCode, setAuthCode] = useState("");
+  const [proxyInput, setProxyInput] = useState<string | null>(null);
   const [count, setCount] = useState(0);
   const codex = data?.codex,
     antigravity = data?.antigravity,
@@ -74,6 +75,15 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
     if (!code) return;
     setAuthCode("");
     void connect("agy-submit", () => api.antigravitySubmit(code));
+  }
+  function submitProxy(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const nextProxy = (proxyInput ?? data?.proxy ?? "").trim();
+    void connect("proxy", async () => {
+      const updated = await api.saveAiProxy(nextProxy);
+      setProxyInput(null);
+      return updated;
+    });
   }
   return (
     <details className="panel nas-connections">
@@ -272,6 +282,38 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
           </a>
         </section>
       </div>
+      <form className="connection-proxy" onSubmit={submitProxy}>
+        <label className="field">
+          AI 服务代理（可选，仅用于 Antigravity / Codex 访问海外接口，不影响 biliup 录播与 B 站投稿）
+          <input
+            name="proxy"
+            value={proxyInput ?? data?.proxy ?? ""}
+            onChange={(e) => setProxyInput(e.target.value)}
+            placeholder="例如 http://192.168.31.133:7890 或 socks5://192.168.31.133:7890（留空直连）"
+            autoComplete="off"
+          />
+        </label>
+        <div className="nas-actions">
+          <button disabled={!!busy}>
+            {busy === "proxy" ? "保存中…" : "保存代理"}
+          </button>
+          {(proxyInput ?? data?.proxy) && (
+            <button
+              type="button"
+              disabled={!!busy}
+              onClick={() =>
+                void connect("proxy", async () => {
+                  const updated = await api.saveAiProxy("");
+                  setProxyInput(null);
+                  return updated;
+                })
+              }
+            >
+              清空直连
+            </button>
+          )}
+        </div>
+      </form>
       <div className="connection-footer">
         <span className="publish-error" role="alert">
           {error || readError}

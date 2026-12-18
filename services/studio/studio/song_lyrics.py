@@ -5,6 +5,7 @@ the full track and label the result accordingly. A missing line is acceptable.
 """
 from collections import Counter, defaultdict
 from functools import lru_cache
+import html
 import random
 import re
 import threading
@@ -155,4 +156,143 @@ def find_lyric(title: str, artist: str = "") -> tuple[str, str]:
             continue
         if line:
             return line, f"{source} · 重复副歌"
+    return "", ""
+
+
+_LRC_TIME = re.compile(r"\[\d+:\d{2}(?:[.:]\d{1,3})?\]")
+_LRC_HEADER = re.compile(r"^\[(?:ti|ar|al|by|au|re|ve):.*\]$", re.I)
+
+
+def _normalize_lrc(raw: str) -> str:
+    lines: list[str] = []
+    for row in html.unescape(raw or "").replace("\r\n", "\n").splitlines():
+        line = row.strip()
+        if not line or _LRC_HEADER.match(line):
+            continue
+        if _LRC_TIME.search(line) or line.lower().startswith("[offset:"):
+            lines.append(line)
+    return "\n".join(lines) if sum(bool(_LRC_TIME.search(item)) for item in lines) >= 3 else ""
+
+
+def _fetch_netease_lrc(client: httpx.Client, title: str, artist: str) -> str:
+    query = f"{title} {artist}".strip()
+    resp = client.post(
+        "https://music.163.com/api/search/get",
+        data={"s": query, "type": 1, "limit": 8, "offset": 0},
+        headers={"Referer": "https://music.163.com/", "User-Agent": _USER_AGENT},
+    )
+    resp.raise_for_status()
+    songs = ((resp.json().get("result") or {}).get("songs")) or []
+    t_key = _key(title)
+    a_key = _key(artist)
+    chosen_id = None
+    for song in songs:
+        if not isinstance(song, dict):
+            continue
+        s_name = _VERSION.sub("", str(song.get("name") or "").strip())
+        if _key(s_name) != t_key:
+            continue
+        artists = [str(a.get("name") or "") for a in (song.get("artists") or []) if isinstance(a, dict)]
+        if a_key and artists and not any(a_key in _key(a) or _key(a) in a_key for a in artists):
+            continue
+        chosen_id = song.get("id")
+        if chosen_id:
+            break
+    if not chosen_id and songs and isinstance(songs[0], dict):
+        s_name = _VERSION.sub("", str(songs[0].get("name") or "").strip())
+        if t_key and (t_key in _key(s_name) or _key(s_name) in t_key):
+            chosen_id = songs[0].get("id")
+    if not chosen_id:
+        return ""
+    lrc_resp = client.get(
+        "https://music.163.com/api/song/lyric",
+        params={"id": chosen_id, "lv": 1, "tv": -1},
+        headers={"Referer": "https://music.163.com/", "User-Agent": _USER_AGENT},
+    )
+    lrc_resp.raise_for_status()
+    raw = ((lrc_resp.json().get("lrc") or {}).get("lyric")) or ""
+    return _normalize_lrc(raw)
+
+
+def _fetch_qqmusic_lrc(client: httpx.Client, title: str, artist: str) -> str:
+    query = f"{title} {artist}".strip()
+    resp = client.get(
+        "https://c.y.qq.com/soso/fcgi-bin/client_search_cp",
+        params={"w": query, "p": 1, "n": 8, "format": "json"},
+        headers={"Referer": "https://y.qq.com/", "User-Agent": _USER_AGENT},
+    )
+    resp.raise_for_status()
+    songs = (((resp.json().get("data") or {}).get("song") or {}).get("list")) or []
+    t_key = _key(title)
+    a_key = _key(artist)
+    chosen_mid = ""
+    for song in songs:
+        if not isinstance(song, dict):
+            continue
+        s_name = _VERSION.sub("", str(song.get("songname") or "").strip())
+        if _key(s_name) != t_key:
+            continue
+        singers = [str(s.get("name") or "") for s in (song.get("singer") or []) if isinstance(s, dict)]
+        if a_key and singers and not any(a_key in _key(s) or _key(s) in a_key for s in singers):
+            continue
+        chosen_mid = str(song.get("songmid") or "")
+        if chosen_mid:
+            break
+    if not chosen_mid:
+        return ""
+    lrc_resp = client.get(
+        "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg",
+        params={"songmid": chosen_mid, "format": "json", "nobase64": 1},
+        headers={"Referer": "https://y.qq.com/", "User-Agent": _USER_AGENT},
+    )
+    lrc_resp.raise_for_status()
+    raw = str(lrc_resp.json().get("lyric") or "")
+    return _normalize_lrc(raw)
+
+
+def _fetch_lrclib_lrc(client: httpx.Client, url: str, title: str, artist: str) -> str:
+    params = {"track_name": title}
+    if artist:
+        params["artist_name"] = artist
+    resp = client.get(url, params=params, headers={"User-Agent": _USER_AGENT})
+    resp.raise_for_status()
+    rows = resp.json()
+    if not isinstance(rows, list):
+        return ""
+    t_key = _key(title)
+    a_key = _key(artist)
+    for row in rows:
+        if not isinstance(row, dict) or row.get("instrumental"):
+            continue
+        track = _VERSION.sub("", str(row.get("trackName") or "").strip())
+        singer = str(row.get("artistName") or "").strip()
+        if _key(track) != t_key:
+            continue
+        if a_key and singer and not (a_key in _key(singer) or _key(singer) in a_key):
+            continue
+        synced = _normalize_lrc(str(row.get("syncedLyrics") or ""))
+        if synced:
+            return synced
+    return ""
+
+
+def fetch_synced_lrc(title: str, artist: str = "") -> tuple[str, str]:
+    """Fetch candidate timestamped LRC text for human review before burning subtitles."""
+    clean_title = _VERSION.sub("", unicodedata.normalize("NFKC", title.strip()))
+    clean_artist = artist.strip()
+    if not clean_title:
+        return "", ""
+    with httpx.Client(timeout=5.0, follow_redirects=True) as client:
+        for label, fetcher in (
+            ("网易云音乐", lambda: _fetch_netease_lrc(client, clean_title, clean_artist)),
+            ("QQ 音乐", lambda: _fetch_qqmusic_lrc(client, clean_title, clean_artist)),
+            ("LRCLIB", lambda: _fetch_lrclib_lrc(client, _SERVICES[0][1], clean_title, clean_artist)),
+            ("AMLL", lambda: _fetch_lrclib_lrc(client, _SERVICES[1][1], clean_title, clean_artist)),
+        ):
+            try:
+                lrc = fetcher()
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                continue
+            if lrc:
+                return lrc, label
     return "", ""
