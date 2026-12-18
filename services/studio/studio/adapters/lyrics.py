@@ -1,8 +1,17 @@
 """Local LRC ingest and ASS output. Never invent word-level timing."""
 import re
-from ..domain import LyricCue, Clip
+from ..domain import LyricCue, Clip, SubtitleDefaults, SubtitlePosition
 
 STAMP = re.compile(r"\[(\d+):(\d{2})(?:[.:](\d{1,3}))?\]")
+_ASS_ALIGNMENTS: dict[SubtitlePosition, int] = {
+    "bottom_left": 1,
+    "bottom_center": 2,
+    "bottom_right": 3,
+    "middle_center": 5,
+    "top_left": 7,
+    "top_center": 8,
+    "top_right": 9,
+}
 
 
 def parse_lrc(text: str, offset_ms: int, duration_ms: int) -> list[LyricCue]:
@@ -72,14 +81,41 @@ def ass_color(hex_color: str) -> str:
     return "&H00" + hex_color[5:7] + hex_color[3:5] + hex_color[1:3]
 
 
-def render_ass(clip: Clip, font_name: str = "Arial") -> str:
+def effective_subtitle_style(clip: Clip, defaults: SubtitleDefaults | None = None) -> SubtitleDefaults:
+    if defaults is not None and not clip.subtitle.customized:
+        return SubtitleDefaults.model_validate(defaults.model_dump())
+    return SubtitleDefaults.model_validate(clip.subtitle.model_dump(exclude={"enabled", "customized"}))
+
+
+def _ktv_anchor(style: SubtitleDefaults, slot: int) -> tuple[int, int, int]:
+    left_x = min(860, max(0, style.margin_x))
+    right_x = max(left_x + 200, 1920 - left_x)
+    x = left_x if slot == 0 else right_x
+    step = style.font_size * 1.5
+    if style.position.startswith("top_"):
+        align = 7 if slot == 0 else 9
+        y = style.margin_bottom + (0 if slot == 0 else step)
+    elif style.position == "middle_center":
+        align = 4 if slot == 0 else 6
+        y = 540 + (-step * 0.5 if slot == 0 else step * 0.5)
+    else:
+        align = 1 if slot == 0 else 3
+        y = 1080 - style.margin_bottom - (step if slot == 0 else 0)
+    return align, int(x), int(max(0, min(1080, round(y))))
+
+
+def render_ass(clip: Clip, font_name: str = "Arial", defaults: SubtitleDefaults | None = None) -> str:
     font_name = font_name.replace(",", " ").replace("\n", " ").replace("\r", " ")
-    style = clip.subtitle
+    style = effective_subtitle_style(clip, defaults)
     primary = ass_color(style.highlight if style.layout == "ktv" else style.color)
     secondary = ass_color(style.color)
+    outline_col = ass_color(style.outline_color)
+    bold_flag = -1 if style.bold else 0
+    alignment = _ASS_ALIGNMENTS.get(style.position, 2)
+    margin_v = 0 if style.position == "middle_center" else style.margin_bottom
     result = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1920", "PlayResY: 1080", "WrapStyle: 0", "",
               "[V4+ Styles]", "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-              f"Style: Default,{font_name},{style.font_size},{primary},{secondary},&H00181B29,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,100,100,{style.margin_bottom},1", "",
+              f"Style: Default,{font_name},{style.font_size},{primary},{secondary},{outline_col},&H80000000,{bold_flag},0,0,0,100,100,0,0,1,{style.outline},{style.shadow},{alignment},{style.margin_x},{style.margin_x},{margin_v},1", "",
               "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     cues = sorted(clip.lyrics, key=lambda c: c.start_ms)
     for i, cue in enumerate(cues):
@@ -88,11 +124,9 @@ def render_ass(clip: Clip, font_name: str = "Arial") -> str:
             continue
         text = escape_ass(cue.text)
         if style.layout == "ktv":
-            # Pair rows: top-left / bottom-right. Highlight only genuine aligned words.
-            y = 1080 - style.margin_bottom - (style.font_size*1.5 if i % 2 == 0 else 0)
-            alignment = 1 if i % 2 == 0 else 3
-            x = 150 if i % 2 == 0 else 1770
-            position = f"{{\\an{alignment}\\pos({x},{int(y)})}}"
+            # Pair rows: left / right. Highlight only genuine aligned words.
+            ktv_align, x, y = _ktv_anchor(style, i % 2)
+            position = f"{{\\an{ktv_align}\\pos({x},{y})}}"
             if cue.words:
                 pieces = []
                 cursor = start
@@ -116,9 +150,8 @@ def render_ass(clip: Clip, font_name: str = "Arial") -> str:
             if next_line:
                 text += "\\N{\\alpha&H70&}" + next_line
         if style.layout == "ktv" and i+1 < len(cues) and cues[i+1].start_ms < clip.end_ms:
-            other_y = 1080 - style.margin_bottom - (style.font_size*1.5 if i % 2 else 0)
-            other_align, other_x = (1, 150) if i % 2 else (3, 1770)
-            upcoming = (f"{{\\an{other_align}\\pos({other_x},{int(other_y)})\\c{ass_color(style.color)}\\alpha&H70&}}"
+            other_align, other_x, other_y = _ktv_anchor(style, (i + 1) % 2)
+            upcoming = (f"{{\\an{other_align}\\pos({other_x},{other_y})\\c{ass_color(style.color)}\\alpha&H70&}}"
                         + escape_ass(cues[i+1].text))
             result.append(f"Dialogue: 0,{ass_time(start-clip.start_ms)},{ass_time(end-clip.start_ms)},Default,,0,0,0,,{upcoming}")
         result.append(f"Dialogue: 0,{ass_time(start-clip.start_ms)},{ass_time(end-clip.start_ms)},Default,,0,0,0,,{text}")

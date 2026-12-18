@@ -10,7 +10,7 @@ from threading import Event, Timer
 import time
 from typing import Callable
 import unicodedata
-from ..domain import Project, Clip, ExportSettings
+from ..domain import Project, Clip, ExportSettings, SubtitleDefaults
 from .lyrics import render_ass
 
 
@@ -47,10 +47,11 @@ class _PreviewEncodingError(RuntimeError):
 
 
 class FFmpegMedia:
-    def __init__(self):
+    def __init__(self, subtitle_defaults: Callable[[], SubtitleDefaults] | None = None):
         import imageio_ffmpeg
         self.ffmpeg = os.environ.get("SONGCUT_FFMPEG") or imageio_ffmpeg.get_ffmpeg_exe()
         self.ffprobe = os.environ.get("SONGCUT_FFPROBE", "ffprobe")
+        self.subtitle_defaults = subtitle_defaults
 
     def run(self, args: list[str], cwd: Path | None = None, timeout: int = 6*3600):
         result = subprocess.run([self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *args],
@@ -347,11 +348,11 @@ class FFmpegMedia:
             return f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
         return "scale=trunc(iw/2)*2:trunc(ih/2)*2"
 
-    @staticmethod
-    def _subtitle_filter(clip: Clip, output: Path, filename: str) -> str:
+    def _subtitle_filter(self, clip: Clip, output: Path, filename: str) -> str:
         font_family = os.environ.get("SONGCUT_FONT_FAMILY") or (
             "Hiragino Sans GB" if sys.platform == "darwin" else "Microsoft YaHei" if sys.platform == "win32" else "Noto Sans CJK SC")
-        (output / filename).write_text(render_ass(clip, font_family), encoding="utf-8")
+        defaults = self.subtitle_defaults() if self.subtitle_defaults is not None else None
+        (output / filename).write_text(render_ass(clip, font_family, defaults=defaults), encoding="utf-8")
         # Supply a local CJK font explicitly: bundled FFmpeg may lack system font discovery.
         font_candidates = [Path(os.environ.get("SONGCUT_FONT_FILE", "__not_configured__")),
             Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),

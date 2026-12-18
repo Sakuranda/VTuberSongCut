@@ -37,13 +37,38 @@ class LyricCue(LyricWord):
         return self
 
 
-class SubtitleStyle(Record):
-    enabled: bool = False
+SubtitlePosition = Literal[
+    "bottom_center",
+    "bottom_left",
+    "bottom_right",
+    "top_center",
+    "top_left",
+    "top_right",
+    "middle_center",
+]
+
+
+class SubtitleDefaults(Record):
     layout: Literal["single", "double", "ktv"] = "single"
-    font_size: int = Field(default=42, ge=16, le=100)
+    position: SubtitlePosition = "bottom_center"
+    font_size: int = Field(default=52, ge=16, le=120)
+    margin_bottom: int = Field(default=64, ge=0, le=500)
+    margin_x: int = Field(default=120, ge=0, le=600)
     color: str = Field(default="#FFFFFF", pattern=r"^#[0-9A-Fa-f]{6}$")
+    highlight: str = Field(default="#FFE066", pattern=r"^#[0-9A-Fa-f]{6}$")
+    outline_color: str = Field(default="#181B29", pattern=r"^#[0-9A-Fa-f]{6}$")
+    outline: int = Field(default=2, ge=0, le=8)
+    shadow: int = Field(default=1, ge=0, le=6)
+    bold: bool = False
+
+
+class SubtitleStyle(SubtitleDefaults):
+    enabled: bool = False
+    customized: bool = False
+    font_size: int = Field(default=42, ge=16, le=120)
     highlight: str = Field(default="#FFCF70", pattern=r"^#[0-9A-Fa-f]{6}$")
-    margin_bottom: int = Field(default=48, ge=0, le=400)
+    margin_bottom: int = Field(default=48, ge=0, le=500)
+    margin_x: int = Field(default=100, ge=0, le=600)
 
 
 class SongCandidate(Record):

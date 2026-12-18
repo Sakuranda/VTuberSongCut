@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
+  Captions,
   Check,
   Download,
   Scissors,
@@ -15,12 +16,15 @@ import type {
   PublishFields,
   Publishing,
   SongEdits,
+  SubtitleDefaults,
 } from "./api";
 import { Modal } from "./Output";
 import { SongEditor } from "./SongEditor";
 import { SubtitleReview } from "./SubtitleReview";
+import { SubtitleStyleEditor } from "./SubtitleStyleEditor";
 import { errorText } from "./RecordingLibrary";
 import {
+  DEFAULT_SUBTITLE_STYLE,
   activeDraft,
   draftStatus,
   finalDraft,
@@ -29,6 +33,7 @@ import {
   songState,
   songTemplate,
   splitTags,
+  subtitleStyleSummary,
 } from "./recordings";
 import { formatTimecode } from "./editing";
 
@@ -196,6 +201,10 @@ type Props = { data: Publishing; onClose: () => void };
 export function PublishSettings({ data, onClose }: Props) {
   const { settings } = data;
   const [template, setTemplate] = useState(settings.title_template);
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleDefaults>(() => ({
+    ...DEFAULT_SUBTITLE_STYLE,
+    ...(settings.subtitle_defaults ?? {}),
+  }));
   const songSettings = data.song_available !== undefined;
   const { setDirty, busy, setBusy, error, setError, close } =
     useChanges(onClose);
@@ -217,6 +226,7 @@ export function PublishSettings({ data, onClose }: Props) {
         cover_provider: String(
           fields.get("cover_provider") || "auto",
         ) as CoverProvider,
+        subtitle_defaults: subtitleStyle,
       });
       onClose();
     } catch (err) {
@@ -321,6 +331,28 @@ export function PublishSettings({ data, onClose }: Props) {
                 Codex 与 Antigravity 暂未连接。复核时可以使用视频截图。
               </p>
             )}
+            <details className="song-editor subtitle-review" open>
+              <summary className="section-head">
+                <strong>
+                  <Captions size={15} />
+                  全局视频歌词字幕样式（MP4 硬字幕默认设计）
+                </strong>
+                <span data-song="matched">
+                  {subtitleStyleSummary(subtitleStyle)}
+                </span>
+              </summary>
+              <p className="hint">
+                统一设置歌词烧录进 MP4 时的排版样式、字体大小、画面位置、边距、颜色与描边。所有开启硬字幕的稿件默认自动应用此全局设计。
+              </p>
+              <SubtitleStyleEditor
+                value={subtitleStyle}
+                disabled={!!busy}
+                onChange={(next) => {
+                  setSubtitleStyle(next);
+                  setDirty(true);
+                }}
+              />
+            </details>
           </fieldset>
         </form>
       </div>
@@ -724,7 +756,9 @@ export function DraftReview({
               project={project}
               clip={clip}
               draft={draft}
+              globalSubtitle={data.settings.subtitle_defaults}
               disabled={readOnly}
+              onGlobalSaved={refresh}
               onApplyAndRender={async (updatedProject) => {
                 setProject(updatedProject);
                 const nextDraft = await api.prepareDraft(

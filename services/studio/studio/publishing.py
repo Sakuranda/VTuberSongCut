@@ -18,9 +18,10 @@ from . import cover
 from . import song_search, song_lyrics
 from .song_titles import (DEFAULT_TITLE, PLACEHOLDERS, TITLE_FORMAT, Song, SongEdit, apply_song,
                           filename, link_video, render_title)
+from .adapters.lyrics import effective_subtitle_style
 from .biliup import BiliupSubmissionUnknown
 from .connections import Connections
-from .domain import Clip, Project, Record, uid
+from .domain import Clip, Project, Record, SubtitleDefaults, uid
 from .store import ConflictError
 
 log = logging.getLogger(__name__)
@@ -139,6 +140,7 @@ class Defaults(Fields):
     cover_provider: CoverProvider = "auto"
     auto_identify: bool = False
     include_lyrics: bool = True
+    subtitle_defaults: SubtitleDefaults = Field(default_factory=SubtitleDefaults)
 
 
 class Revision(Record):
@@ -299,14 +301,23 @@ class Publishing:
     def settings(self):
         with self.store.connect() as db:
             row = db.execute("SELECT data FROM publish_defaults WHERE id=1").fetchone()
-        return Defaults.model_validate_json(row[0]) if row else Defaults()
+        result = Defaults.model_validate_json(row[0]) if row else Defaults()
+        result.subtitle_defaults = self.store.subtitle_defaults()
+        return result
 
     def save_settings(self, body: Defaults):
         if not body.title_template.strip() or re.search(r"[{}]", PLACEHOLDERS.sub("", body.title_template)):
             raise ValueError("请使用标题模板下方列出的变量")
+        provided = set(body.model_fields_set)
+        if "subtitle_defaults" in provided:
+            body.subtitle_defaults = self.store.save_subtitle_defaults(body.subtitle_defaults)
+        else:
+            body.subtitle_defaults = self.store.subtitle_defaults()
         with self.store.connect() as db:
             db.execute("INSERT OR REPLACE INTO publish_defaults VALUES (1,?)", (body.model_dump_json(),))
-        return body.model_dump(exclude={"auto_identify", "include_lyrics", "cover_provider"} - body.model_fields_set)
+        return body.model_dump(
+            exclude={"auto_identify", "include_lyrics", "cover_provider", "subtitle_defaults"} - provided
+        )
 
     @staticmethod
     def _read(db, ident, revision=None):
@@ -329,9 +340,17 @@ class Publishing:
             self._write(db, d, status, message)
         return self._view(d)
 
-    def _view(self, d, project=None):
+    def _view(self, d, project=None, global_subtitle: SubtitleDefaults | None = None):
         project = project or self.store.get(d["project_id"])
         clip = Clip.model_validate(d["_clip"])
+        global_sub = global_subtitle or self.store.subtitle_defaults()
+        sub_enabled = bool(clip.subtitle.enabled and clip.lyrics)
+        sub_stale = bool(
+            sub_enabled
+            and not clip.subtitle.customized
+            and d.get("_subtitle_style")
+            and d["_subtitle_style"] != global_sub.model_dump()
+        )
         result = {k: v for k, v in d.items() if not k.startswith("_")}
         song = Song.model_validate(d.get("song") or {})
         if d.get("_identifying"):
@@ -339,14 +358,17 @@ class Publishing:
         result.update(song=song.model_dump(), filename=filename(d["title"]),
                       has_video=bool(d["_video"] and Path(d["_video"]).is_file()),
                       has_cover=self._cover(d).is_file(), clip_title=clip.title,
-                      subtitle_enabled=bool(clip.subtitle.enabled and clip.lyrics),
+                      subtitle_enabled=sub_enabled,
                       subtitle_lines=len(clip.lyrics),
+                      subtitle_customized=clip.subtitle.customized,
+                      subtitle_stale=sub_stale,
                       start_ms=clip.start_ms, end_ms=clip.end_ms, source_name=project.source_name)
         if clip in project.clips:
             result["project_revision"] = project.revision
         return result
 
     def listing(self):
+        global_sub = self.store.subtitle_defaults()
         with self.store.connect() as db:
             rows = db.execute("""SELECT d.data,p.data FROM drafts d JOIN projects p ON d.project_id=p.id
                                  ORDER BY d.rowid DESC""").fetchall()
@@ -354,7 +376,7 @@ class Publishing:
         for raw, data in rows:
             project, d = Project.model_validate_json(data), json.loads(raw)
             if any(c.id == d["clip_id"] for c in project.clips) or d["status"] in {"submitted", "uncertain", "submitting"}:
-                items.append(self._view(d, project))
+                items.append(self._view(d, project, global_sub))
         available = song_search.local_enabled() or song_search.song_identification.any_provider_available()
         conn_status = self.connections.status()
         return {
@@ -397,15 +419,30 @@ class Publishing:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT data FROM drafts WHERE project_id=? AND clip_id=?", (project.id, clip.id)).fetchone()
+            keep_ai_cover = False
             if row:
                 d = json.loads(row[0])
                 if auto and d["status"] != "failed":
                     return None
                 if d.get("_identifying") or d["status"] not in {"review", "failed"}:
                     raise ConflictError("稿件正在处理或已交给 biliup，请勿重复提交")
+                old_clip = Clip.model_validate(d["_clip"])
+                keep_ai_cover = (
+                    old_clip.start_ms == clip.start_ms
+                    and old_clip.end_ms == clip.end_ms
+                    and bool(d.get("_ai_cover"))
+                    and self._cover(d).is_file()
+                )
             else:
                 d = defaults.model_dump(
-                    exclude={"title_template", "auto_cover", "cover_provider", "auto_identify", "include_lyrics"}
+                    exclude={
+                        "title_template",
+                        "auto_cover",
+                        "cover_provider",
+                        "auto_identify",
+                        "include_lyrics",
+                        "subtitle_defaults",
+                    }
                 )
                 d.update(id=uid(), revision=0, project_id=project.id, clip_id=clip.id,
                          _template=defaults.title_template, _custom_title=False, scheduled_at=None)
@@ -433,10 +470,18 @@ class Publishing:
             if not d["_custom_title"]:
                 d["title"] = render_title(d["_template"], project, clip, lyric=song.lyric)
             d["_auto_identify"] = defaults.auto_identify and DEFAULT_TITLE.fullmatch(clip.title) is not None
-            d["cover_review_required"] = False
-            d["_ai_cover"] = False
+            if keep_ai_cover:
+                d["_keep_cover"] = True
+            else:
+                d.pop("_keep_cover", None)
+                d["cover_review_required"] = False
+                d["_ai_cover"] = False
+            if clip.subtitle.enabled and clip.lyrics:
+                d["_subtitle_style"] = effective_subtitle_style(clip, self.store.subtitle_defaults()).model_dump()
+            else:
+                d.pop("_subtitle_style", None)
             d.update(project_revision=project.revision, _clip=clip.model_dump(), _video="", _auto=defaults.auto_cover)
-            self._write(db, d, "preparing", "正在准备 MP4 和视频截图")
+            self._write(db, d, "preparing", "正在准备 MP4 成片" if keep_ai_cover else "正在准备 MP4 和视频截图")
         return d
 
     def on_project_saved(self, project: Project) -> None:
@@ -587,17 +632,23 @@ class Publishing:
 
     def _ready(self, d, path):
         d["_video"] = str(path)
-        self._cover(d).unlink(missing_ok=True)
-        try:
-            self._snapshot(d, self._cover(d))
-        except Exception:
-            log.exception("Cannot prepare thumbnail for draft %s", d["id"])
-            self._finish(d, "failed", "成片已保存，截图失败，请重新截取封面")
-            return
+        keep_cover = bool(d.pop("_keep_cover", False)) and self._cover(d).is_file()
+        if not keep_cover:
+            self._cover(d).unlink(missing_ok=True)
+            try:
+                self._snapshot(d, self._cover(d))
+            except Exception:
+                log.exception("Cannot prepare thumbnail for draft %s", d["id"])
+                self._finish(d, "failed", "成片已保存，截图失败，请重新截取封面")
+                return
         if d.get("_auto_identify"):
             d["_identifying"] = True
             self._finish(d, "review", "成片已保存，正在识别歌曲")
             self.songs.submit(self._identify, d, True, False)
+        elif keep_cover:
+            self._finish(d, "review", "成片已重新压制并保留原有封面，请预览确认")
+            if d.get("song"):
+                self._named_copy(d)
         elif d["_auto"] and (providers := self._available_cover_providers()):
             self._start_cover(d, providers)
         else:
@@ -891,6 +942,15 @@ class Publishing:
                                                                (d["project_id"],)).fetchone()[0])
             if d["status"] != "review" or Clip.model_validate(d["_clip"]) not in project.clips:
                 raise ConflictError("成片未准备好或原片段已修改，请重新导出并复核")
+            rendered_clip = Clip.model_validate(d["_clip"])
+            if (
+                rendered_clip.subtitle.enabled
+                and rendered_clip.lyrics
+                and not rendered_clip.subtitle.customized
+                and d.get("_subtitle_style")
+                and d["_subtitle_style"] != self.store.subtitle_defaults().model_dump()
+            ):
+                raise ValueError("全局字幕样式已更新，请先重压 MP4 预览确认后再提交投稿")
             if d.get("cover_review_required"):
                 raise ValueError("请先复核并确认当前生成的封面，或切换为视频截图后再提交投稿")
             self._write(db, d, "submitting", "正在交给 biliup")

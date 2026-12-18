@@ -4,7 +4,74 @@ import type {
   Publishing,
   Project,
   SongIdentification,
+  Subtitle,
+  SubtitleDefaults,
+  SubtitlePosition,
 } from "./api";
+
+export const DEFAULT_SUBTITLE_STYLE: SubtitleDefaults = {
+  layout: "single",
+  position: "bottom_center",
+  font_size: 52,
+  margin_bottom: 64,
+  margin_x: 120,
+  color: "#FFFFFF",
+  highlight: "#FFE066",
+  outline_color: "#181B29",
+  outline: 2,
+  shadow: 1,
+  bold: false,
+};
+
+export const SUBTITLE_LAYOUT_LABELS: Record<SubtitleDefaults["layout"], string> =
+  {
+    single: "单行字幕",
+    double: "双行预告",
+    ktv: "左右双行（KTV）",
+  };
+
+export const SUBTITLE_POSITION_LABELS: Record<SubtitlePosition, string> = {
+  bottom_center: "底部居中",
+  bottom_left: "左下角",
+  bottom_right: "右下角",
+  top_center: "顶部居中",
+  top_left: "左上角",
+  top_right: "右上角",
+  middle_center: "画面正中",
+};
+
+export function resolveSubtitleStyle(
+  subtitle?: Subtitle | null,
+  globalDefaults?: SubtitleDefaults | null,
+): SubtitleDefaults {
+  const base = { ...DEFAULT_SUBTITLE_STYLE, ...(globalDefaults ?? {}) };
+  if (!subtitle || !subtitle.customized) return base;
+  return {
+    layout: subtitle.layout ?? base.layout,
+    position: subtitle.position ?? base.position,
+    font_size: subtitle.font_size ?? base.font_size,
+    margin_bottom: subtitle.margin_bottom ?? base.margin_bottom,
+    margin_x: subtitle.margin_x ?? base.margin_x,
+    color: subtitle.color ?? base.color,
+    highlight: subtitle.highlight ?? base.highlight,
+    outline_color: subtitle.outline_color ?? base.outline_color,
+    outline: subtitle.outline ?? base.outline,
+    shadow: subtitle.shadow ?? base.shadow,
+    bold: subtitle.bold ?? base.bold,
+  };
+}
+
+export function subtitleStyleSummary(style: SubtitleDefaults): string {
+  const pos =
+    style.layout === "ktv"
+      ? style.position.startsWith("top_")
+        ? "顶部左右交替"
+        : style.position === "middle_center"
+          ? "中部左右交替"
+          : "底部左右交替"
+      : SUBTITLE_POSITION_LABELS[style.position];
+  return `${SUBTITLE_LAYOUT_LABELS[style.layout]} · ${pos} · 字号 ${style.font_size} · 上下边距 ${style.margin_bottom}${style.bold ? " · 粗体" : ""}`;
+}
 
 export const songTemplate = "【{performer}】{title}{lyric}（{short_date}）";
 export const songStatus: Record<SongIdentification["status"], string> = {
@@ -145,6 +212,8 @@ export function reviewIssue(
   )
     return "剪辑工程已更新，请重新准备成片。";
   if (!d.has_video) return "请先准备成片。";
+  if (d.subtitle_stale)
+    return "全局字幕样式已更新，请先在下方字幕区重压 MP4 预览确认。";
   if (!d.has_cover) return "请生成封面或使用视频截图。";
   if (d.cover_review_required)
     return "请先复核并确认当前生成的封面，或输入修改意见重新生成。";

@@ -1,8 +1,21 @@
 import { useEffect, useState } from "react";
-import { Captions, DownloadCloud, Music2, Trash2 } from "lucide-react";
+import {
+  Captions,
+  DownloadCloud,
+  Music2,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react";
 import { api } from "./api";
-import type { Clip } from "./api";
+import type { Clip, SubtitleDefaults, SubtitlePosition } from "./api";
 import { formatTimecode as format } from "./editing";
+import {
+  DEFAULT_SUBTITLE_STYLE,
+  SUBTITLE_LAYOUT_LABELS,
+  SUBTITLE_POSITION_LABELS,
+  resolveSubtitleStyle,
+  subtitleStyleSummary,
+} from "./recordings";
 import type { useRecording } from "./useRecording";
 
 export function Inspector({
@@ -11,12 +24,16 @@ export function Inspector({
   remove,
   seek,
   studio,
+  globalSubtitle,
+  onOpenGlobalSubtitle,
 }: {
   clip: Clip;
   updateClip: (values: Partial<Clip>) => void;
   remove: () => void;
   seek: (ms: number) => void;
   studio: ReturnType<typeof useRecording>;
+  globalSubtitle?: SubtitleDefaults;
+  onOpenGlobalSubtitle?: () => void;
 }) {
   const [lrc, setLrc] = useState("");
   const [offset, setOffset] = useState(0);
@@ -196,97 +213,178 @@ export function Inspector({
           {!caps?.subtitle_burn && (
             <p className="small muted">当前环境尚不支持字幕烧录。</p>
           )}
-          <label className="field">
-            字幕样式
-            <select
-              value={clip.subtitle.layout}
+          <div className="subtitle-global-bar">
+            <div>
+              <strong>
+                {clip.subtitle.customized ? "当前片段样式：" : "全局字幕样式："}
+              </strong>
+              <span>
+                {subtitleStyleSummary(
+                  resolveSubtitleStyle(clip.subtitle, globalSubtitle),
+                )}
+              </span>
+            </div>
+            {onOpenGlobalSubtitle && (
+              <button
+                type="button"
+                className="button full"
+                onClick={onOpenGlobalSubtitle}
+              >
+                <SlidersHorizontal size={14} />
+                调整全局字幕样式（字号 / 位置 / 颜色）
+              </button>
+            )}
+          </div>
+          <label className="toggle-row">
+            <span>仅此片段单独覆盖样式</span>
+            <input
+              type="checkbox"
+              checked={Boolean(clip.subtitle.customized)}
               disabled={!!busy}
-              onChange={(e) =>
+              onChange={(e) => {
+                const base = {
+                  ...DEFAULT_SUBTITLE_STYLE,
+                  ...(globalSubtitle ?? {}),
+                };
                 updateClip({
                   subtitle: {
+                    ...base,
                     ...clip.subtitle,
-                    layout: e.target.value as Clip["subtitle"]["layout"],
+                    ...(e.target.checked ? base : {}),
+                    customized: e.target.checked,
                   },
-                })
-              }
-            >
-              <option value="single">单行字幕</option>
-              <option value="double">双行字幕</option>
-              <option value="ktv">左右双行（KTV）</option>
-            </select>
+                });
+              }}
+            />
           </label>
-          <div className="field-row">
-            <label className="field">
-              字号
-              <input
-                type="number"
-                min={16}
-                max={100}
-                value={clip.subtitle.font_size}
-                disabled={!!busy}
-                onChange={(e) =>
-                  updateClip({
-                    subtitle: {
-                      ...clip.subtitle,
-                      font_size: Number(e.target.value),
-                    },
-                  })
-                }
-              />
-            </label>
-            <label className="field">
-              底部边距
-              <input
-                type="number"
-                min={0}
-                max={400}
-                value={clip.subtitle.margin_bottom}
-                disabled={!!busy}
-                onChange={(e) =>
-                  updateClip({
-                    subtitle: {
-                      ...clip.subtitle,
-                      margin_bottom: Number(e.target.value),
-                    },
-                  })
-                }
-              />
-            </label>
-          </div>
-          <div className="field-row color-fields">
-            <label className="field">
-              文字颜色
-              <input
-                type="color"
-                value={clip.subtitle.color}
-                disabled={!!busy}
-                onChange={(e) =>
-                  updateClip({
-                    subtitle: {
-                      ...clip.subtitle,
-                      color: e.target.value,
-                    },
-                  })
-                }
-              />
-            </label>
-            <label className="field">
-              高亮颜色
-              <input
-                type="color"
-                value={clip.subtitle.highlight}
-                disabled={!!busy}
-                onChange={(e) =>
-                  updateClip({
-                    subtitle: {
-                      ...clip.subtitle,
-                      highlight: e.target.value,
-                    },
-                  })
-                }
-              />
-            </label>
-          </div>
+          {clip.subtitle.customized && (
+            <>
+              <label className="field">
+                字幕样式
+                <select
+                  value={clip.subtitle.layout}
+                  disabled={!!busy}
+                  onChange={(e) =>
+                    updateClip({
+                      subtitle: {
+                        ...clip.subtitle,
+                        layout: e.target.value as Clip["subtitle"]["layout"],
+                      },
+                    })
+                  }
+                >
+                  {(
+                    Object.entries(SUBTITLE_LAYOUT_LABELS) as [
+                      Clip["subtitle"]["layout"],
+                      string,
+                    ][]
+                  ).map(([k, label]) => (
+                    <option key={k} value={k}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                画面位置
+                <select
+                  value={clip.subtitle.position ?? "bottom_center"}
+                  disabled={!!busy}
+                  onChange={(e) =>
+                    updateClip({
+                      subtitle: {
+                        ...clip.subtitle,
+                        position: e.target.value as SubtitlePosition,
+                      },
+                    })
+                  }
+                >
+                  {(
+                    Object.entries(SUBTITLE_POSITION_LABELS) as [
+                      SubtitlePosition,
+                      string,
+                    ][]
+                  ).map(([k, label]) => (
+                    <option key={k} value={k}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="field-row">
+                <label className="field">
+                  字号
+                  <input
+                    type="number"
+                    min={16}
+                    max={120}
+                    value={clip.subtitle.font_size}
+                    disabled={!!busy}
+                    onChange={(e) =>
+                      updateClip({
+                        subtitle: {
+                          ...clip.subtitle,
+                          font_size: Number(e.target.value),
+                        },
+                      })
+                    }
+                  />
+                </label>
+                <label className="field">
+                  上下边距
+                  <input
+                    type="number"
+                    min={0}
+                    max={500}
+                    value={clip.subtitle.margin_bottom}
+                    disabled={!!busy}
+                    onChange={(e) =>
+                      updateClip({
+                        subtitle: {
+                          ...clip.subtitle,
+                          margin_bottom: Number(e.target.value),
+                        },
+                      })
+                    }
+                  />
+                </label>
+              </div>
+              <div className="field-row color-fields">
+                <label className="field">
+                  文字颜色
+                  <input
+                    type="color"
+                    value={clip.subtitle.color}
+                    disabled={!!busy}
+                    onChange={(e) =>
+                      updateClip({
+                        subtitle: {
+                          ...clip.subtitle,
+                          color: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </label>
+                <label className="field">
+                  高亮颜色
+                  <input
+                    type="color"
+                    value={clip.subtitle.highlight}
+                    disabled={!!busy}
+                    onChange={(e) =>
+                      updateClip({
+                        subtitle: {
+                          ...clip.subtitle,
+                          highlight: e.target.value,
+                        },
+                      })
+                    }
+                  />
+                </label>
+              </div>
+            </>
+          )}
           <p className="small muted">
             预览显示当前歌词行，最终字幕样式以导出视频为准。
           </p>

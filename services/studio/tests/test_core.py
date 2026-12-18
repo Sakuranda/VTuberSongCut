@@ -360,3 +360,45 @@ def test_ktv_preserves_already_sung_word_when_clip_starts_mid_line():
     assert r"{\kf0}前" in ass
     assert r"{\kf50}中" in ass
     assert "后" in ass
+
+
+def test_global_subtitle_defaults_apply_position_margins_bold_and_per_clip_override(client):
+    from studio.domain import SubtitleDefaults
+    clip = Clip(start_ms=0, end_ms=5000, lyrics=[
+        LyricCue(start_ms=0, end_ms=2500, text="首句"),
+        LyricCue(start_ms=2500, end_ms=5000, text="次句"),
+    ])
+    global_defaults = SubtitleDefaults(
+        layout="double",
+        position="top_right",
+        font_size=64,
+        margin_bottom=88,
+        margin_x=160,
+        color="#FFEEAA",
+        highlight="#55CCFF",
+        outline_color="#112233",
+        outline=4,
+        shadow=2,
+        bold=True,
+    )
+    ass_global = render_ass(clip, "Noto Sans CJK SC", defaults=global_defaults)
+    # Alignment 9 = top_right, Bold -1, Outline 4, Shadow 2, MarginL/R 160, MarginV 88
+    assert ",64,&H00AAEEFF,&H00AAEEFF,&H00332211,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,9,160,160,88,1" in ass_global
+    assert r"首句\N{\alpha&H70&}次句" in ass_global
+
+    # Per-clip override takes precedence only when customized=True
+    clip.subtitle = SubtitleStyle(enabled=True, customized=True, layout="single", position="bottom_left", font_size=36, margin_bottom=30, margin_x=50)
+    ass_custom = render_ass(clip, "Noto Sans CJK SC", defaults=global_defaults)
+    assert ",36," in ass_custom
+    assert ",1,50,50,30,1" in ass_custom
+    assert r"\N{\alpha&H70&}" not in ass_custom
+
+    # HTTP persistence roundtrip via /api/subtitle-defaults
+    token = client.get("/api/session").json()["token"]
+    saved = client.put(
+        "/api/subtitle-defaults",
+        json=global_defaults.model_dump(),
+        headers={"X-Studio-Token": token},
+    )
+    assert saved.status_code == 200 and saved.json()["position"] == "top_right"
+    assert client.get("/api/subtitle-defaults").json()["font_size"] == 64

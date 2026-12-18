@@ -20,8 +20,30 @@ export interface Lyric {
   text: string;
   words: unknown[];
 }
-export interface Subtitle {
+export type SubtitlePosition =
+  | "bottom_center"
+  | "bottom_left"
+  | "bottom_right"
+  | "top_center"
+  | "top_left"
+  | "top_right"
+  | "middle_center";
+export interface SubtitleDefaults {
+  layout: "single" | "double" | "ktv";
+  position: SubtitlePosition;
+  font_size: number;
+  margin_bottom: number;
+  margin_x: number;
+  color: string;
+  highlight: string;
+  outline_color: string;
+  outline: number;
+  shadow: number;
+  bold: boolean;
+}
+export interface Subtitle extends Partial<SubtitleDefaults> {
   enabled: boolean;
+  customized?: boolean;
   layout: "single" | "double" | "ktv";
   font_size: number;
   color: string;
@@ -223,6 +245,7 @@ export interface PublishDefaults extends PublishFields {
   cover_provider?: CoverProvider;
   auto_identify?: boolean;
   include_lyrics?: boolean;
+  subtitle_defaults?: SubtitleDefaults;
 }
 export interface SongEdits {
   title: string;
@@ -273,6 +296,8 @@ export interface Draft extends PublishEdits {
   cover_feedback?: string;
   subtitle_enabled?: boolean;
   subtitle_lines?: number;
+  subtitle_customized?: boolean;
+  subtitle_stale?: boolean;
   has_video: boolean;
   source_name: string;
   clip_title: string;
@@ -497,8 +522,17 @@ export const api = {
       `/publishing/${encodeURIComponent(draft.id)}/cover-approve`,
       { revision: draft.revision },
     ),
+  subtitleDefaults: (signal?: AbortSignal) =>
+    request<SubtitleDefaults>("/subtitle-defaults", { signal }),
+  saveSubtitleDefaults: (defaults: SubtitleDefaults) =>
+    put<SubtitleDefaults>("/subtitle-defaults", defaults),
   clipLrc: (projectId: string, clipId: string, signal?: AbortSignal) =>
-    request<{ lrc: string; lines: number; subtitle: Subtitle }>(
+    request<{
+      lrc: string;
+      lines: number;
+      subtitle: Subtitle;
+      global_subtitle?: SubtitleDefaults;
+    }>(
       `/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/lyrics/lrc`,
       { signal },
     ),
@@ -519,11 +553,18 @@ export const api = {
       lrc: string;
       offset_ms: number;
       enabled: boolean;
+      customized?: boolean;
       layout: Subtitle["layout"];
+      position?: SubtitlePosition;
       font_size: number;
       margin_bottom: number;
+      margin_x?: number;
       color: string;
       highlight: string;
+      outline_color?: string;
+      outline?: number;
+      shadow?: number;
+      bold?: boolean;
     },
   ) =>
     put<Project>(

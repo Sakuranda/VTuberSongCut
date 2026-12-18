@@ -685,3 +685,63 @@ def test_default_copyright_is_self_made_and_ai_cover_requires_human_approval_wit
         lrc_back = c.get("/api/projects/subproj/clips/song/lyrics/lrc").json()
         assert lrc_back["lines"] == 3 and lrc_back["subtitle"]["enabled"] is True
         assert "[00:06.00]第一句测试歌词" in lrc_back["lrc"]
+        assert lrc_back["global_subtitle"]["position"] == "bottom_center"
+
+        # 6. Global subtitle style update flags already-rendered subtitle drafts as subtitle_stale,
+        # blocks submission until re-rendered, and preserves an approved AI cover on subtitle-only re-render!
+        from time import sleep
+
+        def wait_draft_review(client, target_id):
+            for _ in range(50):
+                found = next(i for i in client.get("/api/publishing").json()["items"] if i["id"] == target_id)
+                if found["status"] == "review":
+                    return found
+                sleep(0.05)
+            raise AssertionError(f"Draft {target_id} did not settle to review")
+
+        service = c.app.state.publishing
+        service.connections.antigravity_exe = "mock-agy"
+        token = c.get("/api/session").json()["token"]
+        headers = {"X-Studio-Token": token}
+        # Turn off auto_cover for initial prepare so we control when AI cover is generated
+        base_settings = c.get("/api/publishing").json()["settings"]
+        base_settings["auto_cover"] = False
+        assert c.put("/api/publishing/settings", json=base_settings, headers=headers).status_code == 200
+
+        prep = c.post("/api/projects/subproj/clips/song/prepare", json={"revision": updated_proj.json()["revision"]}, headers=headers)
+        assert prep.status_code == 200
+        d_sub = wait_draft_review(c, prep.json()["id"])
+        assert d_sub["subtitle_enabled"] is True and d_sub["subtitle_stale"] is False
+
+        # Generate & approve an AI cover on d_sub
+        cov_started = act(c, d_sub, "cover", provider="antigravity")
+        assert cov_started.status_code == 200
+        service.covers.submit(lambda: None).result(timeout=5)
+        d_cov = wait_draft_review(c, d_sub["id"])
+        ai_cover_bytes = c.get(endpoint(d_cov) + "/cover").content
+        d_cov = act(c, d_cov, "cover-approve").json()
+        assert d_cov["cover_review_required"] is False
+
+        # Now update global subtitle style via publish settings -> draft becomes subtitle_stale!
+        cur_settings = c.get("/api/publishing").json()["settings"]
+        cur_settings["subtitle_defaults"] = {
+            **cur_settings["subtitle_defaults"],
+            "position": "bottom_left",
+            "font_size": 68,
+            "margin_bottom": 96,
+        }
+        assert c.put("/api/publishing/settings", json=cur_settings, headers=headers).status_code == 200
+        stale_item = next(i for i in c.get("/api/publishing").json()["items"] if i["id"] == d_cov["id"])
+        assert stale_item["subtitle_stale"] is True
+
+        blocked_stale = act(c, stale_item, confirmed=True)
+        assert blocked_stale.status_code == 422 and "全局字幕样式已更新" in blocked_stale.json()["detail"]
+
+        # Re-rendering MP4 applies new global style, clears subtitle_stale, AND preserves the approved AI cover!
+        proj_now = c.get("/api/projects/subproj").json()
+        rerender = c.post("/api/projects/subproj/clips/song/prepare", json={"revision": proj_now["revision"]}, headers=headers)
+        assert rerender.status_code == 200
+        d_fresh = wait_draft_review(c, d_cov["id"])
+        assert d_fresh["subtitle_stale"] is False
+        assert d_fresh["cover_review_required"] is False
+        assert c.get(endpoint(d_fresh) + "/cover").content == ai_cover_bytes

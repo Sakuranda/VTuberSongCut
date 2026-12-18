@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .config import Settings
 from .server_config import ServerConfig
-from .domain import Record, Project, Clip, Job, ExportSelection
+from .domain import Record, Project, Clip, Job, ExportSelection, SubtitleDefaults, SubtitlePosition
 from .store import Store, ConflictError
 from .jobs import JobRunner
 from .service import Studio, preview_path
@@ -59,11 +59,18 @@ class UpdateSubtitles(Record):
     lrc: str = Field(default="", max_length=200000)
     offset_ms: int = 0
     enabled: bool = False
+    customized: bool = False
     layout: Literal["single", "double", "ktv"] = "single"
-    font_size: int = Field(default=52, ge=16, le=100)
-    margin_bottom: int = Field(default=64, ge=0, le=400)
+    position: SubtitlePosition = "bottom_center"
+    font_size: int = Field(default=52, ge=16, le=120)
+    margin_bottom: int = Field(default=64, ge=0, le=500)
+    margin_x: int = Field(default=120, ge=0, le=600)
     color: str = Field(default="#FFFFFF", pattern=r"^#[0-9a-fA-F]{6}$")
     highlight: str = Field(default="#FFE066", pattern=r"^#[0-9a-fA-F]{6}$")
+    outline_color: str = Field(default="#181B29", pattern=r"^#[0-9a-fA-F]{6}$")
+    outline: int = Field(default=2, ge=0, le=8)
+    shadow: int = Field(default=1, ge=0, le=6)
+    bold: bool = False
 
 
 class CreateDataset(Record):
@@ -93,7 +100,7 @@ def create_app(settings: Settings | None = None):
     config = settings or Settings.load()
     store = Store(config.data / "studio.sqlite3")
     runner = JobRunner(store)
-    media = FFmpegMedia()
+    media = FFmpegMedia(subtitle_defaults=store.subtitle_defaults)
     library = ModelLibrary(config, store)
     studio = Studio(config.data, store, runner, None, media)
     training = TrainingService(config, store, register_model=lambda path, metadata:
@@ -185,6 +192,14 @@ def create_app(settings: Settings | None = None):
         return {**media.capabilities(), "detector_ready": (config.upstream / "src/infer.py").is_file(),
                 "recognition": False, "alignment": False}
 
+    @app.get("/api/subtitle-defaults")
+    def get_subtitle_defaults() -> SubtitleDefaults:
+        return store.subtitle_defaults()
+
+    @app.put("/api/subtitle-defaults")
+    def put_subtitle_defaults(body: SubtitleDefaults) -> SubtitleDefaults:
+        return store.save_subtitle_defaults(body)
+
     @app.get("/api/projects")
     def projects() -> list[Project]:
         return store.projects()
@@ -274,6 +289,7 @@ def create_app(settings: Settings | None = None):
             "lrc": format_lrc(clip),
             "lines": len(clip.lyrics),
             "subtitle": clip.subtitle.model_dump(),
+            "global_subtitle": store.subtitle_defaults().model_dump(),
         }
 
     @app.post("/api/projects/{ident}/clips/{clip_id}/lyrics/fetch")
@@ -301,11 +317,19 @@ def create_app(settings: Settings | None = None):
         if body.enabled and not clip.lyrics:
             raise ValueError("开启视频硬字幕前，请先填写或拉取带时间标签的 LRC 歌词")
         clip.subtitle.enabled = body.enabled
-        clip.subtitle.layout = body.layout
-        clip.subtitle.font_size = body.font_size
-        clip.subtitle.margin_bottom = body.margin_bottom
-        clip.subtitle.color = body.color
-        clip.subtitle.highlight = body.highlight
+        clip.subtitle.customized = body.customized
+        style_src = body if body.customized else store.subtitle_defaults()
+        clip.subtitle.layout = style_src.layout
+        clip.subtitle.position = style_src.position
+        clip.subtitle.font_size = style_src.font_size
+        clip.subtitle.margin_bottom = style_src.margin_bottom
+        clip.subtitle.margin_x = style_src.margin_x
+        clip.subtitle.color = style_src.color
+        clip.subtitle.highlight = style_src.highlight
+        clip.subtitle.outline_color = style_src.outline_color
+        clip.subtitle.outline = style_src.outline
+        clip.subtitle.shadow = style_src.shadow
+        clip.subtitle.bold = style_src.bold
         saved = store.save(project, body.revision)
         if publishing:
             publishing.on_project_saved(saved)

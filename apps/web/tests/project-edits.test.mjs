@@ -681,3 +681,86 @@ test("cover_review_required blocks submission until approved and cover feedback 
     globalThis.fetch = old;
   }
 });
+
+test("global subtitle style resolution, summary, and subtitle_stale review gating work end-to-end", async () => {
+  const {
+    DEFAULT_SUBTITLE_STYLE,
+    resolveSubtitleStyle,
+    subtitleStyleSummary,
+    reviewIssue,
+  } = await sourceModule("../src/recordings.ts");
+
+  const globalCustom = {
+    ...DEFAULT_SUBTITLE_STYLE,
+    layout: "double",
+    position: "top_left",
+    font_size: 64,
+    margin_bottom: 84,
+    bold: true,
+  };
+  // Clips without customized=true inherit global style automatically
+  const inherited = resolveSubtitleStyle(
+    {
+      enabled: true,
+      layout: "single",
+      font_size: 42,
+      color: "#FFFFFF",
+      highlight: "#FFCF70",
+      margin_bottom: 48,
+    },
+    globalCustom,
+  );
+  assert.equal(inherited.position, "top_left");
+  assert.equal(inherited.font_size, 64);
+  assert.equal(inherited.layout, "double");
+  assert.match(subtitleStyleSummary(inherited), /双行预告.*左上角.*字号 64.*粗体/);
+
+  // Clips with customized=true use per-clip override
+  const overridden = resolveSubtitleStyle(
+    {
+      enabled: true,
+      customized: true,
+      layout: "single",
+      position: "bottom_right",
+      font_size: 46,
+      color: "#FFFFFF",
+      highlight: "#FFCF70",
+      margin_bottom: 50,
+    },
+    globalCustom,
+  );
+  assert.equal(overridden.position, "bottom_right");
+  assert.equal(overridden.font_size, 46);
+
+  // subtitle_stale blocks submission until re-rendered
+  assert.match(
+    reviewIssue(
+      { ...readyDraft, subtitle_stale: true },
+      publishData,
+      projectForReview,
+    ),
+    /全局字幕样式已更新/,
+  );
+
+  const old = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    if (url === "/api/session") return Response.json({ token: "mock" });
+    calls.push([
+      url,
+      init?.method || "GET",
+      init?.body ? JSON.parse(init.body) : null,
+    ]);
+    return Response.json(globalCustom);
+  };
+  try {
+    await api.subtitleDefaults();
+    await api.saveSubtitleDefaults(globalCustom);
+    assert.deepEqual(calls, [
+      ["/api/subtitle-defaults", "GET", null],
+      ["/api/subtitle-defaults", "PUT", globalCustom],
+    ]);
+  } finally {
+    globalThis.fetch = old;
+  }
+});

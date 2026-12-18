@@ -14,7 +14,8 @@ import {
   Undo2,
 } from "lucide-react";
 import { api } from "./api";
-import type { Clip, Project } from "./api";
+import type { Clip, Project, SubtitleDefaults } from "./api";
+import { resolveSubtitleStyle } from "./recordings";
 import {
   DEFAULT_EXPORT_SETTINGS,
   editingFps,
@@ -36,6 +37,8 @@ type Props = {
   clip?: Clip;
   picker: ReactNode;
   studio: ReturnType<typeof useRecording>;
+  globalSubtitle?: SubtitleDefaults;
+  onOpenGlobalSubtitle?: () => void;
   onSelect: (id: string) => void;
   onEdit: (clips: Clip[]) => void;
 };
@@ -48,6 +51,8 @@ export function RecordingEditor({
   clip,
   picker,
   studio,
+  globalSubtitle,
+  onOpenGlobalSubtitle,
   onSelect,
   onEdit,
 }: Props) {
@@ -65,6 +70,7 @@ export function RecordingEditor({
   const fps = editingFps(project.source_fps);
   const clips = project.clips.slice().sort((a, b) => a.start_ms - b.start_ms);
   const lyric = clip?.lyrics.find((l) => l.start_ms <= now && now < l.end_ms);
+  const effectiveSub = resolveSubtitleStyle(clip?.subtitle, globalSubtitle);
   const file = project.preview_file || project.source_file;
   const invalidTime = Object.values(invalid).some(Boolean);
   const title = (c: Clip) => c.title || "未命名歌曲";
@@ -365,9 +371,34 @@ export function RecordingEditor({
               <div
                 className="lyrics-preview"
                 style={{
-                  color: clip.subtitle.color,
-                  bottom: Math.max(52, clip.subtitle.margin_bottom / 2),
-                  fontSize: Math.min(30, clip.subtitle.font_size / 2),
+                  color: effectiveSub.color,
+                  fontWeight: effectiveSub.bold ? 700 : 500,
+                  fontSize: Math.min(34, Math.max(14, effectiveSub.font_size / 2)),
+                  textShadow:
+                    effectiveSub.outline > 0
+                      ? `0 0 ${Math.max(2, effectiveSub.outline * 2)}px ${effectiveSub.outline_color}, 1px 1px 2px ${effectiveSub.outline_color}`
+                      : undefined,
+                  left: Math.max(16, effectiveSub.margin_x / 3),
+                  right: Math.max(16, effectiveSub.margin_x / 3),
+                  ...(effectiveSub.position.startsWith("top_")
+                    ? {
+                        top: Math.max(18, effectiveSub.margin_bottom / 2),
+                        bottom: "auto",
+                      }
+                    : effectiveSub.position === "middle_center"
+                      ? {
+                          top: "50%",
+                          bottom: "auto",
+                          transform: "translateY(-50%)",
+                        }
+                      : {
+                          bottom: Math.max(52, effectiveSub.margin_bottom / 2),
+                        }),
+                  textAlign: effectiveSub.position.endsWith("_left")
+                    ? "left"
+                    : effectiveSub.position.endsWith("_right")
+                      ? "right"
+                      : "center",
                 }}
               >
                 {lyric.text}
@@ -524,6 +555,8 @@ export function RecordingEditor({
             key={clip.id}
             clip={clip}
             studio={studio}
+            globalSubtitle={globalSubtitle}
+            onOpenGlobalSubtitle={onOpenGlobalSubtitle}
             remove={remove}
             updateClip={patch}
             seek={seek}

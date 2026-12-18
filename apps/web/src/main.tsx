@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Send,
   Scissors,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { api } from "./api";
@@ -23,6 +24,7 @@ import type {
   ExportSettings,
   ModelCatalog,
   ModelInfo,
+  SubtitleDefaults,
 } from "./api";
 import { RecordingEditor } from "./RecordingEditor";
 import { UploadFeedback } from "./UploadFeedback";
@@ -32,8 +34,9 @@ import { ExportDialog, JobInfo, Modal } from "./Output";
 import { useRecording } from "./useRecording";
 import { modelForUpload } from "./editing";
 import { RecordingLibrary, useLibrary, errorText } from "./RecordingLibrary";
-import { unsyncedClips } from "./recordings";
+import { unsyncedClips, DEFAULT_SUBTITLE_STYLE } from "./recordings";
 import { DraftReview, PublishSettings } from "./PublishDialog";
+import { GlobalSubtitleModal } from "./SubtitleStyleEditor";
 import "./styles.css";
 import "./training.css";
 
@@ -66,7 +69,12 @@ function App() {
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [catalogError, setCatalogError] = useState("");
   const [selected, setSelected] = useState("");
-  const [dialog, setDialog] = useState<"export" | "jobs" | null>(null);
+  const [dialog, setDialog] = useState<"export" | "jobs" | "subtitle" | null>(
+    null,
+  );
+  const [globalSubtitle, setGlobalSubtitle] = useState<SubtitleDefaults>(
+    DEFAULT_SUBTITLE_STYLE,
+  );
   const [dragging, setDragging] = useState(false);
   const [dismissed, setDismissed] = useState("");
   const upload = useRef<HTMLInputElement>(null);
@@ -89,6 +97,21 @@ function App() {
     document.addEventListener("visibilitychange", refresh);
     return () => document.removeEventListener("visibilitychange", refresh);
   }, [workspace]);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    api
+      .subtitleDefaults(ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) setGlobalSubtitle(res);
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [publish]);
+  useEffect(() => {
+    if (recordings.publishing?.settings.subtitle_defaults) {
+      setGlobalSubtitle(recordings.publishing.settings.subtitle_defaults);
+    }
+  }, [recordings.publishing?.settings.subtitle_defaults]);
   const pendingSync = nas
     ? unsyncedClips(project, recordings.publishing?.items)
     : [];
@@ -265,6 +288,14 @@ function App() {
             </button>
           </nav>
           <div className="app-info">
+            <button
+              type="button"
+              className="top-link-btn"
+              onClick={() => setDialog("subtitle")}
+            >
+              <SlidersHorizontal size={15} />
+              全局字幕样式
+            </button>
             <span className="connection" data-online={!!capabilities}>
               {capabilities ? "服务已连接" : busy ? "连接中" : "服务未连接"}
             </span>
@@ -550,6 +581,8 @@ function App() {
                   clip={clip}
                   picker={picker}
                   studio={studio}
+                  globalSubtitle={globalSubtitle}
+                  onOpenGlobalSubtitle={() => setDialog("subtitle")}
                   onSelect={setSelected}
                   onEdit={update}
                 />
@@ -601,6 +634,16 @@ function App() {
             />
           }
         />
+        {dialog === "subtitle" && (
+          <GlobalSubtitleModal
+            initial={globalSubtitle}
+            onSaved={(saved) => {
+              setGlobalSubtitle(saved);
+              recordings.refresh();
+            }}
+            onClose={() => setDialog(null)}
+          />
+        )}
       </main>
     </>
   );

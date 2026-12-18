@@ -2,7 +2,7 @@
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from .domain import Project, Job
+from .domain import Project, Job, SubtitleDefaults
 
 
 class ConflictError(Exception):
@@ -17,6 +17,7 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, revision INTEGER, data TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS subtitle_defaults (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)")
 
     @contextmanager
     def connect(self):
@@ -82,3 +83,17 @@ class Store:
             if job.status in ("queued", "running"):
                 job.status, job.message = "interrupted", "服务已重启；请重新发起此任务"
                 self.save_job(job)
+
+    def subtitle_defaults(self) -> SubtitleDefaults:
+        with self.connect() as db:
+            row = db.execute("SELECT data FROM subtitle_defaults WHERE id=1").fetchone()
+        return SubtitleDefaults.model_validate_json(row[0]) if row else SubtitleDefaults()
+
+    def save_subtitle_defaults(self, value: SubtitleDefaults) -> SubtitleDefaults:
+        clean = SubtitleDefaults.model_validate(value.model_dump())
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO subtitle_defaults VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                (clean.model_dump_json(),),
+            )
+        return clean
