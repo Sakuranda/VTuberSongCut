@@ -293,6 +293,8 @@ export interface Draft extends PublishEdits {
   message: string;
   project_revision: number;
   has_cover: boolean;
+  in_progress?: boolean;
+  updated_at?: number;
   cover_review_required?: boolean;
   cover_feedback?: string;
   subtitle_enabled?: boolean;
@@ -575,6 +577,10 @@ export const api = {
       `/publishing/${encodeURIComponent(draft.id)}/cover-approve`,
       { revision: draft.revision },
     ),
+  deferDraft: (draft: Draft) =>
+    post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/defer`, {
+      revision: draft.revision,
+    }),
   subtitleDefaults: (signal?: AbortSignal) =>
     request<SubtitleDefaults>("/subtitle-defaults", { signal }),
   saveSubtitleDefaults: (defaults: SubtitleDefaults) =>

@@ -1,5 +1,6 @@
 """Persistent, revisioned review queue. Only the confirmed submit route contacts the upload API."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from threading import Event, Lock, Thread
 import json
 import logging
@@ -204,6 +205,7 @@ class Publishing:
             ("/publishing/{ident}/song", self.edit_song, "PUT"),
             ("/publishing/{ident}/cover", self.generate, "POST"),
             ("/publishing/{ident}/cover-approve", self.approve_cover, "POST"),
+            ("/publishing/{ident}/defer", self.defer, "POST"),
             ("/publishing/{ident}/frame", self.frame, "POST"),
             ("/publishing/{ident}/submit", self.submit, "POST"),
             ("/publishing/{ident}/{asset}", self.asset, "GET"),
@@ -526,6 +528,8 @@ class Publishing:
         result.update(song=song.model_dump(), filename=filename(d["title"]),
                       has_video=bool(d["_video"] and Path(d["_video"]).is_file()),
                       has_cover=self._cover(d).is_file(), clip_title=clip.title,
+                      in_progress=bool(d.get("in_progress", False)),
+                      updated_at=float(d.get("_updated_at", 0.0)),
                       subtitle_enabled=sub_enabled,
                       subtitle_lines=len(clip.lyrics),
                       subtitle_customized=clip.subtitle.customized,
@@ -577,10 +581,20 @@ class Publishing:
             title_changed = d["title"] != body.title
             if title_changed:
                 d["_custom_title"] = True
+            d["in_progress"] = True
+            d["_updated_at"] = time.time()
             d.update(body.model_dump(exclude={"revision"}))
             self._write(db, d, d["status"], "已保存修改" if d["status"] == "review" else d["message"])
         if title_changed:
             self._named_copy(d)
+        return self._view(d)
+
+    def defer(self, ident: str, body: Revision):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            d = self._read(db, ident, body.revision)
+            d["in_progress"] = False
+            self._write(db, d, d["status"], "已移回待复核列表")
         return self._view(d)
 
     def _begin(self, project, clip, auto=False):
@@ -595,13 +609,7 @@ class Publishing:
                     return None
                 if d.get("_identifying") or d["status"] not in {"review", "failed"}:
                     raise ConflictError("稿件正在处理或已交给 biliup，请勿重复提交")
-                old_clip = Clip.model_validate(d["_clip"])
-                keep_ai_cover = (
-                    old_clip.start_ms == clip.start_ms
-                    and old_clip.end_ms == clip.end_ms
-                    and bool(d.get("_ai_cover"))
-                    and self._cover(d).is_file()
-                )
+                keep_ai_cover = bool(d.get("_ai_cover")) and self._cover(d).is_file()
             else:
                 d = defaults.model_dump(
                     exclude={
@@ -615,11 +623,15 @@ class Publishing:
                     }
                 )
                 d.update(id=uid(), revision=0, project_id=project.id, clip_id=clip.id,
-                         _template=defaults.title_template, _custom_title=False, scheduled_at=None)
+                         _template=defaults.title_template, _custom_title=False, scheduled_at=None,
+                         in_progress=False)
                 if d.get("copyright") == 2:
                     d["source"] = d["source"] or os.getenv("SONGCUT_SOURCE_URL", "")
                 else:
                     d["source"] = ""
+            if not auto:
+                d["in_progress"] = True
+                d["_updated_at"] = time.time()
             self._clear_retry(d["id"])
             d.pop("_song_retries", None)
             song = Song.model_validate(d.get("song") or {})
@@ -678,11 +690,14 @@ class Publishing:
                     continue
                 dirty = False
                 title_changed = False
+                if render_changed or meta_changed:
+                    d["in_progress"] = True
+                    d["_updated_at"] = time.time()
+                    dirty = True
                 if meta_changed:
                     self._clear_retry(d["id"])
                     d.pop("_song_retries", None)
                     title_changed = _sync_clip_song(d, project, old, clip)
-                    dirty = True
                 if not render_changed:
                     d["_clip"] = clip.model_dump()
                     d["project_revision"] = project.revision
@@ -956,9 +971,9 @@ class Publishing:
             self._clear_retry(d["id"])
             self._retry_wakeup.set()
         self._named_copy(d)
-        if auto and d["_auto"] and self._available_cover_providers():
+        if auto and d["_auto"] and (providers := self._available_cover_providers()):
             try:
-                self.generate(d["id"], CoverRequest(revision=d["revision"]))
+                self._start_cover(self._claim_cover(d["id"], Revision(revision=d["revision"]), manual=False), providers)
             except ConflictError:
                 pass
 
@@ -981,17 +996,20 @@ class Publishing:
         clip = d["_clip"]
         cover.snapshot(self.media.ffmpeg, Path(d["_video"]), dest, clip["end_ms"] - clip["start_ms"])
 
-    def _claim_cover(self, ident, body):
+    def _claim_cover(self, ident, body, *, manual: bool = True):
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)
             if not Path(d["_video"]).is_file():
                 raise ValueError("请先准备成片")
+            if manual:
+                d["in_progress"] = True
+                d["_updated_at"] = time.time()
             self._write(db, d, "covering", "正在准备封面")
         return d
 
     def frame(self, ident: str, body: Revision):
-        d = self._claim_cover(ident, body)
+        d = self._claim_cover(ident, body, manual=True)
         try:
             self._snapshot(d, self._cover(d))
         except Exception:
@@ -1008,6 +1026,8 @@ class Publishing:
             if not self._cover(d).is_file():
                 raise ValueError("尚未生成可确认的封面图片")
             d["cover_review_required"] = False
+            d["in_progress"] = True
+            d["_updated_at"] = time.time()
             self._write(db, d, d["status"], "封面已人工确认，可提交投稿")
         return self._view(d)
 
@@ -1120,11 +1140,18 @@ class Publishing:
                     self._named_copy(d)
                 d["_ai_cover"] = True
                 d["cover_review_required"] = True
+                if d.get("in_progress"):
+                    d["_updated_at"] = time.time()
                 self._finish(
                     d,
                     "review",
                     f"已由 {label} 生成封面，请复核封面效果（可提修改意见重生成，确认后解锁投稿）",
                 )
+                with suppress(KeyError, ConflictError, ValueError):
+                    latest_proj = self.store.get(d["project_id"])
+                    latest_clip = next((c for c in latest_proj.clips if c.id == d["clip_id"]), None)
+                    if latest_clip is not None and _render_changed(Clip.model_validate(d["_clip"]), latest_clip):
+                        self.prepare(latest_proj.id, latest_clip.id, Revision(revision=latest_proj.revision))
                 return
             except Exception:
                 log.exception("Cannot generate cover via %s for draft %s", provider, d["id"])

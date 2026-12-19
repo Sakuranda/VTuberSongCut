@@ -768,5 +768,9 @@ def test_default_copyright_is_self_made_and_ai_cover_requires_human_approval_wit
         cov_preset = act(c, d_fresh, "cover", provider="antigravity")
         assert cov_preset.status_code == 200
         service.covers.submit(lambda: None).result(timeout=5)
-        wait_draft_review(c, d_fresh["id"])
+        after_cov = wait_draft_review(c, d_fresh["id"])
         assert seen_pre[-1] == ("antigravity", "主人物设定：浅金长发齐刘海，琥珀瞳色二次元少女", False)
+        # Stays in_progress after Antigravity finishes cover generation until submitted or explicitly deferred!
+        assert after_cov["in_progress"] is True
+        deferred = act(c, after_cov, "defer").json()
+        assert deferred["in_progress"] is False

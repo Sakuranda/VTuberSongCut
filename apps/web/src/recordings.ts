@@ -156,6 +156,21 @@ export const activeDraft = (d: Draft) =>
   ["preparing", "covering", "submitting"].includes(d.status);
 export const finalDraft = (d: Draft) =>
   ["submitting", "submitted", "uncertain"].includes(d.status);
+export const inProgressDraft = (d: Draft) =>
+  d.status !== "submitted" &&
+  (activeDraft(d) ||
+    songState(d) === "recognizing" ||
+    Boolean(d.in_progress));
+
+export function draftBadge(d: Draft): { state: string; label: string } {
+  if (d.status === "review" && d.cover_review_required) {
+    return { state: "pending-confirm", label: "封面待确认" };
+  }
+  if (d.status === "review" && d.in_progress) {
+    return { state: "review", label: "待确认投稿" };
+  }
+  return { state: d.status, label: draftStatus[d.status] };
+}
 
 export function unsyncedClips(project: Project | null, drafts: Draft[] = []) {
   if (!project || !project.has_video) return [];

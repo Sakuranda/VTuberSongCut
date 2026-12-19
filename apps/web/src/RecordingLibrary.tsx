@@ -16,7 +16,8 @@ import type { Draft, Publishing, RecordingLibrary as Library } from "./api";
 import {
   activeDraft,
   activeRecording,
-  draftStatus,
+  draftBadge,
+  inProgressDraft,
   matchesDraft,
   retryableSong,
   rowStatus,
@@ -47,9 +48,9 @@ export function useLibrary(active: boolean) {
     setRefreshing(true);
     setCount((n) => n + 1);
   }
-  // Closing a review while detection is running must not drop its result.
+  // Closing a review while detection or cover generation is running must not drop its result.
   const identifying = publishing?.items.some(
-    (d) => songState(d) === "recognizing" || d.status === "preparing",
+    (d) => songState(d) === "recognizing" || activeDraft(d),
   );
   usePolling(
     async (signal) => {
@@ -109,14 +110,23 @@ export function RecordingLibrary({
   const [query, setQuery] = useState("");
   const [pending, setPending] = useState("");
   const [retryingSongs, setRetryingSongs] = useState(false);
+  const [deferringId, setDeferringId] = useState("");
   const [actionError, setActionError] = useState("");
   if (!catalog?.enabled) return null;
   const drafts = publishing?.items ?? [];
   const review = drafts.filter(
-    (d) => !activeDraft(d) && d.status !== "submitted",
+    (d) => !inProgressDraft(d) && d.status !== "submitted",
   );
   const processing = catalog.items.filter(activeRecording);
-  const preparing = drafts.filter(activeDraft);
+  const preparing = drafts
+    .filter(inProgressDraft)
+    .slice()
+    .sort((a, b) => {
+      const aRunning = Number(activeDraft(a) || songState(a) === "recognizing");
+      const bRunning = Number(activeDraft(b) || songState(b) === "recognizing");
+      if (aRunning !== bRunning) return bRunning - aRunning;
+      return (b.updated_at ?? 0) - (a.updated_at ?? 0);
+    });
   const history = drafts.filter((d) => d.status === "submitted");
   const showSongs = publishing?.song_available !== undefined;
   const retryableCount = review.filter(retryableSong).length;
@@ -265,59 +275,92 @@ export function RecordingLibrary({
             </label>
           </div>
         </div>
-        {cards.map((d) => (
-          <div className="nas-row" key={d.id}>
-            <div className="nas-file">
-              {d.has_cover ? (
-                <img src={api.draftAsset(d, "cover")} loading="lazy" alt="" />
-              ) : (
-                <Clapperboard size={22} />
-              )}
-              <div>
-                <strong>{d.title || d.clip_title}</strong>
+        {cards.map((d) => {
+          const badge = draftBadge(d);
+          const canDefer =
+            filter === "busy" &&
+            !activeDraft(d) &&
+            songState(d) !== "recognizing" &&
+            Boolean(d.in_progress);
+          return (
+            <div className="nas-row" key={d.id}>
+              <div className="nas-file">
+                {d.has_cover ? (
+                  <img src={api.draftAsset(d, "cover")} loading="lazy" alt="" />
+                ) : (
+                  <Clapperboard size={22} />
+                )}
+                <div>
+                  <strong>{d.title || d.clip_title}</strong>
+                  <small>
+                    {d.source_name} · {formatTimecode(d.start_ms).slice(0, -4)}{" "}
+                    – {formatTimecode(d.end_ms).slice(0, -4)}
+                  </small>
+                </div>
+              </div>
+              <div className="nas-state">
+                <span data-state={badge.state}>{badge.label}</span>
+                {showSongs && (filter === "review" || filter === "busy") && (
+                  <span data-song={songState(d)}>
+                    {songStatus[songState(d)]}
+                  </span>
+                )}
                 <small>
-                  {d.source_name} · {formatTimecode(d.start_ms).slice(0, -4)} –{" "}
-                  {formatTimecode(d.end_ms).slice(0, -4)}
+                  {d.status === "review" && !d.cover_review_required && d.song
+                    ? d.song.title
+                      ? [d.song.title, d.song.artist]
+                          .filter(Boolean)
+                          .join(" · ")
+                      : d.song.message || "可在复核时填写歌名"
+                    : d.message}
                 </small>
               </div>
-            </div>
-            <div className="nas-state">
-              <span data-state={d.status}>{draftStatus[d.status]}</span>
-              {showSongs && filter === "review" && (
-                <span data-song={songState(d)}>{songStatus[songState(d)]}</span>
-              )}
-              <small>
-                {d.status === "review" && d.song
-                  ? d.song.title
-                    ? [d.song.title, d.song.artist].filter(Boolean).join(" · ")
-                    : d.song.message || "可在复核时填写歌名"
-                  : d.message}
-              </small>
-            </div>
-            <div className="nas-actions">
-              {d.has_video && (
-                <a
-                  href={api.draftAsset(d, "video")}
-                  className="draft-download"
-                  download={d.filename || true}
-                  title={d.filename}
-                  aria-label={`下载 MP4 · ${d.filename || d.title}`}
+              <div className="nas-actions">
+                {canDefer && (
+                  <button
+                    type="button"
+                    disabled={blocked || deferringId === d.id}
+                    title="暂不投稿，移回待复核列表"
+                    onClick={async () => {
+                      setDeferringId(d.id);
+                      setActionError("");
+                      try {
+                        await api.deferDraft(d);
+                        refresh();
+                      } catch (err) {
+                        setActionError(errorText(err));
+                      } finally {
+                        setDeferringId("");
+                      }
+                    }}
+                  >
+                    {deferringId === d.id ? "移回中…" : "移回待复核"}
+                  </button>
+                )}
+                {d.has_video && (
+                  <a
+                    href={api.draftAsset(d, "video")}
+                    className="draft-download"
+                    download={d.filename || true}
+                    title={d.filename}
+                    aria-label={`下载 MP4 · ${d.filename || d.title}`}
+                  >
+                    <Download size={15} />
+                    MP4
+                  </a>
+                )}
+                <button
+                  className={d.status === "review" ? "primary" : ""}
+                  disabled={blocked}
+                  onClick={() => onReview(d)}
                 >
-                  <Download size={15} />
-                  MP4
-                </a>
-              )}
-              <button
-                className={d.status === "review" ? "primary" : ""}
-                disabled={blocked}
-                onClick={() => onReview(d)}
-              >
-                <CircleCheck size={15} />
-                {d.status === "review" ? "复核投稿" : "查看稿件"}
-              </button>
+                  <CircleCheck size={15} />
+                  {d.status === "review" ? "复核投稿" : "查看稿件"}
+                </button>
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
         {rows.map((r) => {
           const busy = !!pending || blocked || activeRecording(r);
           const draft = review.find((d) => d.project_id === r.project_id);

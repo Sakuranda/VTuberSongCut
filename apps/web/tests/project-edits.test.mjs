@@ -688,7 +688,44 @@ test("global subtitle style resolution, summary, and subtitle_stale review gatin
     resolveSubtitleStyle,
     subtitleStyleSummary,
     reviewIssue,
+    inProgressDraft,
+    draftBadge,
   } = await sourceModule("../src/recordings.ts");
+
+  // Untouched auto-slice goes to 待复核, while synced/AI-covered draft stays in 处理中 until submitted
+  assert.equal(inProgressDraft({ ...readyDraft, in_progress: false }), false);
+  assert.equal(
+    inProgressDraft({
+      ...readyDraft,
+      in_progress: true,
+      cover_review_required: true,
+    }),
+    true,
+  );
+  assert.equal(
+    inProgressDraft({
+      ...readyDraft,
+      status: "submitted",
+      in_progress: true,
+    }),
+    false,
+  );
+  assert.deepEqual(
+    draftBadge({
+      ...readyDraft,
+      in_progress: true,
+      cover_review_required: true,
+    }),
+    { state: "pending-confirm", label: "封面待确认" },
+  );
+  assert.deepEqual(
+    draftBadge({
+      ...readyDraft,
+      in_progress: true,
+      cover_review_required: false,
+    }),
+    { state: "review", label: "待确认投稿" },
+  );
 
   const globalCustom = {
     ...DEFAULT_SUBTITLE_STYLE,
