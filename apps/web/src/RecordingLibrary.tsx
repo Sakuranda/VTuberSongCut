@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  UserRound,
   Video,
 } from "lucide-react";
 import { api, ApiError } from "./api";
@@ -16,9 +17,13 @@ import type { Draft, Publishing, RecordingLibrary as Library } from "./api";
 import {
   activeDraft,
   activeRecording,
+  characterDisplayLabel,
   draftBadge,
   inProgressDraft,
+  matchCharacterForSource,
+  matchesCharacterFilter,
   matchesDraft,
+  resolveItemCharacterId,
   retryableSong,
   rowStatus,
   songState,
@@ -101,11 +106,12 @@ export function RecordingLibrary({
   blocked: boolean;
   onOpen: (id: string) => Promise<void>;
   onReview: (d: Draft) => void;
-  onSettings: () => void;
+  onSettings: (characterId?: string) => void;
   openError: string;
 }) {
   const { catalog, publishing, error, refresh, setPublishing } = library;
   const [filter, setFilter] = useState<Filter>("all");
+  const [characterFilter, setCharacterFilter] = useState("");
   const [songFilter, setSongFilter] = useState("");
   const [query, setQuery] = useState("");
   const [pending, setPending] = useState("");
@@ -113,11 +119,35 @@ export function RecordingLibrary({
   const [deferringId, setDeferringId] = useState("");
   const [actionError, setActionError] = useState("");
   if (!catalog?.enabled) return null;
-  const drafts = publishing?.items ?? [];
+  const characters = publishing?.characters ?? [];
+  const charById = new Map(characters.map((c) => [c.id, c]));
+  const allDrafts = publishing?.items ?? [];
+  const drafts = allDrafts.filter((d) =>
+    matchesCharacterFilter(
+      d.character_id,
+      d.source_name,
+      characterFilter,
+      characters,
+    ),
+  );
+  const filteredCatalogItems = catalog.items.filter((r) =>
+    matchesCharacterFilter(r.character_id, r.name, characterFilter, characters),
+  );
+  const unassignedCount =
+    characters.length > 0
+      ? catalog.items.filter(
+          (r) => !resolveItemCharacterId(r.character_id, r.name, characters),
+        ).length +
+        allDrafts.filter(
+          (d) =>
+            !resolveItemCharacterId(d.character_id, d.source_name, characters),
+        ).length
+      : 0;
+  const activeCharObj = characterFilter ? charById.get(characterFilter) : undefined;
   const review = drafts.filter(
     (d) => !inProgressDraft(d) && d.status !== "submitted",
   );
-  const processing = catalog.items.filter(activeRecording);
+  const processing = filteredCatalogItems.filter(activeRecording);
   const preparing = drafts
     .filter(inProgressDraft)
     .slice()
@@ -134,7 +164,11 @@ export function RecordingLibrary({
     setRetryingSongs(true);
     setActionError("");
     try {
-      const updated = await api.retryFailedSongs();
+      const targetChar =
+        characterFilter && characterFilter !== "__unassigned__"
+          ? characterFilter
+          : "";
+      const updated = await api.retryFailedSongs(targetChar);
       setPublishing(updated);
       refresh();
     } catch (err) {
@@ -144,14 +178,14 @@ export function RecordingLibrary({
     }
   }
   const tabs: [Filter, string, number][] = [
-    ["all", "全部录播", catalog.items.length],
+    ["all", "全部录播", filteredCatalogItems.length],
     ["review", "待复核", review.length],
     ["busy", "处理中", processing.length + preparing.length],
     ["history", "已提交", history.length],
   ];
   const q = query.toLocaleLowerCase().trim();
   const rows = (
-    filter === "all" ? catalog.items : filter === "busy" ? processing : []
+    filter === "all" ? filteredCatalogItems : filter === "busy" ? processing : []
   ).filter((i) => i.name.toLocaleLowerCase().includes(q));
   const cards = (
     filter === "review"
@@ -193,9 +227,20 @@ export function RecordingLibrary({
             <RefreshCw size={15} />
             刷新
           </button>
-          <button disabled={!publishing} onClick={onSettings}>
+          <button
+            disabled={!publishing}
+            onClick={() =>
+              onSettings(
+                characterFilter && characterFilter !== "__unassigned__"
+                  ? characterFilter
+                  : undefined,
+              )
+            }
+          >
             <Settings2 size={15} />
-            投稿设置
+            {activeCharObj
+              ? `人物与投稿设置（${activeCharObj.name}）`
+              : "人物与投稿设置"}
           </button>
         </div>
       </div>
@@ -214,6 +259,85 @@ export function RecordingLibrary({
         </div>
       )}
       <div className="panel nas-list">
+        {characters.length > 0 && (
+          <div className="character-bar" role="region" aria-label="按人物筛选">
+            <div className="character-pills">
+              <button
+                type="button"
+                className="character-pill"
+                aria-pressed={characterFilter === ""}
+                onClick={() => setCharacterFilter("")}
+              >
+                <UserRound size={14} />
+                全部人物
+                <span className="pill-count">
+                  {filter === "all"
+                    ? catalog.items.length
+                    : allDrafts.length}
+                </span>
+              </button>
+              {characters.map((char) => {
+                const count =
+                  filter === "all"
+                    ? catalog.items.filter((r) =>
+                        matchesCharacterFilter(
+                          r.character_id,
+                          r.name,
+                          char.id,
+                          characters,
+                        ),
+                      ).length
+                    : allDrafts.filter((d) =>
+                        matchesCharacterFilter(
+                          d.character_id,
+                          d.source_name,
+                          char.id,
+                          characters,
+                        ),
+                      ).length;
+                return (
+                  <button
+                    key={char.id}
+                    type="button"
+                    className="character-pill"
+                    aria-pressed={characterFilter === char.id}
+                    onClick={() => setCharacterFilter(char.id)}
+                    title={
+                      char.auto_detect && char.detector_model_id
+                        ? `${characterDisplayLabel(char)} · 已开启自动检测切歌`
+                        : `${characterDisplayLabel(char)} · 手动切歌模式`
+                    }
+                  >
+                    {char.auto_detect && char.detector_model_id && (
+                      <span className="auto-dot" aria-hidden="true" />
+                    )}
+                    {characterDisplayLabel(char)}
+                    <span className="pill-count">{count}</span>
+                  </button>
+                );
+              })}
+              {unassignedCount > 0 && (
+                <button
+                  type="button"
+                  className="character-pill"
+                  aria-pressed={characterFilter === "__unassigned__"}
+                  onClick={() => setCharacterFilter("__unassigned__")}
+                >
+                  其他未归类
+                  <span className="pill-count">{unassignedCount}</span>
+                </button>
+              )}
+            </div>
+            {activeCharObj && (
+              <small style={{ color: "var(--muted)" }}>
+                当前查看：{characterDisplayLabel(activeCharObj)} ·{" "}
+                {activeCharObj.auto_detect && activeCharObj.detector_model_id
+                  ? "下播自动检测已开启"
+                  : "未绑定自动检测模型（手动切歌）"}
+              </small>
+            )}
+          </div>
+        )}
         <div className="nas-tools">
           <div className="segments">
             {tabs.map(([key, label, total]) => (
@@ -277,6 +401,14 @@ export function RecordingLibrary({
         </div>
         {cards.map((d) => {
           const badge = draftBadge(d);
+          const resolvedCharId = resolveItemCharacterId(
+            d.character_id,
+            d.source_name,
+            characters,
+          );
+          const charObj = resolvedCharId ? charById.get(resolvedCharId) : undefined;
+          const charLabel =
+            d.character_name || charObj?.name || "";
           const canDefer =
             filter === "busy" &&
             !activeDraft(d) &&
@@ -291,7 +423,17 @@ export function RecordingLibrary({
                   <Clapperboard size={22} />
                 )}
                 <div>
-                  <strong>{d.title || d.clip_title}</strong>
+                  <strong>
+                    {charLabel && (
+                      <span
+                        className="char-badge"
+                        data-char={resolvedCharId || undefined}
+                      >
+                        {charLabel}
+                      </span>
+                    )}
+                    {d.title || d.clip_title}
+                  </strong>
                   <small>
                     {d.source_name} · {formatTimecode(d.start_ms).slice(0, -4)}{" "}
                     – {formatTimecode(d.end_ms).slice(0, -4)}
@@ -364,12 +506,26 @@ export function RecordingLibrary({
         {rows.map((r) => {
           const busy = !!pending || blocked || activeRecording(r);
           const draft = review.find((d) => d.project_id === r.project_id);
+          const recChar =
+            (r.character_id ? charById.get(r.character_id) : undefined) ??
+            matchCharacterForSource(r.name, characters);
+          const recCharLabel = r.character_name || recChar?.name || "";
           return (
             <div className="nas-row" key={r.id}>
               <div className="nas-file">
                 <Video size={22} />
                 <div>
-                  <strong>{r.name}</strong>
+                  <strong>
+                    {recCharLabel && (
+                      <span
+                        className="char-badge"
+                        data-char={recChar?.id || r.character_id || undefined}
+                      >
+                        {recCharLabel}
+                      </span>
+                    )}
+                    {r.name}
+                  </strong>
                   <small>
                     {date.format(r.mtime * 1000)} ·{" "}
                     {r.size_bytes < 1024 ** 3

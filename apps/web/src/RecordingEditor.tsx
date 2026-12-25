@@ -37,6 +37,7 @@ type Props = {
   clip?: Clip;
   picker: ReactNode;
   studio: ReturnType<typeof useRecording>;
+  defaultPerformer?: string;
   globalSubtitle?: SubtitleDefaults;
   onOpenGlobalSubtitle?: () => void;
   onSelect: (id: string) => void;
@@ -51,6 +52,7 @@ export function RecordingEditor({
   clip,
   picker,
   studio,
+  defaultPerformer,
   globalSubtitle,
   onOpenGlobalSubtitle,
   onSelect,
@@ -168,7 +170,7 @@ export function RecordingEditor({
       start_ms: start,
       end_ms: end,
       title: "",
-      performer: clip?.performer || "",
+      performer: clip?.performer || defaultPerformer || "",
       original_artist: "",
       lyrics: [],
       detection: "manual",
@@ -555,6 +557,7 @@ export function RecordingEditor({
             key={clip.id}
             clip={clip}
             studio={studio}
+            defaultPerformer={defaultPerformer}
             globalSubtitle={globalSubtitle}
             onOpenGlobalSubtitle={onOpenGlobalSubtitle}
             remove={remove}

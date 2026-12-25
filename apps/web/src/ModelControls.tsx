@@ -1,30 +1,45 @@
 import { useRef, useState } from "react";
-import { AudioLines, CircleHelp, Import, MicVocal } from "lucide-react";
+import { AudioLines, Check, CircleHelp, Import, MicVocal, UserRound } from "lucide-react";
 import { api } from "./api";
-import type { DetectorDevice, ModelCatalog, ModelInfo } from "./api";
+import type {
+  CharacterProfile,
+  DetectorDevice,
+  ModelCatalog,
+  ModelInfo,
+} from "./api";
+import { characterDisplayLabel } from "./recordings";
 import "./model-controls.css";
 
 export function ModelSelector({
   modelId,
   device,
   catalog,
+  character,
   disabled,
   onModel,
   onDevice,
   onTrain,
   onImport,
   onDetect,
+  onBindCharacterModel,
 }: {
   modelId: string | null;
   device: DetectorDevice;
   catalog: ModelCatalog | null;
+  character?: CharacterProfile;
   disabled: boolean;
   onModel: (id: string | null) => void;
   onDevice: (id: DetectorDevice) => void;
   onTrain: () => void;
   onImport: () => void;
   onDetect?: () => void;
+  onBindCharacterModel?: (
+    charId: string,
+    nextModelId: string | null,
+    autoDetect: boolean,
+  ) => Promise<void>;
 }) {
+  const [binding, setBinding] = useState(false);
   const model = catalog?.models.find((item) => item.id === modelId);
   const error =
     catalog &&
@@ -57,6 +72,92 @@ export function ModelSelector({
         <p className="hint">
           选好要找的主播，导入后就能检测演唱。也可以跳过这一步，直接手动剪辑。
         </p>
+      )}
+      {character && (
+        <div className="model-character-box">
+          <div className="row-between">
+            <span>
+              <UserRound
+                size={13}
+                style={{ verticalAlign: "-2px", marginRight: 4 }}
+              />
+              当前人物：<strong>{characterDisplayLabel(character)}</strong>
+            </span>
+            {character.detector_model_id === (modelId || null) && modelId ? (
+              <span style={{ color: "var(--success)", fontWeight: 600 }}>
+                <Check
+                  size={13}
+                  style={{ verticalAlign: "-2px", marginRight: 2 }}
+                />
+                已绑定默认模型
+              </span>
+            ) : null}
+          </div>
+          {onBindCharacterModel && (
+            <div className="row-between">
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  cursor: disabled || binding ? "default" : "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(
+                    character.auto_detect && character.detector_model_id,
+                  )}
+                  disabled={
+                    disabled ||
+                    binding ||
+                    !(modelId || character.detector_model_id)
+                  }
+                  onChange={async (e) => {
+                    const targetModel =
+                      modelId || character.detector_model_id || null;
+                    setBinding(true);
+                    try {
+                      await onBindCharacterModel(
+                        character.id,
+                        targetModel,
+                        e.target.checked,
+                      );
+                    } finally {
+                      setBinding(false);
+                    }
+                  }}
+                />
+                下播自动检测切歌
+              </label>
+              {character.detector_model_id !== (modelId || null) && (
+                <button
+                  type="button"
+                  className="text-action"
+                  disabled={disabled || binding}
+                  onClick={async () => {
+                    setBinding(true);
+                    try {
+                      await onBindCharacterModel(
+                        character.id,
+                        modelId || null,
+                        Boolean(modelId && character.auto_detect),
+                      );
+                    } finally {
+                      setBinding(false);
+                    }
+                  }}
+                >
+                  {binding
+                    ? "绑定中…"
+                    : modelId
+                      ? `设为「${character.name}」默认模型`
+                      : `解绑「${character.name}」默认模型`}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       )}
       <select
         disabled={disabled || !catalog}

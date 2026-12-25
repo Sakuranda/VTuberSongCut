@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import type {
+  CharacterProfile,
   Draft,
   Clip,
   ExportSettings,
@@ -34,7 +35,12 @@ import { ExportDialog, JobInfo, Modal } from "./Output";
 import { useRecording } from "./useRecording";
 import { modelForUpload } from "./editing";
 import { RecordingLibrary, useLibrary, errorText } from "./RecordingLibrary";
-import { unsyncedClips, DEFAULT_SUBTITLE_STYLE } from "./recordings";
+import {
+  characterDisplayLabel,
+  matchCharacterForSource,
+  unsyncedClips,
+  DEFAULT_SUBTITLE_STYLE,
+} from "./recordings";
 import { DraftReview, PublishSettings } from "./PublishDialog";
 import { GlobalSubtitleModal } from "./SubtitleStyleEditor";
 import "./styles.css";
@@ -46,6 +52,8 @@ type Workspace = "library" | "cut" | "training";
 function App() {
   const [selectedWorkspace, setWorkspace] = useState<Workspace | null>(null);
   const [publish, setPublish] = useState<Draft | "settings" | null>(null);
+  const [settingsCharId, setSettingsCharId] = useState<string | undefined>();
+  const [characterList, setCharacterList] = useState<CharacterProfile[]>([]);
   const [preparing, setPreparing] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [focusClip, setFocusClip] = useState<{ project: string; id: string }>();
@@ -83,7 +91,12 @@ function App() {
   const job = runningJob || jobs[0];
   async function refreshCatalog() {
     try {
-      setCatalog(await api.models());
+      const [modelsRes, charsRes] = await Promise.all([
+        api.models(),
+        api.characters().catch(() => ({ items: [] as CharacterProfile[] })),
+      ]);
+      setCatalog(modelsRes);
+      if (charsRes.items.length) setCharacterList(charsRes.items);
       setCatalogError("");
     } catch (e) {
       setCatalogError(e instanceof Error ? e.message : "无法读取模型库");
@@ -112,6 +125,33 @@ function App() {
       setGlobalSubtitle(recordings.publishing.settings.subtitle_defaults);
     }
   }, [recordings.publishing?.settings.subtitle_defaults]);
+  useEffect(() => {
+    if (recordings.publishing?.characters?.length) {
+      setCharacterList(recordings.publishing.characters);
+    }
+  }, [recordings.publishing?.characters]);
+  const characters = recordings.publishing?.characters ?? characterList;
+  const activeCharacter = project
+    ? matchCharacterForSource(project.source_name, characters)
+    : undefined;
+  async function bindCharacterModel(
+    charId: string,
+    nextModelId: string | null,
+    autoDetect: boolean,
+  ) {
+    try {
+      const updated = await api.updateCharacter(charId, {
+        detector_model_id: nextModelId,
+        auto_detect: Boolean(nextModelId && autoDetect),
+      });
+      setCharacterList((prev) =>
+        prev.map((c) => (c.id === charId ? { ...c, ...updated } : c)),
+      );
+      recordings.refresh();
+    } catch (err) {
+      studio.setError(errorText(err));
+    }
+  }
   const pendingSync = nas
     ? unsyncedClips(project, recordings.publishing?.items)
     : [];
@@ -219,6 +259,7 @@ function App() {
   const picker = (
     <ModelSelector
       catalog={catalog}
+      character={activeCharacter}
       modelId={
         project
           ? project.detector_model_id
@@ -231,6 +272,7 @@ function App() {
       onTrain={() => change("training")}
       onImport={library}
       onDetect={project ? () => void studio.run("detect") : undefined}
+      onBindCharacterModel={bindCharacterModel}
     />
   );
   function importFile(file?: File) {
@@ -334,7 +376,10 @@ function App() {
                 setPublish(d);
                 recordings.refresh();
               }}
-              onSettings={() => setPublish("settings")}
+              onSettings={(charId) => {
+                setSettingsCharId(charId);
+                setPublish("settings");
+              }}
               openError={studio.error}
             />
           </div>
@@ -344,6 +389,8 @@ function App() {
           (publish === "settings" ? (
             <PublishSettings
               data={recordings.publishing}
+              initialCharacterId={settingsCharId}
+              catalog={catalog}
               onClose={closePublish}
               refresh={recordings.refresh}
             />
@@ -470,6 +517,15 @@ function App() {
               <div className="project-tools">
                 <div className="project-title">
                   <FileVideo size={20} />
+                  {activeCharacter && (
+                    <span
+                      className="char-badge"
+                      data-char={activeCharacter.id}
+                      title={`当前录播所属人物：${characterDisplayLabel(activeCharacter)}`}
+                    >
+                      {characterDisplayLabel(activeCharacter)}
+                    </span>
+                  )}
                   <select
                     aria-label="切换录播"
                     title={project.source_name}
@@ -582,6 +638,7 @@ function App() {
                   clip={clip}
                   picker={picker}
                   studio={studio}
+                  defaultPerformer={activeCharacter?.performer}
                   globalSubtitle={globalSubtitle}
                   onOpenGlobalSubtitle={() => setDialog("subtitle")}
                   onSelect={setSelected}
@@ -625,6 +682,7 @@ function App() {
         <TrainingWorkspace
           active={workspace === "training"}
           catalog={catalog}
+          characters={characters}
           onModelsChanged={refreshCatalog}
           onUseModel={useModel}
           modelManager={

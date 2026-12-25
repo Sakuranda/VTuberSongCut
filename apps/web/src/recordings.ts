@@ -1,4 +1,5 @@
 import type {
+  CharacterProfile,
   Draft,
   Recording,
   Publishing,
@@ -8,6 +9,55 @@ import type {
   SubtitleDefaults,
   SubtitlePosition,
 } from "./api";
+
+export function characterDisplayLabel(
+  char: Pick<CharacterProfile, "name" | "prefix">,
+): string {
+  const n = char.name.trim();
+  const p = char.prefix.trim();
+  if (!p || n.toLocaleLowerCase() === p.toLocaleLowerCase()) return n || p;
+  return `${n} · ${p}`;
+}
+
+export function matchCharacterForSource(
+  sourceName: string,
+  characters: CharacterProfile[] = [],
+): CharacterProfile | undefined {
+  if (!sourceName || !characters.length) return undefined;
+  const base = sourceName.split(/[\\/]/).pop() ?? sourceName;
+  const lower = base.toLocaleLowerCase();
+  const sorted = [...characters].sort(
+    (a, b) => b.prefix.length - a.prefix.length,
+  );
+  for (const profile of sorted) {
+    const pref = profile.prefix.trim().toLocaleLowerCase();
+    if (!pref || !lower.startsWith(pref)) continue;
+    const rest = base.slice(pref.length);
+    if (!rest || /^[\d_\-. Tt]/.test(rest)) return profile;
+  }
+  return undefined;
+}
+
+export function resolveItemCharacterId(
+  explicitId: string | undefined,
+  sourceName: string,
+  characters: CharacterProfile[] = [],
+): string {
+  if (explicitId?.trim()) return explicitId.trim().toLocaleLowerCase();
+  return matchCharacterForSource(sourceName, characters)?.id ?? "";
+}
+
+export function matchesCharacterFilter(
+  explicitId: string | undefined,
+  sourceName: string,
+  characterFilter: string,
+  characters: CharacterProfile[] = [],
+): boolean {
+  if (!characterFilter) return true;
+  const resolved = resolveItemCharacterId(explicitId, sourceName, characters);
+  if (characterFilter === "__unassigned__") return !resolved;
+  return resolved === characterFilter.toLocaleLowerCase();
+}
 
 export const DEFAULT_SUBTITLE_STYLE: SubtitleDefaults = {
   layout: "single",
@@ -122,6 +172,7 @@ export function matchesDraft(draft: Draft, query: string, status = "") {
   const song = draft.song;
   return [
     draft.source_name,
+    draft.character_name,
     draft.clip_title,
     draft.title,
     song?.title,

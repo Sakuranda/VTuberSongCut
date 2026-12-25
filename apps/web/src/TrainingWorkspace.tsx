@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import type {
+  CharacterProfile,
   ModelCatalog,
   ModelInfo,
   TrainingDataset,
@@ -24,6 +25,7 @@ import type {
   TrainingSample,
   TrainingSettings,
 } from "./api";
+import { characterDisplayLabel } from "./recordings";
 import { TrainingAnnotation } from "./TrainingAnnotation";
 import { TrainingRun, TrainingProgress } from "./TrainingRun";
 import { usePolling } from "./usePolling";
@@ -52,12 +54,14 @@ function preferredMode(dataset: TrainingDataset): TrainingMode {
 export function TrainingWorkspace({
   active,
   catalog,
+  characters = [],
   modelManager,
   onUseModel,
   onModelsChanged,
 }: {
   active: boolean;
   catalog: ModelCatalog | null;
+  characters?: CharacterProfile[];
   modelManager: ReactNode;
   onUseModel: (model: ModelInfo) => void;
   onModelsChanged: () => void;
@@ -384,6 +388,26 @@ export function TrainingWorkspace({
                 onChange={(event) => setTarget(event.target.value)}
               />
             </label>
+            {characters.length > 0 && (
+              <div className="character-pills" style={{ marginBottom: 8 }}>
+                <small style={{ color: "var(--muted)" }}>快捷选择直播间人物：</small>
+                {characters.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className="character-pill"
+                    aria-pressed={target.trim() === c.performer}
+                    disabled={!!busy}
+                    onClick={() => {
+                      setTarget(c.performer);
+                      if (!name.trim()) setName(`${c.name} · 演唱检测`);
+                    }}
+                  >
+                    {characterDisplayLabel(c)}
+                  </button>
+                ))}
+              </div>
+            )}
             <label>
               项目名称（选填）
               <input

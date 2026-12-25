@@ -24,6 +24,7 @@ export function Inspector({
   remove,
   seek,
   studio,
+  defaultPerformer,
   globalSubtitle,
   onOpenGlobalSubtitle,
 }: {
@@ -32,6 +33,7 @@ export function Inspector({
   remove: () => void;
   seek: (ms: number) => void;
   studio: ReturnType<typeof useRecording>;
+  defaultPerformer?: string;
   globalSubtitle?: SubtitleDefaults;
   onOpenGlobalSubtitle?: () => void;
 }) {
@@ -106,7 +108,11 @@ export function Inspector({
             <input
               value={clip.performer}
               disabled={busy}
-              placeholder="主播名称"
+              placeholder={
+                defaultPerformer
+                  ? `默认：${defaultPerformer}`
+                  : "主播名称"
+              }
               onChange={(e) => updateClip({ performer: e.target.value })}
             />
           </label>

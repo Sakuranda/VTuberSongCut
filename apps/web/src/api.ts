@@ -189,6 +189,8 @@ export interface Recording {
   name: string;
   size_bytes: number;
   mtime: number;
+  character_id?: string;
+  character_name?: string;
   status:
     | "recording"
     | "ready"
@@ -282,6 +284,8 @@ export interface Draft extends PublishEdits {
   filename?: string;
   project_id: string;
   clip_id: string;
+  character_id?: string;
+  character_name?: string;
   status:
     | "preparing"
     | "review"
@@ -317,6 +321,30 @@ export interface PresetImagesInfo {
   has_character_image: boolean;
   character_image_v: number;
 }
+export interface CharacterProfile {
+  id: string;
+  name: string;
+  performer: string;
+  prefix: string;
+  room_url: string;
+  biliup_streamer_id?: number | null;
+  detector_model_id: string | null;
+  auto_detect: boolean;
+  use_scene_filter: boolean;
+  auto_identify: boolean;
+  include_lyrics: boolean;
+  title_template: string;
+  description: string;
+  tags: string[];
+  tid: number;
+  account: string;
+  copyright: number;
+  source: string;
+  cover_prompt: string;
+  cover_pre_prompt: string;
+  auto_cover: boolean;
+  preset_images?: PresetImageItem[];
+}
 export interface Publishing {
   ready: boolean;
   song_available?: boolean;
@@ -327,6 +355,7 @@ export interface Publishing {
   preset_images?: PresetImageItem[];
   has_character_image?: boolean;
   character_image_v?: number;
+  characters?: CharacterProfile[];
   settings: PublishDefaults;
   items: Draft[];
 }
@@ -485,6 +514,18 @@ export const api = {
     put<Connections>("/connections/proxy", { proxy }),
   biliupLogin: (username: string, password: string) =>
     put<Connections>("/connections/biliup", { username, password }),
+  characters: (signal?: AbortSignal) =>
+    request<{ items: CharacterProfile[] }>("/characters", { signal }),
+  createCharacter: (
+    body: Partial<CharacterProfile> & { name: string; prefix: string },
+  ) => post<CharacterProfile>("/characters", body),
+  updateCharacter: (id: string, body: Partial<CharacterProfile>) =>
+    put<CharacterProfile>(`/characters/${encodeURIComponent(id)}`, body),
+  deleteCharacter: (id: string) =>
+    request<{ deleted: string; items: CharacterProfile[] }>(
+      `/characters/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
   recordings: (signal?: AbortSignal) =>
     request<RecordingLibrary>("/recordings", { signal }),
   openRecording: (id: string) =>
@@ -493,33 +534,42 @@ export const api = {
     post<unknown>(`/recordings/${encodeURIComponent(id)}/process`),
   publishing: (signal?: AbortSignal) =>
     request<Publishing>("/publishing", { signal }),
-  savePublishDefaults: (defaults: PublishDefaults) =>
-    put<PublishDefaults>("/publishing/settings", defaults),
-  saveCoverPreset: (cover_pre_prompt: string) =>
-    put<{ cover_pre_prompt: string }>("/publishing/cover-preset", {
-      cover_pre_prompt,
-    }),
-  uploadPresetImage: (file: File, label = "") => {
+  savePublishDefaults: (defaults: PublishDefaults, characterId = "") =>
+    put<PublishDefaults>(
+      `/publishing/settings${characterId ? `?character_id=${encodeURIComponent(characterId)}` : ""}`,
+      defaults,
+    ),
+  saveCoverPreset: (cover_pre_prompt: string, characterId = "") =>
+    put<{ cover_pre_prompt: string; character_id?: string }>(
+      `/publishing/cover-preset${characterId ? `?character_id=${encodeURIComponent(characterId)}` : ""}`,
+      {
+        cover_pre_prompt,
+      },
+    ),
+  uploadPresetImage: (file: File, label = "", characterId = "") => {
     const body = new FormData();
     body.append("file", file);
     if (label.trim()) body.append("label", label.trim());
-    return request<PresetImagesInfo>("/publishing/preset-images", {
-      method: "POST",
-      body,
-    });
+    return request<PresetImagesInfo>(
+      `/publishing/preset-images${characterId ? `?character_id=${encodeURIComponent(characterId)}` : ""}`,
+      {
+        method: "POST",
+        body,
+      },
+    );
   },
-  updatePresetImageLabel: (id: string, label: string) =>
+  updatePresetImageLabel: (id: string, label: string, characterId = "") =>
     put<PresetImagesInfo>(
-      `/publishing/preset-images/${encodeURIComponent(id)}`,
+      `/publishing/preset-images/${encodeURIComponent(id)}${characterId ? `?character_id=${encodeURIComponent(characterId)}` : ""}`,
       { label },
     ),
-  deletePresetImage: (id: string) =>
+  deletePresetImage: (id: string, characterId = "") =>
     request<PresetImagesInfo>(
-      `/publishing/preset-images/${encodeURIComponent(id)}`,
+      `/publishing/preset-images/${encodeURIComponent(id)}${characterId ? `?character_id=${encodeURIComponent(characterId)}` : ""}`,
       { method: "DELETE" },
     ),
-  presetImage: (id: string, v = 0) =>
-    `/api/publishing/preset-images/${encodeURIComponent(id)}?v=${v}`,
+  presetImage: (id: string, v = 0, characterId = "") =>
+    `/api/publishing/preset-images/${encodeURIComponent(id)}?v=${v}${characterId ? `&character_id=${encodeURIComponent(characterId)}` : ""}`,
   uploadCharacterImage: (file: File) => {
     const body = new FormData();
     body.append("file", file);
@@ -550,8 +600,10 @@ export const api = {
     post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/identify`, {
       revision: draft.revision,
     }),
-  retryFailedSongs: () =>
-    post<Publishing & { queued: number }>("/publishing/identify-retry"),
+  retryFailedSongs: (characterId = "") =>
+    post<Publishing & { queued: number }>(
+      `/publishing/identify-retry${characterId ? `?character_id=${encodeURIComponent(characterId)}` : ""}`,
+    ),
   saveSong: (draft: Draft, song: SongEdits) =>
     put<Draft>(`/publishing/${encodeURIComponent(draft.id)}/song`, {
       revision: draft.revision,

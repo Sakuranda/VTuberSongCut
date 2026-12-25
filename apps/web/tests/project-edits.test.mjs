@@ -807,3 +807,95 @@ test("global subtitle style resolution, summary, and subtitle_stale review gatin
     globalThis.fetch = old;
   }
 });
+
+test("multi-character matching, badges, filters, and character-scoped API routes work end-to-end", async () => {
+  const {
+    characterDisplayLabel,
+    matchCharacterForSource,
+    matchesCharacterFilter,
+  } = await sourceModule("../src/recordings.ts");
+
+  const chars = [
+    { id: "ii7", name: "ii7", performer: "ii7", prefix: "ii7" },
+    { id: "94000", name: "玖肆仟", performer: "玖肆仟", prefix: "94000" },
+    { id: "ssb", name: "刷刷堡QwQ", performer: "刷刷堡QwQ", prefix: "ssb" },
+  ];
+
+  assert.equal(characterDisplayLabel(chars[0]), "ii7");
+  assert.equal(characterDisplayLabel(chars[1]), "玖肆仟 · 94000");
+  assert.equal(characterDisplayLabel(chars[2]), "刷刷堡QwQ · ssb");
+
+  assert.equal(
+    matchCharacterForSource("ii72026-12-24T20_28_07.flv", chars)?.id,
+    "ii7",
+  );
+  assert.equal(
+    matchCharacterForSource("940002026-12-26T20_00_00.flv", chars)?.id,
+    "94000",
+  );
+  assert.equal(
+    matchCharacterForSource("ssb2026-12-25T22_24_58.flv", chars)?.id,
+    "ssb",
+  );
+  assert.equal(
+    matchCharacterForSource("other2026-12-25.flv", chars),
+    undefined,
+  );
+
+  assert.equal(
+    matchesCharacterFilter("", "ssb2026-12-25T22_24_58.flv", "ssb", chars),
+    true,
+  );
+  assert.equal(
+    matchesCharacterFilter("", "ii72026-12-24T20_28_07.flv", "ssb", chars),
+    false,
+  );
+  assert.equal(
+    matchesCharacterFilter(
+      "",
+      "other2026-12-25.flv",
+      "__unassigned__",
+      chars,
+    ),
+    true,
+  );
+
+  const old = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    if (url === "/api/session") return Response.json({ token: "mock" });
+    calls.push([
+      url,
+      init?.method || "GET",
+      init?.body ? JSON.parse(init.body) : null,
+    ]);
+    return Response.json({ ok: true });
+  };
+  try {
+    await api.saveCoverPreset("刷刷堡立绘设定", "ssb");
+    await api.retryFailedSongs("ssb");
+    await api.updateCharacter("94000", {
+      detector_model_id: "m-94000",
+      auto_detect: true,
+    });
+    assert.equal(
+      api.presetImage("abcdef012345", 99, "ssb"),
+      "/api/publishing/preset-images/abcdef012345?v=99&character_id=ssb",
+    );
+    assert.deepEqual(calls, [
+      [
+        "/api/publishing/cover-preset?character_id=ssb",
+        "PUT",
+        { cover_pre_prompt: "刷刷堡立绘设定" },
+      ],
+      ["/api/publishing/identify-retry?character_id=ssb", "POST", null],
+      [
+        "/api/characters/94000",
+        "PUT",
+        { detector_model_id: "m-94000", auto_detect: true },
+      ],
+    ]);
+  } finally {
+    globalThis.fetch = old;
+  }
+});
