@@ -1,0 +1,116 @@
+import json
+import sqlite3
+
+from studio.characters import CharacterCreate, CharacterRegistry, CharacterUpdate
+from studio.store import Store
+
+
+def test_character_registry_syncs_three_biliup_rooms_and_isolates_non_ii7_defaults(tmp_path, monkeypatch):
+    rec_root = tmp_path / "biliup"
+    (rec_root / "data").mkdir(parents=True)
+    bili_db = rec_root / "data" / "data.sqlite3"
+    con = sqlite3.connect(bili_db)
+    with con:
+        con.execute(
+            "CREATE TABLE livestreamers (id INTEGER PRIMARY KEY, url TEXT, remark TEXT, filename_prefix TEXT)"
+        )
+        con.executemany(
+            "INSERT INTO livestreamers VALUES (?, ?, ?, ?)",
+            [
+                (1, "https://live.bilibili.com/3797243", "ii7", None),
+                (2, "https://live.bilibili.com/876328", "94000", None),
+                (3, "https://live.bilibili.com/27798210", "ssb", None),
+            ],
+        )
+    con.close()
+
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(rec_root))
+    monkeypatch.setenv("SONGCUT_AUTO_MODEL_ID", "model-ii7-v3")
+    monkeypatch.setenv("SONGCUT_AUTO_PATTERN", "ii7*")
+
+    store = Store(tmp_path / "studio.sqlite3")
+    with store.connect() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS publish_defaults (id INTEGER PRIMARY KEY, data TEXT)")
+        db.execute(
+            "INSERT INTO publish_defaults VALUES (1, ?)",
+            (
+                json.dumps(
+                    {
+                        "description": "喜欢请关注最可爱的Yukirii7\nii7直播间：3797243",
+                        "tags": ["虚拟主播", "翻唱", "直播切片", "ii7"],
+                        "tid": 31,
+                        "account": "2",
+                        "title_template": "【ii7】{title}{lyric}（{short_date}）",
+                        "cover_pre_prompt": "ii7 浅金长直发立绘设定",
+                        "auto_identify": True,
+                        "include_lyrics": True,
+                        "auto_cover": True,
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+
+    registry = CharacterRegistry(store, recordings_root=rec_root)
+    chars = {c.id: c for c in registry.all()}
+    assert list(chars.keys()) == ["ii7", "94000", "ssb"]
+
+    # 1. ii7 migrates legacy model, auto_detect, scene filter, description, tags, and cover_pre_prompt
+    ii7 = chars["ii7"]
+    assert ii7.name == "ii7" and ii7.performer == "ii7"
+    assert ii7.detector_model_id == "model-ii7-v3"
+    assert ii7.auto_detect is True and ii7.use_scene_filter is True
+    assert "Yukirii7" in ii7.description
+    assert ii7.title_template == "【ii7】{title}{lyric}（{short_date}）"
+    assert ii7.cover_pre_prompt == "ii7 浅金长直发立绘设定"
+    assert ii7.account == "2"
+
+    # 2. 94000 (玖肆仟) and ssb (刷刷堡QwQ) have isolated identity, clean bio/tags/pre_prompt, and shared account
+    c94 = chars["94000"]
+    assert c94.name == "玖肆仟" and c94.performer == "玖肆仟" and c94.prefix == "94000"
+    assert c94.room_url == "https://live.bilibili.com/876328"
+    assert c94.detector_model_id is None and c94.auto_detect is False and c94.use_scene_filter is False
+    assert c94.description == "" and c94.cover_pre_prompt == ""
+    assert "ii7" not in c94.tags and "玖肆仟" in c94.tags
+    assert c94.title_template == "【{performer}】{title}{lyric}（{short_date}）"
+    assert c94.account == "2"
+
+    ssb = chars["ssb"]
+    assert ssb.name == "刷刷堡QwQ" and ssb.performer == "刷刷堡QwQ" and ssb.prefix == "ssb"
+    assert ssb.room_url == "https://live.bilibili.com/27798210"
+    assert ssb.detector_model_id is None and ssb.auto_detect is False and ssb.use_scene_filter is False
+    assert ssb.description == "" and ssb.cover_pre_prompt == ""
+    assert "ii7" not in ssb.tags and "刷刷堡QwQ" in ssb.tags
+
+    # 3. Filename matching handles numeric prefixes like 940002026-... accurately
+    assert registry.match_filename("ii72026-12-24T20_28_07.flv").id == "ii7"
+    assert registry.match_filename("940002026-12-26T20_00_00.flv").id == "94000"
+    assert registry.match_filename("ssb2026-12-25T22_24_58.flv").id == "ssb"
+    assert registry.match_filename("other2026-12-25.flv") is None
+
+
+def test_character_crud_preserves_user_edits_across_resync(tmp_path):
+    store = Store(tmp_path / "studio.sqlite3")
+    registry = CharacterRegistry(store, recordings_root=tmp_path / "empty")
+    created = registry.create(
+        CharacterCreate(
+            id="ssb",
+            name="刷刷堡",
+            performer="刷刷堡",
+            prefix="ssb",
+            room_url="https://live.bilibili.com/27798210",
+            description="关注刷刷堡喵",
+        )
+    )
+    assert created.id == "ssb" and created.performer == "刷刷堡"
+
+    updated = registry.update("ssb", CharacterUpdate(auto_detect=True, detector_model_id="ssb-v1"))
+    assert updated.auto_detect is True and updated.detector_model_id == "ssb-v1"
+
+    # Re-syncing from biliup must not overwrite user-edited name, description, or bound model
+    registry.sync_from_biliup([{"id": 3, "url": "https://live.bilibili.com/27798210", "remark": "ssb", "filename_prefix": None}])
+    after = registry.get("ssb")
+    assert after.name == "刷刷堡"
+    assert after.description == "关注刷刷堡喵"
+    assert after.detector_model_id == "ssb-v1"
+    assert after.biliup_streamer_id == 3

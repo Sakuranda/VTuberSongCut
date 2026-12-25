@@ -16,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from .characters import CharacterRegistry
 from .config import Settings
 from .server_config import ServerConfig
 from .domain import Record, Project, Clip, Job, ExportSelection, SubtitleDefaults, SubtitlePosition
@@ -107,6 +108,7 @@ def create_app(settings: Settings | None = None):
         library.register_file(path, f"{metadata['target_name']} · 训练模型", "trained", metadata).model_dump())
     compute_lock = Lock()
     token = secrets.token_urlsafe(32)
+    characters = CharacterRegistry(store)
     publishing = None
     if os.getenv("SONGCUT_RECORDINGS"):
         from .publishing import Publishing
@@ -133,6 +135,8 @@ def create_app(settings: Settings | None = None):
     app.state.training = training
     app.state.recordings = recordings
     app.state.publishing = publishing
+    app.state.characters = characters
+    app.include_router(characters.router)
     app.include_router(recordings.router)
     if publishing:
         app.include_router(publishing.connections.router)
