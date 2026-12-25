@@ -26,10 +26,13 @@ logger = logging.getLogger(__name__)
 
 
 class Recordings:
-    def __init__(self, config, store, library, media, studio, training, compute_lock, on_export, filter_clips=None):
+    def __init__(self, config, store, library, media, studio, training, compute_lock, on_export, filter_clips=None,
+                 biliup_guard=None):
         self.config, self.store, self.library, self.media = config, store, library, media
         self.studio, self.training, self.compute_lock = studio, training, compute_lock
         self.on_export, self.filter_clips = on_export, filter_clips
+        self.biliup_guard = biliup_guard
+        self._guard_state_file = self.config.data / "biliup-retention-guard.json"
         self.root = Path(folder).expanduser().resolve() if (folder := os.getenv("SONGCUT_RECORDINGS")) else None
         self.model_id = os.getenv("SONGCUT_AUTO_MODEL_ID", "").strip()
         self.pattern = os.getenv("SONGCUT_AUTO_PATTERN", "ii7*")
@@ -106,6 +109,13 @@ class Recordings:
                     continue  # recorder may rename a completed file during the scan
 
     def scan(self):
+        if self.biliup_guard:
+            try:
+                bili = self.biliup_guard()
+                if bili is not None:
+                    bili.guard_retention(self._guard_state_file)
+            except Exception:
+                logger.debug("biliup retention guard skipped", exc_info=True)
         files = list(self._files())  # never hold a database lock during a network filesystem walk
         root, now, visible = str(self.root), time.time(), set()
         with self.store.connect() as db:

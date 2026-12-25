@@ -183,3 +183,87 @@ def test_unknown_queue_result_keeps_files_and_never_retries(site, response):
     assert "secret" not in str(exc.value)
     assert site.requests.count(("POST", "/v1/uploads")) == 1
     assert sorted(p.suffix for p in site.root.iterdir()) == [".mp4", ".png"]
+
+
+def test_guard_retention_protects_working_streamer_and_reloads_when_idle(site, tmp_path):
+    import sqlite3
+
+    data_dir = site.root / "data"
+    data_dir.mkdir()
+    db_file = data_dir / "data.sqlite3"
+    con = sqlite3.connect(db_file)
+    with con:
+        con.execute("""CREATE TABLE livestreamers (
+            id INTEGER PRIMARY KEY, url TEXT, remark TEXT, filename_prefix TEXT, postprocessor TEXT
+        )""")
+        con.execute("""CREATE TABLE stream_sessions (
+            id INTEGER PRIMARY KEY, name TEXT, started_at INTEGER, ended_at INTEGER, retain_until INTEGER
+        )""")
+        con.execute("""CREATE TABLE segments (
+            id INTEGER PRIMARY KEY, session_id INTEGER, path TEXT, state TEXT, delete_after INTEGER
+        )""")
+        con.execute("INSERT INTO livestreamers VALUES (1, 'https://live.bilibili.com/3797243', 'ii7', NULL, '[]')")
+        con.execute("INSERT INTO livestreamers VALUES (3, 'https://live.bilibili.com/27798210', 'ssb', NULL, NULL)")
+        con.execute("INSERT INTO stream_sessions VALUES (40, 'ssb', 1798208698334, NULL, NULL)")
+        con.execute("INSERT INTO segments VALUES (199, 40, 'ssb2026-12-25T22_24_58.flv', 'finished', NULL)")
+    con.close()
+
+    live_flv = site.root / "ssb2026-12-25T22_24_58.flv"
+    live_flv.write_bytes(b"ssb-live-segment-data")
+
+    streamer_state = {"status": "Working", "upload_status": "Pending", "postprocessor": None}
+    put_payloads = []
+
+    def handle_streamers(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=[
+                {"id": 1, "url": "https://live.bilibili.com/3797243", "remark": "ii7", "postprocessor": [],
+                 "status": "Idle", "upload_status": "Idle"},
+                {"id": 3, "url": "https://live.bilibili.com/27798210", "remark": "ssb",
+                 "postprocessor": streamer_state["postprocessor"],
+                 "status": streamer_state["status"], "upload_status": streamer_state["upload_status"]},
+            ])
+        assert request.method == "PUT"
+        body = json.loads(request.content)
+        put_payloads.append(body)
+        streamer_state["postprocessor"] = body["postprocessor"]
+        return httpx.Response(200, json=body)
+
+    site.overrides["/v1/streamers"] = handle_streamers
+    state_file = tmp_path / "biliup-retention-guard.json"
+
+    # 1. While ssb is actively recording (Working), never drop the live worker via PUT,
+    #    but immediately fix DB postprocessor, pin session retain_until, and create a hardlink.
+    first = site.api.guard_retention(state_file)
+    assert first["pending_worker_reload"] == [3]
+    assert first["fixed_db"] == [3]
+    assert first["reloaded"] == []
+    assert put_payloads == []
+    assert (site.root / ".songcut-protect" / live_flv.name).is_file()
+
+    con = sqlite3.connect(db_file)
+    pp = con.execute("SELECT postprocessor FROM livestreamers WHERE id=3").fetchone()[0]
+    retain_until = con.execute("SELECT retain_until FROM stream_sessions WHERE id=40").fetchone()[0]
+    assert pp == "[]"
+    assert retain_until == 4102444800000
+    # Simulate old in-memory worker finishing stream and marking segment pending_delete (or unlinking)
+    with con:
+        con.execute("UPDATE segments SET state='pending_delete', delete_after=1798212000000 WHERE id=199")
+    con.close()
+    live_flv.unlink()  # Even if an old worker unlinked the main path, hardlink restores it!
+
+    # 2. Once ssb returns to Idle, worker 3 is reloaded via PUT /v1/streamers, file is restored,
+    #    pending_delete is cleared back to finished, and temporary hardlink dir is cleaned up.
+    streamer_state.update(status="Idle", upload_status="Idle", postprocessor=[])
+    second = site.api.guard_retention(state_file)
+    assert second["pending_worker_reload"] == []
+    assert second["reloaded"] == [3]
+    assert len(put_payloads) == 1 and put_payloads[0]["id"] == 3 and put_payloads[0]["postprocessor"] == []
+    assert live_flv.is_file() and live_flv.read_bytes() == b"ssb-live-segment-data"
+    assert not (site.root / ".songcut-protect").exists()
+
+    con = sqlite3.connect(db_file)
+    seg_state, del_after = con.execute("SELECT state, delete_after FROM segments WHERE id=199").fetchone()
+    con.close()
+    assert seg_state == "finished" and del_after is None
+

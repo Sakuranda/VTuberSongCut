@@ -2,14 +2,40 @@
 from __future__ import annotations
 
 from contextlib import suppress
+import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import sqlite3
 from threading import Lock
 import time
 from uuid import uuid4
 
 import httpx
+
+logger = logging.getLogger(__name__)
+RETAIN_FOREVER_MS = 4102444800000  # 2100-01-01T00:00:00Z
+STREAMER_DTO_KEYS = (
+    "id", "url", "remark", "filename_prefix", "time_range", "upload_streamers_id",
+    "format", "override", "preprocessor", "segment_processor", "downloaded_processor",
+    "postprocessor", "opt_args", "excluded_keywords",
+)
+VIDEO_SUFFIXES = {".flv", ".mp4", ".mkv", ".mov", ".webm", ".ts", ".m4v", ".avi"}
+
+
+def _is_rm_step(step) -> bool:
+    return step == "rm" or (isinstance(step, dict) and set(step.keys()) == {"rm"})
+
+
+def _strip_rm_postprocessor(postprocessor) -> tuple[bool, list]:
+    """biliup treats postprocessor=None (NULL) as default [HookStep::Rm] (delete after stream)."""
+    if postprocessor is None:
+        return True, []
+    if not isinstance(postprocessor, list):
+        return False, []
+    cleaned = [step for step in postprocessor if not _is_rm_step(step)]
+    return len(cleaned) != len(postprocessor), cleaned
 
 
 class BiliupSubmissionUnknown(RuntimeError):
@@ -30,6 +56,7 @@ class Biliup:
             self._cookie_file = ""
         self.connected = False
         self._lock = Lock()
+        self._last_api_guard = 0.0
         self._client = httpx.Client(transport=transport, trust_env=False, timeout=15)
 
     def close(self):
@@ -58,7 +85,7 @@ class Biliup:
         except ValueError:
             raise RuntimeError("无法解析 biliup 回执，请检查网页地址和版本") from None
 
-    def _accounts(self):
+    def _authenticate(self) -> dict:
         if not self.url:
             raise RuntimeError("尚未配置 biliup 网页地址")
         try:
@@ -88,6 +115,10 @@ class Biliup:
                 me = self._request("GET", "/v1/me")
             profile = self._json(me)
             self.connected = True
+            return profile if isinstance(profile, dict) else {}
+
+    def _accounts(self):
+        profile = self._authenticate()
         needed = {"template.edit", "account.manage", "upload.submit", "file.view"}
         permissions = profile.get("permissions") if isinstance(profile, dict) else None
         if not isinstance(permissions, list) or not all(p in permissions for p in needed):
@@ -102,6 +133,135 @@ class Biliup:
         if not accounts:
             raise RuntimeError("请先在 biliup 中登录并添加 B 站投稿账号")
         return accounts
+
+    def guard_retention(self, state_file: Path) -> dict:
+        """Prevent biliup from auto-deleting recordings when new live rooms default to postprocessor=None ([Rm]).
+
+        Never drops an active recording worker: while a room is Working, its active session is
+        pinned via retain_until + temporary local hardlinks, and PUT /v1/streamers is deferred
+        until the room returns to Idle.
+        """
+        pending: set[int] = set()
+        if state_file.is_file():
+            with suppress(OSError, ValueError, TypeError):
+                raw = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("pending_worker_reload"), list):
+                    pending = {int(x) for x in raw["pending_worker_reload"] if type(x) is int and x > 0}
+
+        prefixes: dict[int, str] = {}
+        fixed_db: list[int] = []
+        reloaded: list[int] = []
+
+        if self.root and self.root.is_dir():
+            db_file = self.root / "data" / "data.sqlite3"
+            if db_file.is_file() and os.access(db_file, os.W_OK):
+                with suppress(sqlite3.Error, OSError):
+                    con = sqlite3.connect(db_file, timeout=5)
+                    con.row_factory = sqlite3.Row
+                    try:
+                        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        if "livestreamers" in tables:
+                            updates = []
+                            for row in con.execute("SELECT id, remark, filename_prefix, postprocessor FROM livestreamers"):
+                                sid = row["id"]
+                                prefix = (row["filename_prefix"] or row["remark"] or "").strip()
+                                if prefix:
+                                    prefixes[sid] = prefix
+                                raw_pp = row["postprocessor"]
+                                parsed_pp = None
+                                if raw_pp is not None:
+                                    with suppress(ValueError, TypeError):
+                                        parsed_pp = json.loads(raw_pp) if isinstance(raw_pp, str) else raw_pp
+                                needs_fix, cleaned = _strip_rm_postprocessor(parsed_pp)
+                                if needs_fix:
+                                    pending.add(sid)
+                                    updates.append((json.dumps(cleaned), sid))
+                            with con:
+                                for pp_json, sid in updates:
+                                    con.execute("UPDATE livestreamers SET postprocessor=? WHERE id=?", (pp_json, sid))
+                                    fixed_db.append(sid)
+                                if "stream_sessions" in tables:
+                                    con.execute(
+                                        "UPDATE stream_sessions SET retain_until=? "
+                                        "WHERE ended_at IS NULL AND (retain_until IS NULL OR retain_until < ?)",
+                                        (RETAIN_FOREVER_MS, RETAIN_FOREVER_MS),
+                                    )
+                                if "segments" in tables:
+                                    con.execute(
+                                        "UPDATE segments SET state='finished', delete_after=NULL "
+                                        "WHERE state='pending_delete'"
+                                    )
+                    finally:
+                        con.close()
+
+        now = time.monotonic()
+        should_poll_api = bool(pending) or not state_file.is_file() or (now - self._last_api_guard >= 60.0)
+        if should_poll_api and self.url and (self._username or self._cookie_file):
+            self._last_api_guard = now
+            with suppress(RuntimeError):
+                self._authenticate()
+                rows = self._json(self._request("GET", "/v1/streamers"))
+                if isinstance(rows, list):
+                    for item in rows:
+                        if not isinstance(item, dict) or type(item.get("id")) is not int:
+                            continue
+                        sid = item["id"]
+                        prefix = (item.get("filename_prefix") or item.get("remark") or "").strip()
+                        if prefix:
+                            prefixes[sid] = prefix
+                        needs_fix, cleaned = _strip_rm_postprocessor(item.get("postprocessor"))
+                        if needs_fix:
+                            pending.add(sid)
+                        if sid in pending:
+                            is_idle = item.get("status") == "Idle" and item.get("upload_status") in (None, "Idle")
+                            if is_idle:
+                                payload = {k: item.get(k) for k in STREAMER_DTO_KEYS}
+                                payload["postprocessor"] = cleaned
+                                resp = self._request("PUT", "/v1/streamers", json=payload)
+                                if resp.is_success:
+                                    pending.discard(sid)
+                                    reloaded.append(sid)
+                                    logger.info("Reloaded idle biliup streamer worker id=%s with non-deleting postprocessor", sid)
+
+        if self.root and self.root.is_dir() and os.access(self.root, os.W_OK):
+            prot_dir = self.root / ".songcut-protect"
+            if pending:
+                active_prefixes = tuple(p for sid, p in prefixes.items() if sid in pending and p)
+                if active_prefixes:
+                    with suppress(OSError):
+                        prot_dir.mkdir(exist_ok=True)
+                        for entry in self.root.iterdir():
+                            if (not entry.name.startswith((".", "songcut-publish-"))
+                                    and entry.suffix.lower() in VIDEO_SUFFIXES
+                                    and entry.name.startswith(active_prefixes)
+                                    and not entry.is_symlink() and entry.is_file()):
+                                dst = prot_dir / entry.name
+                                if not dst.exists():
+                                    with suppress(OSError):
+                                        os.link(entry, dst)
+            elif prot_dir.is_dir():
+                with suppress(OSError):
+                    for protected in list(prot_dir.iterdir()):
+                        if not protected.is_file() or protected.is_symlink():
+                            continue
+                        original = self.root / protected.name
+                        if not original.exists():
+                            with suppress(OSError):
+                                os.link(protected, original)
+                                logger.warning("Restored protected recording %s after unexpected unlink", protected.name)
+                        if original.is_file() and original.samefile(protected):
+                            with suppress(OSError):
+                                protected.unlink()
+                    with suppress(OSError):
+                        prot_dir.rmdir()
+
+        with suppress(OSError):
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = state_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"pending_worker_reload": sorted(pending)}), encoding="utf-8")
+            tmp.replace(state_file)
+
+        return {"pending_worker_reload": sorted(pending), "fixed_db": fixed_db, "reloaded": reloaded}
 
     def status(self) -> dict:
         self.connected = False

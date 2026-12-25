@@ -112,7 +112,8 @@ def create_app(settings: Settings | None = None):
         from .publishing import Publishing
         publishing = Publishing(config, store, media, runner)
     recordings = Recordings(config, store, library, media, studio, training, compute_lock,
-                            publishing.on_export if publishing else None, filter_clips)
+                            publishing.on_export if publishing else None, filter_clips,
+                            biliup_guard=(lambda: publishing.connections.bili) if publishing else None)
 
     @asynccontextmanager
     async def lifespan(app):
