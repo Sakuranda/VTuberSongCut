@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import RLock
+import time
 
 from fastapi import APIRouter, HTTPException
 from pydantic import Field, model_validator
@@ -129,6 +131,9 @@ class CharacterUpdate(Record):
 class CharacterRegistry:
     def __init__(self, store, *, recordings_root: Path | None = None):
         self.store = store
+        self._lock = RLock()
+        self._cache: list[CharacterProfile] | None = None
+        self._last_sync_at = 0.0
         if recordings_root is not None:
             self.recordings_root = recordings_root
         elif folder := os.getenv("SONGCUT_RECORDINGS"):
@@ -256,7 +261,11 @@ class CharacterRegistry:
             auto_cover=shared_auto_cover,
         )
 
-    def sync_from_biliup(self, streamers: list[dict] | None = None) -> list[CharacterProfile]:
+    def sync_from_biliup(self, streamers: list[dict] | None = None, *, force: bool = False) -> list[CharacterProfile]:
+        now = time.monotonic()
+        if streamers is None and not force and self._cache is not None and (now - self._last_sync_at) < 30.0:
+            return self.all()
+        self._last_sync_at = now
         rows: list[dict] = []
         if streamers is not None:
             rows = [r for r in streamers if isinstance(r, dict)]
@@ -341,63 +350,75 @@ class CharacterRegistry:
             next_order += 1
 
         if to_save:
-            with self.store.connect() as db:
-                for order, profile in to_save:
-                    db.execute(
-                        "INSERT INTO characters (id, sort_order, data) VALUES (?, ?, ?) "
-                        "ON CONFLICT(id) DO UPDATE SET data=excluded.data",
-                        (profile.id, order, profile.model_dump_json()),
-                    )
+            with self._lock:
+                with self.store.connect() as db:
+                    for order, profile in to_save:
+                        db.execute(
+                            "INSERT INTO characters (id, sort_order, data) VALUES (?, ?, ?) "
+                            "ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                            (profile.id, order, profile.model_dump_json()),
+                        )
+                self._cache = None
         return self.all()
 
     def all(self) -> list[CharacterProfile]:
-        with self.store.connect() as db:
-            rows = db.execute("SELECT data FROM characters ORDER BY sort_order ASC, rowid ASC").fetchall()
-        items: list[CharacterProfile] = []
-        for (raw,) in rows:
-            with suppress(ValueError, TypeError):
-                items.append(CharacterProfile.model_validate_json(raw))
-        return items
+        with self._lock:
+            if self._cache is not None:
+                return [c.model_copy(deep=True) for c in self._cache]
+            with self.store.connect() as db:
+                rows = db.execute("SELECT data FROM characters ORDER BY sort_order ASC, rowid ASC").fetchall()
+            items: list[CharacterProfile] = []
+            for (raw,) in rows:
+                with suppress(ValueError, TypeError):
+                    items.append(CharacterProfile.model_validate_json(raw))
+            self._cache = items
+            return [c.model_copy(deep=True) for c in items]
+
+    def _sorted_by_prefix(self) -> list[CharacterProfile]:
+        with self._lock:
+            if self._cache is None:
+                self.all()
+            return sorted(self._cache or [], key=lambda c: len(c.prefix), reverse=True)
 
     def get(self, char_id: str) -> CharacterProfile | None:
         if not char_id:
             return None
         key = char_id.strip().lower()
-        with self.store.connect() as db:
-            row = db.execute("SELECT data FROM characters WHERE id=?", (key,)).fetchone()
-        if not row:
-            return None
-        return CharacterProfile.model_validate_json(row[0])
+        for item in self.all():
+            if item.id == key:
+                return item
+        return None
 
     def match_filename(self, source_name: str) -> CharacterProfile | None:
         if not source_name:
             return None
         base = Path(source_name).name
         lower = base.lower()
-        candidates = sorted(self.all(), key=lambda c: len(c.prefix), reverse=True)
-        for profile in candidates:
+        for profile in self._sorted_by_prefix():
             pref = profile.prefix.lower()
             if not pref or not lower.startswith(pref):
                 continue
             rest = base[len(pref):]
             if not rest or rest[0].isdigit() or rest[0] in ("_", "-", ".", " ", "T", "t"):
-                return profile
+                return profile.model_copy(deep=True)
         return None
 
     def save(self, profile: CharacterProfile) -> CharacterProfile:
         clean = CharacterProfile.model_validate(profile.model_dump())
-        with self.store.connect() as db:
-            existing_order = db.execute("SELECT sort_order FROM characters WHERE id=?", (clean.id,)).fetchone()
-            if existing_order is not None:
-                order = int(existing_order[0])
-            else:
-                max_row = db.execute("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM characters").fetchone()
-                order = int(max_row[0]) if max_row else 0
-            db.execute(
-                "INSERT INTO characters (id, sort_order, data) VALUES (?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET sort_order=excluded.sort_order, data=excluded.data",
-                (clean.id, order, clean.model_dump_json()),
-            )
+        with self._lock:
+            with self.store.connect() as db:
+                existing_order = db.execute("SELECT sort_order FROM characters WHERE id=?", (clean.id,)).fetchone()
+                if existing_order is not None:
+                    order = int(existing_order[0])
+                else:
+                    max_row = db.execute("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM characters").fetchone()
+                    order = int(max_row[0]) if max_row else 0
+                db.execute(
+                    "INSERT INTO characters (id, sort_order, data) VALUES (?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET sort_order=excluded.sort_order, data=excluded.data",
+                    (clean.id, order, clean.model_dump_json()),
+                )
+            self._cache = None
         return clean
 
     def create(self, body: CharacterCreate) -> CharacterProfile:
@@ -423,13 +444,15 @@ class CharacterRegistry:
 
     def delete(self, char_id: str) -> None:
         key = char_id.strip().lower()
-        with self.store.connect() as db:
-            changed = db.execute("DELETE FROM characters WHERE id=?", (key,)).rowcount
+        with self._lock:
+            with self.store.connect() as db:
+                changed = db.execute("DELETE FROM characters WHERE id=?", (key,)).rowcount
+            self._cache = None
         if not changed:
             raise KeyError(char_id)
 
     def list_route(self):
-        self.sync_from_biliup()
+        self.sync_from_biliup(force=True)
         return {"items": [c.model_dump() for c in self.all()]}
 
     def create_route(self, body: CharacterCreate):
