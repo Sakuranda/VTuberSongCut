@@ -21,6 +21,7 @@ from .song_titles import (DEFAULT_TITLE, PLACEHOLDERS, TITLE_FORMAT, Song, SongE
                           filename, link_video, render_title)
 from .adapters.lyrics import effective_subtitle_style
 from .biliup import BiliupSubmissionUnknown
+from .characters import CharacterUpdate
 from .connections import Connections
 from .domain import Clip, Project, Record, SubtitleDefaults, uid
 from .store import ConflictError
@@ -336,17 +337,83 @@ class Publishing:
         except RuntimeError:
             return False
 
-    def settings(self):
+    def _character_for_draft(self, d: dict, project: Project | None = None):
+        if self.characters is None:
+            return None
+        saved_id = str(d.get("character_id") or "").strip().lower()
+        if saved_id:
+            found = self.characters.get(saved_id)
+            if found is not None:
+                return found
+        proj = project
+        if proj is None and d.get("project_id"):
+            with suppress(KeyError):
+                proj = self.store.get(d["project_id"])
+        return self._character_for_project(proj)
+
+    def settings(self, character_id: str = ""):
         with self.store.connect() as db:
             row = db.execute("SELECT data FROM publish_defaults WHERE id=1").fetchone()
         result = Defaults.model_validate_json(row[0]) if row else Defaults()
         result.subtitle_defaults = self.store.subtitle_defaults()
+        if character_id and self.characters is not None:
+            char = self.characters.get(character_id)
+            if char is not None:
+                result.title_template = char.title_template
+                result.description = char.description
+                result.tags = list(char.tags)
+                result.tid = char.tid
+                result.account = char.account or result.account
+                result.copyright = char.copyright
+                result.source = char.source
+                result.cover_prompt = char.cover_prompt
+                result.cover_pre_prompt = char.cover_pre_prompt
+                result.auto_cover = char.auto_cover
+                result.auto_identify = char.auto_identify
+                result.include_lyrics = char.include_lyrics
         return result
 
-    def save_settings(self, body: Defaults):
+    def save_settings(self, body: Defaults, character_id: str = ""):
         if not body.title_template.strip() or re.search(r"[{}]", PLACEHOLDERS.sub("", body.title_template)):
             raise ValueError("请使用标题模板下方列出的变量")
         provided = set(body.model_fields_set)
+        if character_id and self.characters is not None:
+            char = self.characters.get(character_id)
+            if char is None:
+                raise HTTPException(404, "未找到该人物档案")
+            global_existing = self.settings()
+            if "subtitle_defaults" in provided:
+                body.subtitle_defaults = self.store.save_subtitle_defaults(body.subtitle_defaults)
+            else:
+                body.subtitle_defaults = self.store.subtitle_defaults()
+            if "cover_provider" in provided:
+                global_existing.cover_provider = body.cover_provider
+                with self.store.connect() as db:
+                    db.execute("INSERT OR REPLACE INTO publish_defaults VALUES (1,?)", (global_existing.model_dump_json(),))
+            else:
+                body.cover_provider = global_existing.cover_provider
+            next_pre_prompt = body.cover_pre_prompt if "cover_pre_prompt" in provided else char.cover_pre_prompt
+            self.characters.update(
+                char.id,
+                CharacterUpdate(
+                    title_template=body.title_template,
+                    description=body.description,
+                    tags=body.tags,
+                    tid=body.tid,
+                    account=body.account,
+                    copyright=body.copyright,
+                    source=body.source,
+                    cover_prompt=body.cover_prompt,
+                    cover_pre_prompt=next_pre_prompt,
+                    auto_cover=body.auto_cover,
+                    auto_identify=body.auto_identify if "auto_identify" in provided else char.auto_identify,
+                    include_lyrics=body.include_lyrics if "include_lyrics" in provided else char.include_lyrics,
+                ),
+            )
+            body.cover_pre_prompt = next_pre_prompt
+            return body.model_dump(
+                exclude={"auto_identify", "include_lyrics", "cover_provider", "subtitle_defaults", "cover_pre_prompt"} - provided
+            )
         existing = self.settings()
         if "cover_pre_prompt" not in provided:
             body.cover_pre_prompt = existing.cover_pre_prompt
@@ -360,15 +427,52 @@ class Publishing:
             exclude={"auto_identify", "include_lyrics", "cover_provider", "subtitle_defaults", "cover_pre_prompt"} - provided
         )
 
-    def save_cover_preset(self, body: CoverPresetUpdate):
+    def save_cover_preset(self, body: CoverPresetUpdate, character_id: str = ""):
+        cleaned = body.cover_pre_prompt.strip()
+        if character_id and self.characters is not None:
+            char = self.characters.get(character_id)
+            if char is None:
+                raise HTTPException(404, "未找到该人物档案")
+            updated = self.characters.update(char.id, CharacterUpdate(cover_pre_prompt=cleaned))
+            return {"cover_pre_prompt": updated.cover_pre_prompt, "character_id": updated.id}
         current = self.settings()
-        current.cover_pre_prompt = body.cover_pre_prompt.strip()
+        current.cover_pre_prompt = cleaned
         with self.store.connect() as db:
             db.execute("INSERT OR REPLACE INTO publish_defaults VALUES (1,?)", (current.model_dump_json(),))
         return {"cover_pre_prompt": current.cover_pre_prompt}
 
-    def _load_preset_manifest(self) -> list[dict[str, object]]:
-        manifest = self.preset_images_dir / "manifest.json"
+    def _resolve_preset_dir(self, character_id: str = "") -> tuple[Path, bool]:
+        """Return (preset_dir, allow_legacy_fallback) for global or per-character preset galleries."""
+        if not character_id:
+            return self.preset_images_dir, True
+        if self.characters is None:
+            raise HTTPException(404, "未找到该人物档案")
+        char = self.characters.get(character_id)
+        if char is None:
+            raise HTTPException(404, "未找到该人物档案")
+        is_primary = self.characters._is_primary_legacy_room(char.prefix, char.name, char.room_url)
+        char_dir = self.preset_images_dir / char.id
+        # One-time seamless migration of pre-existing global preset images to the primary legacy character (ii7)
+        if is_primary and not (char_dir / "manifest.json").is_file() and (self.preset_images_dir / "manifest.json").is_file():
+            with suppress(OSError, ValueError):
+                raw = json.loads((self.preset_images_dir / "manifest.json").read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    char_dir.mkdir(parents=True, exist_ok=True)
+                    copied = []
+                    for row in raw[:6]:
+                        if isinstance(row, dict) and isinstance(row.get("id"), str) and re.fullmatch(r"[0-9a-f]{12,32}", row["id"]):
+                            src = self.preset_images_dir / f"{row['id']}.jpg"
+                            if src.is_file():
+                                dst = char_dir / f"{row['id']}.jpg"
+                                if not dst.is_file():
+                                    dst.write_bytes(src.read_bytes())
+                                copied.append({"id": row["id"], "label": str(row.get("label") or "").strip()[:80]})
+                    (char_dir / "manifest.json").write_text(json.dumps(copied, ensure_ascii=False), encoding="utf-8")
+        return char_dir, is_primary
+
+    def _load_preset_manifest(self, character_id: str = "") -> list[dict[str, object]]:
+        preset_dir, allow_legacy = self._resolve_preset_dir(character_id)
+        manifest = preset_dir / "manifest.json"
         items: list[dict[str, object]] = []
         if manifest.is_file():
             try:
@@ -376,7 +480,7 @@ class Publishing:
                 if isinstance(raw, list):
                     for row in raw:
                         if isinstance(row, dict) and isinstance(row.get("id"), str) and re.fullmatch(r"[0-9a-f]{12,32}", row["id"]):
-                            img_path = self.preset_images_dir / f"{row['id']}.jpg"
+                            img_path = preset_dir / f"{row['id']}.jpg"
                             if img_path.is_file():
                                 items.append({
                                     "id": row["id"],
@@ -385,10 +489,10 @@ class Publishing:
                                 })
             except (OSError, ValueError):
                 items = []
-        elif self.character_image_path.is_file():
-            self.preset_images_dir.mkdir(parents=True, exist_ok=True)
+        elif allow_legacy and self.character_image_path.is_file():
+            preset_dir.mkdir(parents=True, exist_ok=True)
             migrated_id = uid()[:16]
-            dest = self.preset_images_dir / f"{migrated_id}.jpg"
+            dest = preset_dir / f"{migrated_id}.jpg"
             dest.write_bytes(self.character_image_path.read_bytes())
             items = [{
                 "id": migrated_id,
@@ -398,21 +502,23 @@ class Publishing:
             manifest.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
         return items[:6]
 
-    def _save_preset_manifest(self, items: list[dict[str, object]]) -> None:
-        self.preset_images_dir.mkdir(parents=True, exist_ok=True)
-        manifest = self.preset_images_dir / "manifest.json"
+    def _save_preset_manifest(self, items: list[dict[str, object]], character_id: str = "") -> None:
+        preset_dir, _ = self._resolve_preset_dir(character_id)
+        preset_dir.mkdir(parents=True, exist_ok=True)
+        manifest = preset_dir / "manifest.json"
         clean = [{"id": str(i["id"]), "label": str(i.get("label") or "").strip()[:80]} for i in items[:6]]
         manifest.write_text(json.dumps(clean, ensure_ascii=False), encoding="utf-8")
 
-    def _character_image_info(self) -> dict[str, object]:
-        items = self._load_preset_manifest()
+    def _character_image_info(self, character_id: str = "") -> dict[str, object]:
+        _, allow_legacy = self._resolve_preset_dir(character_id)
+        items = self._load_preset_manifest(character_id)
         if items:
             return {
                 "preset_images": items,
                 "has_character_image": True,
                 "character_image_v": int(items[0]["v"]),
             }
-        if self.character_image_path.is_file():
+        if allow_legacy and self.character_image_path.is_file():
             return {
                 "preset_images": [],
                 "has_character_image": True,
@@ -420,32 +526,34 @@ class Publishing:
             }
         return {"preset_images": [], "has_character_image": False, "character_image_v": 0}
 
-    def _validate_preset_id(self, img_id: str) -> Path:
+    def _validate_preset_id(self, img_id: str, character_id: str = "") -> Path:
         if not re.fullmatch(r"[0-9a-f]{12,32}", img_id):
             raise HTTPException(404, "未找到该预设参考图")
-        path = self.preset_images_dir / f"{img_id}.jpg"
+        preset_dir, _ = self._resolve_preset_dir(character_id)
+        path = preset_dir / f"{img_id}.jpg"
         if not path.is_file():
             raise HTTPException(404, "未找到该预设参考图")
         return path
 
-    def get_preset_image(self, img_id: str):
-        return FileResponse(self._validate_preset_id(img_id), media_type="image/jpeg")
+    def get_preset_image(self, img_id: str, character_id: str = ""):
+        return FileResponse(self._validate_preset_id(img_id, character_id), media_type="image/jpeg")
 
-    def upload_preset_image(self, file: UploadFile = File(...), label: str = Form("")):
+    def upload_preset_image(self, file: UploadFile = File(...), label: str = Form(""), character_id: str = ""):
         suffix = Path(file.filename or "").suffix.lower()
         if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
             raise HTTPException(415, "请上传 PNG、JPG 或 WebP 格式的预设参考图")
         max_upload = 15 * 1024 * 1024
         with self._preset_lock:
-            current = self._load_preset_manifest()
+            preset_dir, _ = self._resolve_preset_dir(character_id)
+            current = self._load_preset_manifest(character_id)
             if len(current) >= 6:
                 file.file.close()
-                raise ValueError("最多可添加 6 张全局预设参考图，请先删除旧图后再添加")
-            self.preset_images_dir.mkdir(parents=True, exist_ok=True)
+                raise ValueError("最多可添加 6 张预设参考图，请先删除旧图后再添加")
+            preset_dir.mkdir(parents=True, exist_ok=True)
             img_id = uid()[:16]
-            dest = self.preset_images_dir / f"{img_id}.jpg"
+            dest = preset_dir / f"{img_id}.jpg"
             try:
-                with TemporaryDirectory(dir=self.preset_images_dir) as tmp:
+                with TemporaryDirectory(dir=preset_dir) as tmp:
                     raw_path = Path(tmp) / ("upload" + suffix)
                     total = 0
                     with raw_path.open("wb") as out:
@@ -459,32 +567,33 @@ class Publishing:
                 file.file.close()
             default_label = label.strip()[:80] or ("主人物立绘" if not current else f"参考图 {len(current) + 1}")
             current.append({"id": img_id, "label": default_label})
-            self._save_preset_manifest(current)
-            return self._character_image_info()
+            self._save_preset_manifest(current, character_id)
+            return self._character_image_info(character_id)
 
-    def update_preset_image(self, img_id: str, body: PresetImageLabel):
+    def update_preset_image(self, img_id: str, body: PresetImageLabel, character_id: str = ""):
         with self._preset_lock:
-            self._validate_preset_id(img_id)
-            current = self._load_preset_manifest()
+            self._validate_preset_id(img_id, character_id)
+            current = self._load_preset_manifest(character_id)
             for item in current:
                 if item["id"] == img_id:
                     item["label"] = body.label.strip()[:80]
                     break
             else:
                 raise HTTPException(404, "未找到该预设参考图")
-            self._save_preset_manifest(current)
-            return self._character_image_info()
+            self._save_preset_manifest(current, character_id)
+            return self._character_image_info(character_id)
 
-    def delete_preset_image(self, img_id: str):
+    def delete_preset_image(self, img_id: str, character_id: str = ""):
         with self._preset_lock:
-            path = self.preset_images_dir / f"{img_id}.jpg"
+            preset_dir, allow_legacy = self._resolve_preset_dir(character_id)
+            path = preset_dir / f"{img_id}.jpg"
             if re.fullmatch(r"[0-9a-f]{12,32}", img_id):
                 path.unlink(missing_ok=True)
-            current = [i for i in self._load_preset_manifest() if i["id"] != img_id]
-            self._save_preset_manifest(current)
-            if not current:
+            current = [i for i in self._load_preset_manifest(character_id) if i["id"] != img_id]
+            self._save_preset_manifest(current, character_id)
+            if not current and allow_legacy and not character_id:
                 self.character_image_path.unlink(missing_ok=True)
-            return self._character_image_info()
+            return self._character_image_info(character_id)
 
     def get_character_image(self):
         items = self._load_preset_manifest()
@@ -538,10 +647,13 @@ class Publishing:
             and d["_subtitle_style"] != global_sub.model_dump()
         )
         result = {k: v for k, v in d.items() if not k.startswith("_")}
+        char = self._character_for_draft(d, project)
         song = Song.model_validate(d.get("song") or {})
         if d.get("_identifying"):
             song.status, song.message = "recognizing", "正在排队识曲或比对歌曲，请稍候"
         result.update(song=song.model_dump(), filename=filename(d["title"]),
+                      character_id=char.id if char is not None else "",
+                      character_name=char.name if char is not None else "",
                       has_video=bool(d["_video"] and Path(d["_video"]).is_file()),
                       has_cover=self._cover(d).is_file(), clip_title=clip.title,
                       in_progress=bool(d.get("in_progress", False)),
@@ -567,10 +679,20 @@ class Publishing:
                 items.append(self._view(d, project, global_sub))
         available = song_search.local_enabled() or song_search.song_identification.any_provider_available()
         conn_status = self.connections.status()
+        characters_payload = []
+        if self.characters is not None:
+            with suppress(Exception):
+                self.characters.sync_from_biliup()
+            for char in self.characters.all():
+                characters_payload.append({
+                    **char.model_dump(),
+                    "preset_images": self._load_preset_manifest(char.id),
+                })
         return {
             "antigravity": False,
             **conn_status,
             **self._character_image_info(),
+            "characters": characters_payload,
             "settings": self.settings(),
             "items": items,
             "song_available": available,
@@ -614,7 +736,8 @@ class Publishing:
         return self._view(d)
 
     def _begin(self, project, clip, auto=False):
-        defaults = self.settings()
+        char = self._character_for_project(project)
+        defaults = self.settings(char.id if char is not None else "")
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT data FROM drafts WHERE project_id=? AND clip_id=?", (project.id, clip.id)).fetchone()
@@ -626,6 +749,8 @@ class Publishing:
                 if d.get("_identifying") or d["status"] not in {"review", "failed"}:
                     raise ConflictError("稿件正在处理或已交给 biliup，请勿重复提交")
                 keep_ai_cover = bool(d.get("_ai_cover")) and self._cover(d).is_file()
+                if char is not None and not d.get("character_id"):
+                    d["character_id"] = char.id
             else:
                 d = defaults.model_dump(
                     exclude={
@@ -639,10 +764,11 @@ class Publishing:
                     }
                 )
                 d.update(id=uid(), revision=0, project_id=project.id, clip_id=clip.id,
+                         character_id=char.id if char is not None else "",
                          _template=defaults.title_template, _custom_title=False, scheduled_at=None,
                          in_progress=False)
                 if d.get("copyright") == 2:
-                    d["source"] = d["source"] or os.getenv("SONGCUT_SOURCE_URL", "")
+                    d["source"] = d["source"] or (char.room_url if char is not None else "") or os.getenv("SONGCUT_SOURCE_URL", "")
                 else:
                     d["source"] = ""
             if not auto:
@@ -962,9 +1088,13 @@ class Publishing:
     def _identify(self, initial, auto, is_retry=False):
         try:
             clip = Clip.model_validate(initial["_clip"])
+            char_for_song = self._character_for_draft(initial)
+            include_lyrics = (
+                char_for_song.include_lyrics if char_for_song is not None else self.settings().include_lyrics
+            )
             result = Song.model_validate(song_search.identify(
                 Path(initial["_video"]), clip.end_ms - clip.start_ms, self.media.ffmpeg, stopping=self.stopping))
-            if not self.settings().include_lyrics:
+            if not include_lyrics:
                 result.lyric = result.lyric_source = ""
             elif result.status == "matched" and not result.lyric:
                 result.lyric, result.lyric_source = song_lyrics.find_lyric(result.title, result.artist)
@@ -1099,12 +1229,17 @@ class Publishing:
     ):
         chain = providers or ["codex"]
         last_label = _COVER_LABELS.get(chain[-1], "AI")
-        current_defaults = self.settings()
-        pre_prompt = current_defaults.cover_pre_prompt.strip()
-        preset_manifest = self._load_preset_manifest()
+        char = self._character_for_draft(d)
+        char_id = char.id if char is not None else ""
+        preset_dir, allow_legacy = self._resolve_preset_dir(char_id)
+        if char is not None:
+            pre_prompt = char.cover_pre_prompt.strip()
+        else:
+            pre_prompt = self.settings().cover_pre_prompt.strip()
+        preset_manifest = self._load_preset_manifest(char_id)
         char_source = (
             self.character_image_path
-            if (not preset_manifest and self.character_image_path.is_file())
+            if (allow_legacy and not preset_manifest and self.character_image_path.is_file())
             else None
         )
         prev_cover = self._cover(d) if (feedback and d.get("_ai_cover") and self._cover(d).is_file()) else None
@@ -1122,7 +1257,7 @@ class Publishing:
                     self._snapshot(d, frame)
                     staged_presets: list[tuple[Path, str]] = []
                     for p_idx, item in enumerate(preset_manifest, 1):
-                        src_img = self.preset_images_dir / f"{item['id']}.jpg"
+                        src_img = preset_dir / f"{item['id']}.jpg"
                         if src_img.is_file():
                             p_copy = Path(tmp) / f"preset_{p_idx}.jpg"
                             p_copy.write_bytes(src_img.read_bytes())
@@ -1138,6 +1273,8 @@ class Publishing:
                     extra_kw: dict[str, object] = {}
                     if pre_prompt:
                         extra_kw["pre_prompt"] = pre_prompt
+                    if char is not None and char.name.strip():
+                        extra_kw["character_name"] = char.name.strip()
                     if staged_presets:
                         extra_kw["preset_images"] = staged_presets
                     elif char_copy is not None:

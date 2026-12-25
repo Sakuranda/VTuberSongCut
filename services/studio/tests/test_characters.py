@@ -229,3 +229,159 @@ def test_per_character_detection_performer_and_scene_filter_isolation(tmp_path, 
     finally:
         runner.close()
 
+
+def test_per_character_publishing_templates_and_cover_presets_are_isolated(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from studio import cover
+    from studio.config import Settings
+    from studio.domain import Clip, Project
+    from studio.jobs import JobRunner
+    from studio.publishing import CoverPresetUpdate, Defaults, Publishing
+
+    rec_root = tmp_path / "recordings"
+    rec_root.mkdir()
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(rec_root))
+    monkeypatch.setenv("SONGCUT_PERFORMER", "yukirii7")
+
+    cfg = Settings(tmp_path, tmp_path / "data", tmp_path / "engine", tmp_path / "voice.pt")
+    store = Store(cfg.data / "studio.sqlite3")
+
+    # Pre-seed legacy global preset image to verify automatic migration to ii7 ONLY (never to ssb/94000)
+    legacy_presets = cfg.data / "cover-presets"
+    legacy_presets.mkdir(parents=True)
+    (legacy_presets / "abcdef0123456789.jpg").write_bytes(b"ii7-avatar-jpg")
+    (legacy_presets / "manifest.json").write_text(
+        json.dumps([{"id": "abcdef0123456789", "label": "ii7立绘"}], ensure_ascii=False), encoding="utf-8"
+    )
+
+    registry = CharacterRegistry(store, recordings_root=rec_root)
+    registry.create(
+        CharacterCreate(
+            id="ii7",
+            name="ii7",
+            performer="ii7",
+            prefix="ii7",
+            title_template="【ii7】{title}{lyric}（{short_date}）",
+            description="ii7专属简介",
+            tags=["虚拟主播", "ii7"],
+            cover_pre_prompt="ii7金色长发设定",
+            auto_cover=False,
+            auto_identify=False,
+        )
+    )
+    registry.create(
+        CharacterCreate(
+            id="ssb",
+            name="刷刷堡QwQ",
+            performer="刷刷堡QwQ",
+            prefix="ssb",
+            room_url="https://live.bilibili.com/27798210",
+            description="刷刷堡专属简介",
+            tags=["虚拟主播", "刷刷堡QwQ"],
+            copyright=2,
+            auto_cover=False,
+            auto_identify=False,
+        )
+    )
+
+    runner = JobRunner(store)
+    media = SimpleNamespace(ffmpeg="ffmpeg")
+    pub = Publishing(cfg, store, media, runner, characters=registry)
+    monkeypatch.setattr(cover, "snapshot", lambda ffmpeg, video, dest, dur: dest.write_bytes(b"snap"))
+    try:
+        # Update ssb cover pre-prompt independently
+        pub.save_cover_preset(CoverPresetUpdate(cover_pre_prompt="刷刷堡专属双马尾立绘设定"), character_id="ssb")
+        assert pub.settings("ssb").cover_pre_prompt == "刷刷堡专属双马尾立绘设定"
+        assert pub.settings("ii7").cover_pre_prompt == "ii7金色长发设定"
+
+        # Save custom settings for ssb via save_settings(character_id="ssb")
+        pub.save_settings(
+            Defaults(
+                title_template="【{performer}】{title}{lyric}（{short_date}）",
+                description="刷刷堡更新后简介",
+                tags=["歌回", "刷刷堡QwQ"],
+                tid=31,
+                account="2",
+                copyright=1,
+                auto_cover=False,
+                auto_identify=False,
+            ),
+            character_id="ssb",
+        )
+
+        # Create projects & export drafts for both ii7 and ssb
+        ii7_clip = Clip(start_ms=0, end_ms=10000, title="花海")
+        ii7_proj = Project(
+            name="ii72026-12-24T20_28_07",
+            source_name="ii72026-12-24T20_28_07.flv",
+            source_file=str(rec_root / "ii72026-12-24T20_28_07.flv"),
+            duration_ms=30000,
+            clips=[ii7_clip],
+        )
+        store.create(ii7_proj)
+        ii7_mp4 = tmp_path / "ii7.mp4"
+        ii7_mp4.write_bytes(b"mp4")
+        pub.on_export(ii7_proj, ii7_clip, ii7_mp4)
+
+        ssb_clip = Clip(start_ms=0, end_ms=10000, title="搁浅")
+        ssb_proj = Project(
+            name="ssb2026-12-25T22_24_58",
+            source_name="ssb2026-12-25T22_24_58.flv",
+            source_file=str(rec_root / "ssb2026-12-25T22_24_58.flv"),
+            duration_ms=30000,
+            clips=[ssb_clip],
+        )
+        store.create(ssb_proj)
+        ssb_mp4 = tmp_path / "ssb.mp4"
+        ssb_mp4.write_bytes(b"mp4")
+        pub.on_export(ssb_proj, ssb_clip, ssb_mp4)
+
+        listing = pub.listing()
+        by_char = {d["character_id"]: d for d in listing["items"]}
+        assert by_char["ii7"]["title"] == "【ii7】花海（26.12.24）"
+        assert by_char["ii7"]["description"] == "ii7专属简介"
+        assert by_char["ii7"]["tags"] == ["虚拟主播", "ii7"]
+
+        assert by_char["ssb"]["character_name"] == "刷刷堡QwQ"
+        assert by_char["ssb"]["title"] == "【刷刷堡QwQ】搁浅（26.12.25）"
+        assert by_char["ssb"]["description"] == "刷刷堡更新后简介"
+        assert by_char["ssb"]["tags"] == ["歌回", "刷刷堡QwQ"]
+
+        # Verify preset image migration: ii7 gets the legacy preset image, ssb has empty preset_images!
+        chars_in_listing = {c["id"]: c for c in listing["characters"]}
+        assert len(chars_in_listing["ii7"]["preset_images"]) == 1
+        assert chars_in_listing["ssb"]["preset_images"] == []
+
+        # Verify AI cover generation passes each character's own pre_prompt, character_name, and preset_images
+        captured_calls = []
+
+        def fake_cover_gen(exe, frame, dest, prompt, title, **kw):
+            captured_calls.append((title, kw))
+            dest.write_bytes(b"ai-cover")
+            return ""
+
+        monkeypatch.setattr(cover, "generate", fake_cover_gen)
+        with store.connect() as db:
+            ssb_raw = json.loads(
+                db.execute("SELECT data FROM drafts WHERE id=?", (by_char["ssb"]["id"],)).fetchone()[0]
+            )
+            ii7_raw = json.loads(
+                db.execute("SELECT data FROM drafts WHERE id=?", (by_char["ii7"]["id"],)).fetchone()[0]
+            )
+        pub._generate(ssb_raw, ["codex"])
+        pub._generate(ii7_raw, ["codex"])
+
+        ssb_call = captured_calls[0][1]
+        assert ssb_call.get("pre_prompt") == "刷刷堡专属双马尾立绘设定"
+        assert ssb_call.get("character_name") == "刷刷堡QwQ"
+        assert "preset_images" not in ssb_call and "character_image" not in ssb_call
+
+        ii7_call = captured_calls[1][1]
+        assert ii7_call.get("pre_prompt") == "ii7金色长发设定"
+        assert ii7_call.get("character_name") == "ii7"
+        assert len(ii7_call.get("preset_images", [])) == 1
+    finally:
+        pub.close()
+        runner.close()
+
+

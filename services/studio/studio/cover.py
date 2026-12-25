@@ -98,12 +98,17 @@ def _pre_prompt_header(
     pre_prompt: str,
     *,
     preset_refs: list[tuple[Path, str]] | None = None,
+    character_name: str = "",
 ) -> str:
     cleaned = pre_prompt.strip()
     refs = preset_refs or []
     if not cleaned and not refs:
+        if character_name.strip():
+            return f"【当前稿件所属主播/人物：{character_name.strip()}（请勿混淆为其他直播间角色）】\n\n"
         return ""
     lines = ["【最高优先级：第一轮前置设定（主人物外观与封面生成全局预设）】"]
+    if character_name.strip():
+        lines.append(f"当前稿件所属主播/人物：{character_name.strip()}（请严格绘制该人物，切勿与其他直播间角色混淆）")
     if cleaned:
         lines.append(cleaned)
     if refs:
@@ -131,8 +136,11 @@ def _instructions(
     preset_labels: list[str] | None = None,
     feedback: str = "",
     has_previous: bool = False,
+    character_name: str = "",
 ) -> bytes:
     payload: dict[str, str] = {"投稿标题": title, "设计要求": prompt}
+    if character_name.strip():
+        payload["当前主播/人物"] = character_name.strip()
     if feedback.strip():
         payload["本次修改意见"] = feedback.strip()
     metadata = json.dumps(payload, ensure_ascii=False)
@@ -140,6 +148,7 @@ def _instructions(
     header = _pre_prompt_header(
         pre_prompt,
         preset_refs=[(Path(""), lbl) for lbl in labels],
+        character_name=character_name,
     )
     order_parts = ["第 1 张是本次直播截图"]
     next_idx = 2
@@ -184,8 +193,11 @@ def _antigravity_instructions(
     feedback: str = "",
     has_previous: bool = False,
     need_song_title: bool = True,
+    character_name: str = "",
 ) -> str:
     payload: dict[str, str] = {"投稿标题": title, "设计要求": prompt}
+    if character_name.strip():
+        payload["当前主播/人物"] = character_name.strip()
     if feedback.strip():
         payload["本次修改意见"] = feedback.strip()
     metadata = json.dumps(payload, ensure_ascii=False)
@@ -194,7 +206,7 @@ def _antigravity_instructions(
     target_jpg = work / "cover.jpg"
     p_refs = preset_refs or []
 
-    header = _pre_prompt_header(pre_prompt, preset_refs=p_refs)
+    header = _pre_prompt_header(pre_prompt, preset_refs=p_refs, character_name=character_name)
     ref_list: list[str] = [str(p) for p, _ in p_refs]
     ref_list.append(str(frame_file))
     if feedback.strip() and has_previous:
@@ -518,6 +530,7 @@ def generate(
     feedback: str = "",
     previous_cover: Path | None = None,
     need_song_title: bool = True,
+    character_name: str = "",
 ) -> str:
     """Generate a draft cover and return a song name only if visible in the input."""
     label = "Antigravity" if provider == "antigravity" else "Codex"
@@ -555,6 +568,7 @@ def generate(
                     feedback=feedback,
                     has_previous=has_previous,
                     need_song_title=need_song_title,
+                    character_name=character_name,
                 ),
                 need_song_title=need_song_title,
             )
@@ -569,6 +583,7 @@ def generate(
                     preset_labels=[lbl for _, lbl in staged_presets],
                     feedback=feedback,
                     has_previous=has_previous,
+                    character_name=character_name,
                 ),
                 preset_files=[p for p, _ in staged_presets],
             )
