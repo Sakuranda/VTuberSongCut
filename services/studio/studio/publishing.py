@@ -99,12 +99,16 @@ def _render_changed(old: Clip, current: Clip) -> bool:
     )
 
 
-def _sync_clip_song(d: dict, project: Project, old: Clip | None, clip: Clip) -> bool:
+def _sync_clip_song(d: dict, project: Project, old: Clip | None, clip: Clip, *, default_performer: str = "") -> bool:
     prev_song = Song.model_validate(d.get("song") or {})
     clean_title = clip.title.strip()
     clean_artist = clip.original_artist.strip()
     is_named = bool(clean_title) and DEFAULT_TITLE.fullmatch(clean_title) is None
-    prev_rendered = render_title(d["_template"], project, old, lyric=prev_song.lyric) if old else ""
+    prev_rendered = (
+        render_title(d["_template"], project, old, lyric=prev_song.lyric, default_performer=default_performer)
+        if old
+        else ""
+    )
     if is_named:
         if (
             prev_song.title != clean_title
@@ -127,7 +131,9 @@ def _sync_clip_song(d: dict, project: Project, old: Clip | None, clip: Clip) -> 
         d.pop("song", None)
     if old is None or clip.title != old.title or clip.performer != old.performer:
         if not d.get("_custom_title") or (prev_rendered and d.get("title") == prev_rendered):
-            new_title = render_title(d["_template"], project, clip, lyric=prev_song.lyric)
+            new_title = render_title(
+                d["_template"], project, clip, lyric=prev_song.lyric, default_performer=default_performer
+            )
             d["_custom_title"] = False
             changed = d.get("title") != new_title
             d["title"] = new_title
@@ -172,8 +178,9 @@ class Submit(Revision):
 
 
 class Publishing:
-    def __init__(self, config, store, media, runner):
+    def __init__(self, config, store, media, runner, characters=None):
         self.store, self.media, self.runner = store, media, runner
+        self.characters = characters
         self.folder = config.data / "publishing"
         self.character_image_path = config.data / "cover-character.jpg"
         self.preset_images_dir = config.data / "cover-presets"
@@ -248,6 +255,15 @@ class Publishing:
         self.songs.shutdown(wait=True, cancel_futures=True)
         self.covers.shutdown(wait=True)
         self.connections.close()
+
+    def _character_for_project(self, project: Project | None):
+        if self.characters is None or project is None:
+            return None
+        return self.characters.match_filename(project.source_name)
+
+    def _performer_for_project(self, project: Project | None) -> str:
+        char = self._character_for_project(project)
+        return char.performer if char is not None else ""
 
     def _schedule_retry(self, ident: str, delay: float) -> None:
         with self._retry_lock:
@@ -650,7 +666,13 @@ class Publishing:
                 )
                 d["song"] = song.model_dump()
             if not d["_custom_title"]:
-                d["title"] = render_title(d["_template"], project, clip, lyric=song.lyric)
+                d["title"] = render_title(
+                    d["_template"],
+                    project,
+                    clip,
+                    lyric=song.lyric,
+                    default_performer=self._performer_for_project(project),
+                )
             d["_auto_identify"] = defaults.auto_identify and DEFAULT_TITLE.fullmatch(clip.title) is not None
             if keep_ai_cover:
                 d["_keep_cover"] = True
@@ -697,7 +719,9 @@ class Publishing:
                 if meta_changed:
                     self._clear_retry(d["id"])
                     d.pop("_song_retries", None)
-                    title_changed = _sync_clip_song(d, project, old, clip)
+                    title_changed = _sync_clip_song(
+                        d, project, old, clip, default_performer=self._performer_for_project(project)
+                    )
                 if not render_changed:
                     d["_clip"] = clip.model_dump()
                     d["project_revision"] = project.revision
@@ -862,8 +886,9 @@ class Publishing:
         self.songs.submit(self._identify, d, False, False)
         return view
 
-    def retry_identifications(self):
-        """Reset retry counters and queue all review drafts with failed or transient-degraded recognition."""
+    def retry_identifications(self, character_id: str = ""):
+        """Reset retry counters and queue review drafts with failed or transient-degraded recognition."""
+        target_char = character_id.strip().lower()
         immediate: dict | None = None
         scheduled: list[str] = []
         busy_now = self._any_identifying()
@@ -878,6 +903,11 @@ class Publishing:
                 if not d.get("_video") or not Path(d["_video"]).is_file():
                     continue
                 project = Project.model_validate_json(proj_raw)
+                if target_char:
+                    proj_char = self._character_for_project(project)
+                    actual_char_id = (d.get("character_id") or (proj_char.id if proj_char else "")).strip().lower()
+                    if actual_char_id != target_char:
+                        continue
                 if Clip.model_validate(d["_clip"]) not in project.clips:
                     continue
                 if not is_retryable_song(d.get("song")):
@@ -911,10 +941,12 @@ class Publishing:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)
             d.pop("_song_retries", None)
+            proj_row = db.execute("SELECT data FROM projects WHERE id=?", (d["project_id"],)).fetchone()
+            project = Project.model_validate_json(proj_row[0]) if proj_row else None
             song = Song(status="manual", title=body.title.strip(), artist=body.artist.strip(),
                         lyric=body.lyric.strip(), lyric_source="手动填写" if body.lyric.strip() else "",
                         candidates=(d.get("song") or {}).get("candidates", []), message="已按手动填写的歌名更新")
-            apply_song(db, d, song, manual=True)
+            apply_song(db, d, song, manual=True, default_performer=self._performer_for_project(project))
             self._write(db, d, d["status"], d["message"])
         self._named_copy(d)
         return self._view(d)
@@ -946,7 +978,9 @@ class Publishing:
             if d["revision"] != initial["revision"] or not d.pop("_identifying", False):
                 return
             try:
-                apply_song(db, d, result)
+                proj_row = db.execute("SELECT data FROM projects WHERE id=?", (d["project_id"],)).fetchone()
+                project = Project.model_validate_json(proj_row[0]) if proj_row else None
+                apply_song(db, d, result, default_performer=self._performer_for_project(project))
             except ConflictError as exc:
                 self._song_interrupted(d, str(exc))
                 d.pop("_song_retries", None)
@@ -1136,7 +1170,10 @@ class Publishing:
                         )
                 clip = Clip.model_validate(d["_clip"])
                 if name and not d.get("song") and not d["_custom_title"] and re.fullmatch(r"演唱片段 \d+|未命名歌曲", clip.title):
-                    d["title"] = render_title(d["_template"], self.store.get(d["project_id"]), clip, name)
+                    proj = self.store.get(d["project_id"])
+                    d["title"] = render_title(
+                        d["_template"], proj, clip, name, default_performer=self._performer_for_project(proj)
+                    )
                     self._named_copy(d)
                 d["_ai_cover"] = True
                 d["cover_review_required"] = True

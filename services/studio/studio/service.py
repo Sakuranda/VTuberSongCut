@@ -40,15 +40,27 @@ class Studio:
     def __init__(self, data: Path, store: Store, runner: JobRunner, detector: SingingDetector, media: FFmpegMedia):
         self.data, self.store, self.runner, self.detector, self.media = data, store, runner, detector, media
 
-    def detect(self, ident: str, detector: SingingDetector | None = None, model_info: dict | None = None):
+    def detect(
+        self,
+        ident: str,
+        detector: SingingDetector | None = None,
+        model_info: dict | None = None,
+        *,
+        use_scene_filter: bool = True,
+        default_performer: str = "",
+    ):
         project = self.store.get(ident)
         selected_detector = detector or self.detector
         if selected_detector is None:
             raise ValueError("请先选择主播声线模型")
         def operation(job_id):
             clips = selected_detector.detect(Path(project.source_file), self.data / "jobs" / job_id, project.duration_ms)
-            if project.has_video:
+            if project.has_video and use_scene_filter:
                 clips = filter_clips(Path(project.source_file), clips)
+            if default_performer:
+                for clip in clips:
+                    if not clip.performer.strip():
+                        clip.performer = default_performer
             # Keep manual edits: append to the newest revision, still reject concurrent writes.
             current = self.store.get(ident)
             previous_count = len(current.clips)

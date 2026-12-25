@@ -114,3 +114,118 @@ def test_character_crud_preserves_user_edits_across_resync(tmp_path):
     assert after.description == "关注刷刷堡喵"
     assert after.detector_model_id == "ssb-v1"
     assert after.biliup_streamer_id == 3
+
+
+def test_per_character_detection_performer_and_scene_filter_isolation(tmp_path, monkeypatch):
+    import os
+    from threading import Lock
+    from types import SimpleNamespace
+    import pytest
+    from studio.adapters.autoslicer import AutoSlicerDetector
+    from studio.config import Settings
+    from studio.domain import Clip
+    from studio.jobs import JobRunner
+    from studio.recordings import Recordings
+    from studio.service import Studio
+    from studio.song_titles import TITLE_FORMAT, render_title
+
+    folder = tmp_path / "recordings"
+    folder.mkdir()
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(folder))
+    monkeypatch.setenv("SONGCUT_PERFORMER", "yukirii7")
+
+    cfg = Settings(tmp_path, tmp_path / "data", tmp_path / "engine", tmp_path / "voice.pt")
+    store = Store(cfg.data / "studio.sqlite3")
+    registry = CharacterRegistry(store, recordings_root=folder)
+    registry.create(
+        CharacterCreate(
+            id="ii7",
+            name="ii7",
+            performer="ii7",
+            prefix="ii7",
+            detector_model_id="ii7-model",
+            auto_detect=True,
+            use_scene_filter=True,
+        )
+    )
+    registry.create(
+        CharacterCreate(
+            id="ssb",
+            name="刷刷堡QwQ",
+            performer="刷刷堡QwQ",
+            prefix="ssb",
+            detector_model_id=None,
+            auto_detect=False,
+            use_scene_filter=False,
+        )
+    )
+    registry.create(
+        CharacterCreate(
+            id="94000",
+            name="玖肆仟",
+            performer="玖肆仟",
+            prefix="94000",
+            detector_model_id="94000-model",
+            auto_detect=True,
+            use_scene_filter=False,
+        )
+    )
+
+    media = SimpleNamespace(ffmpeg="ffmpeg", probe=lambda p: (90000, True), source_fps=lambda p: 30)
+    resolved_models = []
+    lib = SimpleNamespace(
+        resolve=lambda name: (resolved_models.append(name) or SimpleNamespace(metadata={}), cfg.checkpoint)
+    )
+    runner = JobRunner(store)
+    studio_svc = Studio(cfg.data, store, runner, None, media)
+    filtered_files = []
+
+    def fake_filter(source, clips):
+        filtered_files.append(source.name)
+        return clips
+
+    recs = Recordings(
+        cfg, store, lib, media, studio_svc, SimpleNamespace(jobs=lambda: []), Lock(), None, fake_filter,
+        characters=registry,
+    )
+    try:
+        for fname in ("ii72026-12-25T20_00_00.mp4", "ssb2026-12-25T22_24_58.mp4", "940002026-12-26T20_00_00.mp4"):
+            p = folder / fname
+            p.write_bytes(b"video")
+            os.utime(p, (1000, 1000))
+        recs.scan()
+        items = {r["name"]: r for r in recs.listing()["items"]}
+        assert items["ii72026-12-25T20_00_00.mp4"]["character_id"] == "ii7"
+        assert items["ssb2026-12-25T22_24_58.mp4"]["character_id"] == "ssb"
+        assert items["ssb2026-12-25T22_24_58.mp4"]["character_name"] == "刷刷堡QwQ"
+        assert items["940002026-12-26T20_00_00.mp4"]["character_id"] == "94000"
+
+        # ssb has no bound model yet: clicking process gives a clear character-specific error
+        with pytest.raises(ValueError, match="刷刷堡QwQ"):
+            recs.process(items["ssb2026-12-25T22_24_58.mp4"]["id"])
+
+        # Opening ssb project does NOT pre-select ii7's model, and rendering title uses 刷刷堡QwQ (NOT yukirii7!)
+        ssb_proj = recs.open(items["ssb2026-12-25T22_24_58.mp4"]["id"])
+        assert ssb_proj.detector_model_id is None
+        ssb_title = render_title(
+            TITLE_FORMAT, ssb_proj, Clip(start_ms=0, end_ms=5000, title="晴天"), default_performer="刷刷堡QwQ"
+        )
+        assert ssb_title == "【刷刷堡QwQ】晴天（26.12.25）"
+
+        # Running detection on 94000 uses 94000-model, skips ii7 scene filter, and stamps performer="玖肆仟"
+        monkeypatch.setattr(
+            AutoSlicerDetector,
+            "detect",
+            lambda *a, **kw: [Clip(start_ms=1000, end_ms=15000, title="演唱片段 1", detection="autoslicer")],
+        )
+        monkeypatch.setattr(Recordings, "_export", lambda self, project, clip: tmp_path / f"{clip.id}.mp4")
+        c94_id = items["940002026-12-26T20_00_00.mp4"]["id"]
+        recs.process(c94_id)
+        recs._run(c94_id, "job-94000")
+        assert resolved_models == ["94000-model"]
+        assert filtered_files == []  # ii7's game HUD scene filter was NOT applied to 94000!
+        c94_proj = store.get(c94_id)
+        assert c94_proj.clips[0].performer == "玖肆仟"
+    finally:
+        runner.close()
+

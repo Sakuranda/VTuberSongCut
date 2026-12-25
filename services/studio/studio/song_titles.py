@@ -51,12 +51,13 @@ def recording_date(project: Project) -> str:
         return datetime.now().strftime("%Y-%m-%d")
 
 
-def render_title(template: str, project: Project, clip: Clip, song="", lyric="") -> str:
+def render_title(template: str, project: Project, clip: Clip, song="", lyric="", *, default_performer="") -> str:
     # Upgrade saved templates before interpolation, leaving literal song names intact.
     template = re.sub(r"\((\{(?:short_date|date)\})\)", r"（\1）", template)
     stamp = recording_date(project)
     seconds = clip.start_ms // 1000
-    values = {"performer": clip.performer or os.getenv("SONGCUT_PERFORMER", "主播"),
+    performer = clip.performer.strip() or default_performer.strip() or os.getenv("SONGCUT_PERFORMER", "主播")
+    values = {"performer": performer,
               "title": song or clip.title, "date": stamp, "short_date": stamp[2:].replace("-", "."),
               "lyric": f" | {lyric.strip()}" if lyric.strip() else "",
               "source": Path(project.source_name).stem,
@@ -108,7 +109,7 @@ def link_video(data: Path, draft: dict) -> Path | None:
     raise ValueError("同名文件过多")
 
 
-def apply_song(db, draft: dict, result: Song, *, manual=False, template=None, fallback=""):
+def apply_song(db, draft: dict, result: Song, *, manual=False, template=None, fallback="", default_performer=""):
     """Within the caller's write transaction update only a still-current render.
 
     The caller persists the returned draft in the same transaction. Changing
@@ -134,6 +135,8 @@ def apply_song(db, draft: dict, result: Song, *, manual=False, template=None, fa
     if not known and not fallback:
         return
     clip = project.clips[project.clips.index(old)]
+    if default_performer.strip() and not clip.performer.strip():
+        clip.performer = default_performer.strip()
     if known:
         clip.title = result.title.strip()
         clip.original_artist = result.artist.strip()
@@ -147,5 +150,11 @@ def apply_song(db, draft: dict, result: Song, *, manual=False, template=None, fa
         draft.update(project_revision=project.revision, _clip=clip.model_dump())
     if manual or not draft.get("_custom_title"):
         draft["_template"] = template or draft["_template"]
-        draft["title"] = render_title(draft["_template"], project, clip, lyric=result.lyric if known else "")
+        draft["title"] = render_title(
+            draft["_template"],
+            project,
+            clip,
+            lyric=result.lyric if known else "",
+            default_performer=default_performer,
+        )
         draft["_custom_title"] = manual

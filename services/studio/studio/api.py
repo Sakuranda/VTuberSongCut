@@ -112,10 +112,11 @@ def create_app(settings: Settings | None = None):
     publishing = None
     if os.getenv("SONGCUT_RECORDINGS"):
         from .publishing import Publishing
-        publishing = Publishing(config, store, media, runner)
+        publishing = Publishing(config, store, media, runner, characters=characters)
     recordings = Recordings(config, store, library, media, studio, training, compute_lock,
                             publishing.on_export if publishing else None, filter_clips,
-                            biliup_guard=(lambda: publishing.connections.bili) if publishing else None)
+                            biliup_guard=(lambda: publishing.connections.bili) if publishing else None,
+                            characters=characters)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -264,8 +265,14 @@ def create_app(settings: Settings | None = None):
             device = library.resolve_device(project.detector_device)
             detector = AutoSlicerDetector(config.upstream, checkpoint, device, config.model_python, media.ffmpeg,
                                           postprocess=info.metadata.get("songcut_postprocess"))
-            return studio.detect(ident, detector, {"model_id": info.id, "model_name": info.name,
-                                                   "model_sha256": info.sha256, "device": device})
+            matched_char = characters.match_filename(project.source_name)
+            return studio.detect(
+                ident,
+                detector,
+                {"model_id": info.id, "model_name": info.name, "model_sha256": info.sha256, "device": device},
+                use_scene_filter=(matched_char.use_scene_filter if matched_char is not None else True),
+                default_performer=(matched_char.performer if matched_char is not None else ""),
+            )
 
     @app.post("/api/projects/{ident}/preview", status_code=202)
     def preview(ident: str, force: bool = False) -> Job:

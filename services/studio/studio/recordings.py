@@ -27,11 +27,12 @@ logger = logging.getLogger(__name__)
 
 class Recordings:
     def __init__(self, config, store, library, media, studio, training, compute_lock, on_export, filter_clips=None,
-                 biliup_guard=None):
+                 biliup_guard=None, characters=None):
         self.config, self.store, self.library, self.media = config, store, library, media
         self.studio, self.training, self.compute_lock = studio, training, compute_lock
         self.on_export, self.filter_clips = on_export, filter_clips
         self.biliup_guard = biliup_guard
+        self.characters = characters
         self._guard_state_file = self.config.data / "biliup-retention-guard.json"
         self.root = Path(folder).expanduser().resolve() if (folder := os.getenv("SONGCUT_RECORDINGS")) else None
         self.model_id = os.getenv("SONGCUT_AUTO_MODEL_ID", "").strip()
@@ -108,6 +109,17 @@ class Recordings:
                 except FileNotFoundError:
                     continue  # recorder may rename a completed file during the scan
 
+    def _detection_config(self, source_name: str):
+        if self.characters is not None:
+            char = self.characters.match_filename(source_name)
+            if char is not None:
+                model_id = (char.detector_model_id or "").strip()
+                return char, model_id, bool(char.auto_detect and model_id), bool(char.use_scene_filter)
+            if self.characters.all():
+                return None, "", False, False
+        auto = bool(self.model_id and fnmatch.fnmatchcase(Path(source_name).name, self.pattern))
+        return None, self.model_id, auto, True
+
     def scan(self):
         if self.biliup_guard:
             try:
@@ -116,6 +128,11 @@ class Recordings:
                     bili.guard_retention(self._guard_state_file)
             except Exception:
                 logger.debug("biliup retention guard skipped", exc_info=True)
+        if self.characters is not None:
+            try:
+                self.characters.sync_from_biliup()
+            except Exception:
+                logger.debug("character biliup sync skipped", exc_info=True)
         files = list(self._files())  # never hold a database lock during a network filesystem walk
         root, now, visible = str(self.root), time.time(), set()
         with self.store.connect() as db:
@@ -123,7 +140,7 @@ class Recordings:
             for path, stat in files:
                 ident = self._identity(path, stat)
                 visible.add(ident)
-                auto = bool(self.model_id and fnmatch.fnmatchcase(path.name, self.pattern))
+                _, _, auto, _ = self._detection_config(path.name)
                 settled = stat.st_size > 0 and now - stat.st_mtime >= self.stable
                 # On first install, index old recordings without starting a backlog.
                 # A growing file changes identity and begins its own quiet period.
@@ -140,7 +157,12 @@ class Recordings:
         self.visible = visible
 
     def listing(self):
-        result = dict(enabled=bool(self.root), auto=bool(self.root and self.model_id), items=[], error=self.error)
+        char_list = self.characters.all() if self.characters is not None else []
+        if char_list:
+            auto_enabled = bool(self.root and any(c.auto_detect and c.detector_model_id for c in char_list))
+        else:
+            auto_enabled = bool(self.root and self.model_id)
+        result = dict(enabled=bool(self.root), auto=auto_enabled, items=[], error=self.error)
         if self.root:
             with self.store.connect() as db:
                 db.row_factory = sqlite3.Row
@@ -150,6 +172,9 @@ class Recordings:
                                   (str(self.root),))
                 result["items"] = [dict(row) for row in rows if row["id"] in self.visible]
             for item in result["items"]:
+                char = self.characters.match_filename(item["name"]) if self.characters is not None else None
+                item["character_id"] = char.id if char is not None else ""
+                item["character_name"] = char.name if char is not None else ""
                 # Keep the index consistent with manual removals and added clips.
                 if item["status"] in {"review", "empty"}:
                     if item["clips"]:
@@ -180,13 +205,23 @@ class Recordings:
             duration, video = self.media.probe(path)
             if not video:
                 raise ValueError("录播文件没有视频画面")
+            _, model_id, _, _ = self._detection_config(path.name)
             project = Project(id=ident, name=path.stem, source_name=path.name, source_file=str(path),
                               duration_ms=duration, source_fps=self.media.source_fps(path),
-                              detector_model_id=self.model_id or None, detector_device="cpu")
+                              detector_model_id=model_id or None, detector_device="cpu")
             self._source(ident)
             with self.store.connect() as db:
                 db.execute("INSERT OR IGNORE INTO projects VALUES (?,?,?)", (ident, 0, project.model_dump_json()))
             return self.store.get(ident)
+
+    def _effective_model_for(self, ident: str, source_name: str):
+        char, char_model_id, _, use_scene = self._detection_config(source_name)
+        project_model = ""
+        try:
+            project_model = (self.store.get(ident).detector_model_id or "").strip()
+        except KeyError:
+            pass
+        return char, (project_model or char_model_id), use_scene
 
     def open(self, ident: str) -> Project:
         _, path = self._source(ident)
@@ -199,8 +234,11 @@ class Recordings:
         return project
 
     def process(self, ident: str):
-        self._source(ident)
-        if not self.model_id:
+        row, _ = self._source(ident)
+        char, model_id, _ = self._effective_model_for(ident, row["name"])
+        if not model_id:
+            if char is not None:
+                raise ValueError(f"人物「{char.name}」尚未绑定演唱检测模型，请先在人物与投稿设置中绑定模型，或打开录播手动切歌")
             raise ValueError("未设置自动检测模型，请打开录播并选择模型手动检测")
         with self.store.connect() as db:
             # Only a failed job can resume a saved export plan. A completed plan
@@ -225,21 +263,31 @@ class Recordings:
 
     def _dispatch(self):
         # Share the studio worker and training interlock: at most one expensive NAS job at once.
-        if not self.model_id or self.stop.is_set():
+        if self.stop.is_set():
             return
+        has_any_model = bool(self.model_id) or (
+            self.characters is not None and any(c.detector_model_id for c in self.characters.all())
+        )
         with self.compute_lock:
             if self.studio.runner.active:
                 return
             with self.store.connect() as db:
-                queued = db.execute("SELECT id FROM recordings WHERE root=? AND status='queued' ORDER BY mtime_ns",
-                                    (str(self.root),))
-                ident = next((i for i, in queued if i in self.visible), None)
-            if not ident or any(j["status"] in {"queued", "running"} for j in self.training.jobs()):
+                queued = db.execute("SELECT id, name FROM recordings WHERE root=? AND status='queued' ORDER BY mtime_ns",
+                                    (str(self.root),)).fetchall()
+            chosen = next(((i, n) for i, n in queued if i in self.visible), None)
+            if not chosen or any(j["status"] in {"queued", "running"} for j in self.training.jobs()):
+                return
+            ident, rec_name = chosen
+            _, model_id, _ = self._effective_model_for(ident, rec_name)
+            if not model_id and not has_any_model:
+                return
+            if not model_id:
+                self._status(ident, "ready", "尚未绑定该人物的检测模型，可打开录播手动切歌")
                 return
             self._status(ident, "detecting", "准备检测")
             try:
                 self.studio.runner.submit(ident, "detect", lambda job: self._run(ident, job),
-                                          model_info={"model_id": self.model_id, "device": "cpu"})
+                                          model_info={"model_id": model_id, "device": "cpu"})
             except ConflictError:
                 self._status(ident, "queued", "等待其他任务结束")
             except Exception as exc:
@@ -249,14 +297,21 @@ class Recordings:
         try:
             row, source = self._source(ident)
             project = self._project(ident, source)
+            char, model_id, use_scene = self._effective_model_for(ident, row["name"])
+            if not model_id:
+                raise ValueError("未找到可用的演唱检测模型")
             if row["plan"] is None:
                 self._status(ident, "detecting", "正在识别演唱")
-                model, path = self.library.resolve(self.model_id)
+                model, path = self.library.resolve(model_id)
                 detector = AutoSlicerDetector(self.config.upstream, path, "cpu", self.config.model_python,
                                               self.media.ffmpeg, postprocess=model.metadata.get("songcut_postprocess"))
                 clips = detector.detect(source, self.config.data / "jobs" / job, project.duration_ms)
-                if self.filter_clips and clips:
+                if use_scene and self.filter_clips and clips:
                     clips = self.filter_clips(source, clips)
+                if char is not None:
+                    for c in clips:
+                        if not c.performer.strip():
+                            c.performer = char.performer
                 self._source(ident)
                 plan = self._save_detection(ident, clips)
             else:
