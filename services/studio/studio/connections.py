@@ -227,6 +227,9 @@ class Connections:
                     ),
                     connected=self.bili.connected,
                     message=status["message"],
+                    gateway_port=int(os.getenv("SONGCUT_BILIUP_GATEWAY_PORT", "19158") or "0")
+                    if (os.getenv("SONGCUT_BILIUP_URL", "").strip() and os.getenv("SONGCUT_RECORDINGS", "").strip())
+                    else 0,
                 ),
             )
 

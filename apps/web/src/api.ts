@@ -224,7 +224,7 @@ export interface Connections {
     message: string;
   };
   proxy?: string;
-  biliup: { configured: boolean; connected: boolean; message: string };
+  biliup: { configured: boolean; connected: boolean; message: string; gateway_port?: number };
 }
 export interface RecordingLibrary {
   error?: string;

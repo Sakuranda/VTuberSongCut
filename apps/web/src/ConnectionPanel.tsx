@@ -273,7 +273,7 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
           </p>
           <a
             className="biliup-link"
-            href={`http://${window.location.hostname}:19159/`}
+            href={`http://${window.location.hostname}:${biliup?.gateway_port || 19159}/`}
             target="_blank"
             rel="noopener noreferrer"
           >

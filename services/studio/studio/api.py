@@ -117,13 +117,29 @@ def create_app(settings: Settings | None = None):
                             publishing.on_export if publishing else None, filter_clips,
                             biliup_guard=(lambda: publishing.connections.bili) if publishing else None,
                             characters=characters)
+    biliup_gateway = None
+    biliup_url = os.getenv("SONGCUT_BILIUP_URL", "").strip()
+    gw_port = int(os.getenv("SONGCUT_BILIUP_GATEWAY_PORT", "19158") or "0")
+    if biliup_url and recordings.root and gw_port > 0:
+        from .biliup_gateway import BiliupGateway
+        biliup_gateway = BiliupGateway(
+            upstream_url=biliup_url,
+            recordings_root=recordings.root,
+            listen_hosts=server.listen_hosts,
+            port=gw_port,
+            studio_db_path=config.data / "studio.sqlite3",
+        )
 
     @asynccontextmanager
     async def lifespan(app):
         recordings.start()
+        if biliup_gateway is not None:
+            biliup_gateway.start()
         try:
             yield
         finally:
+            if biliup_gateway is not None:
+                biliup_gateway.close()
             recordings.close()
             training.close()
             runner.close()
