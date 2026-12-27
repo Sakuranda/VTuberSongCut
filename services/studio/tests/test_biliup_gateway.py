@@ -71,7 +71,8 @@ def test_patch_sessions_chunk_injects_delete_files_button_and_preserves_js():
         'H(t=>t.filter(t=>t.id!==e.id)),f.Toast.success({content:"已删除场次历史",duration:2})}'
         'catch(e){e instanceof N.ReportedError||f.Toast.error({content:`删除失败：${e instanceof Error?e.message:String(e)}`,duration:4})}'
         'finally{ee(null)}};'
-        'let cols=[{title:"",dataIndex:"replay",fixed:"right",width:v("clip.edit")?128:72,'
+        'let cols=[{title:"开播时间",dataIndex:"started_at",render:e=>new Date(e).toLocaleString()},'
+        '{title:"",dataIndex:"replay",fixed:"right",width:v("clip.edit")?128:72,'
         'render:(e,s)=>(0,t.jsxs)("div",{className:I.default.actions,children:['
         'S&&(s.segment_count>0||"group"===s.kind)?(0,t.jsx)(a.default,{href:(0,y.recordingEditorHref)(s.id),className:I.default.replayLink,children:"剪辑"}):null,'
         'v("clip.edit")?(0,t.jsx)(d.Popconfirm,{title:"删除这场直播历史？",'
@@ -84,6 +85,7 @@ def test_patch_sessions_chunk_injects_delete_files_button_and_preserves_js():
     assert "delete_files=1" in patched
     assert "删原文件" in patched
     assert "确定连同磁盘原文件一起删除？" in patched
+    assert "sorter:(e,t)=>(e.started_at??0)-(t.started_at??0)" in patched
     # Idempotent
     patched2, changed2 = patch_sessions_chunk(patched)
     assert changed2 is False

@@ -86,6 +86,10 @@ _REPLACEMENT_LEGACY_ACTIONS = (
 )
 
 
+_TARGET_STARTED_AT_COL = '{title:"开播时间",dataIndex:"started_at",render:e=>new Date(e).toLocaleString()}'
+_REPLACEMENT_STARTED_AT_COL = '{title:"开播时间",dataIndex:"started_at",sorter:(e,t)=>(e.started_at??0)-(t.started_at??0),render:e=>new Date(e).toLocaleString()}'
+
+
 def patch_sessions_chunk(js: str) -> tuple[str, bool]:
     """Inject '删原文件' confirmation button beside biliup's '删除历史' button on /sessions."""
     if "删除这场直播历史？" not in js or "deleteSession" not in js or "delete_files=1" in js:
@@ -95,6 +99,8 @@ def patch_sessions_chunk(js: str) -> tuple[str, bool]:
         patched = patched.replace(_TARGET_MAIN_ACTIONS, _REPLACEMENT_MAIN_ACTIONS, 1)
         if _TARGET_LEGACY_ACTIONS in patched:
             patched = patched.replace(_TARGET_LEGACY_ACTIONS, _REPLACEMENT_LEGACY_ACTIONS, 1)
+        if _TARGET_STARTED_AT_COL in patched:
+            patched = patched.replace(_TARGET_STARTED_AT_COL, _REPLACEMENT_STARTED_AT_COL, 1)
         return patched, True
     return js, False
 
@@ -424,6 +430,11 @@ class BiliupGateway:
 
             is_ws = headers_map.get("upgrade", "").lower() == "websocket"
 
+            # 1b. Guarantee chronological started_at DESC ordering on GET /v1/sessions
+            if method == "GET" and not is_ws and path == "/v1/sessions":
+                await self._proxy_sorted_sessions(writer, query, headers_list)
+                return
+
             # 2. Intercept GET JS chunks and HTML pages for non-intrusive UI/polyfill injection
             is_js_chunk = method == "GET" and not is_ws and path.startswith("/_next/static/chunks/") and path.endswith(".js")
             is_html_nav = method == "GET" and not is_ws and not path.startswith(("/v1/", "/static/", "/_next/")) and "." not in Path(path).name
@@ -488,6 +499,69 @@ class BiliupGateway:
                     body = patched.encode("utf-8")
         out_headers = list(resp.headers.multi_items())
         await self._write_simple_response(writer, resp.status_code, out_headers, body)
+
+    async def _proxy_sorted_sessions(
+        self,
+        writer: asyncio.StreamWriter,
+        query: dict[str, list[str]],
+        headers_list: list[tuple[str, str]],
+    ) -> None:
+        fwd_headers = [
+            (k, v) for k, v in headers_list
+            if k.lower() not in {"host", "accept-encoding", "connection"}
+        ]
+        try:
+            req_page = max(1, int(query.get("page", ["1"])[0]))
+        except ValueError:
+            req_page = 1
+        try:
+            req_size = max(1, int(query.get("page_size", ["20"])[0]))
+        except ValueError:
+            req_size = 20
+
+        async with httpx.AsyncClient(trust_env=False, timeout=20.0) as client:
+            first_resp = await client.get(
+                f"{self.upstream_url}/v1/sessions?page=1&page_size=200",
+                headers=fwd_headers,
+            )
+            if first_resp.status_code != 200:
+                await self._write_simple_response(
+                    writer,
+                    first_resp.status_code,
+                    list(first_resp.headers.multi_items()),
+                    first_resp.content,
+                )
+                return
+            data = first_resp.json()
+            all_items = list(data.get("items") or [])
+            total = int(data.get("total") or len(all_items))
+            cur_page = 2
+            while len(all_items) < total:
+                nxt = await client.get(
+                    f"{self.upstream_url}/v1/sessions?page={cur_page}&page_size=200",
+                    headers=fwd_headers,
+                )
+                if nxt.status_code != 200:
+                    break
+                more = nxt.json().get("items") or []
+                if not more:
+                    break
+                all_items.extend(more)
+                cur_page += 1
+
+        all_items.sort(key=lambda item: (item.get("started_at") or 0, item.get("id") or 0), reverse=True)
+        start_idx = (req_page - 1) * req_size
+        sliced = all_items[start_idx : start_idx + req_size]
+        out_body = json.dumps(
+            {"items": sliced, "total": len(all_items), "page": req_page, "page_size": req_size},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await self._write_simple_response(
+            writer,
+            200,
+            [("Content-Type", "application/json; charset=utf-8")],
+            out_body,
+        )
 
     async def _proxy_raw_tcp(
         self,
