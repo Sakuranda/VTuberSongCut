@@ -94,7 +94,7 @@ def link_video(data: Path, draft: dict) -> Path | None:
     video = Path(draft["_video"])
     if not video.is_file() or not video.resolve().is_relative_to(data.resolve()):
         return None
-    video = publish_source(data, video)
+    video = publish_source(data, video, draft_id=draft.get("id", ""))
     folder = managed(data, "named", data / "named")
     folder.mkdir(mode=0o700, exist_ok=True)
     if folder.is_symlink():

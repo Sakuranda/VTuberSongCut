@@ -53,7 +53,7 @@ flowchart TB
 
 `characters.py` 按文件名前缀匹配角色，可从 biliup 同步主播信息。角色配置分别保存演唱者、检测模型、自动处理选项、标题模板、投稿账号和封面提示词。工程与草稿通过角色 ID 关联；历史数据可先预览再回填。
 
-`publishing.py` 管理草稿、复核和提交。投稿只接受受管的 `exports` MP4 和 `publishing` 封面，检查路径、链接与文件状态；`named` 可保留受管成片的命名硬链接。`SONGCUT_PUBLISH_STAGING` 必须独立于原片和上述目录。仅对不支持单独挂载的旧版 biliup，可在未设置暂存目录时显式启用 [只新建投稿副本的兼容模式](TRUENAS.md)，不覆盖或清理共享目录中的文件。提交前核对版本、片段、字幕样式和封面复核状态，用户确认后才交给 biliup。`submitted` 表示收到任务回执，不表示平台已发布；回执不明或提交中重启转为 `uncertain`，人工核对后再处理。
+`publishing.py` 管理草稿、复核和提交。投稿只接受受管的 `exports` MP4、旧版同一稿件的 `publishing/<稿件 ID>/video.mp4` 和 `publishing` 封面，检查路径、链接与文件状态；`named` 可保留受管成片的命名硬链接。`SONGCUT_PUBLISH_STAGING` 必须独立于原片和上述目录。仅对不支持单独挂载的旧版 biliup，可在未设置暂存目录时显式启用 [只新建投稿副本的兼容模式](TRUENAS.md)，不覆盖或清理共享目录中的文件。提交前核对版本、片段、字幕样式和封面复核状态，用户确认后才交给 biliup。`submitted` 表示收到任务回执，不表示平台已发布；回执不明或提交中重启转为 `uncertain`，人工核对后再处理。
 
 ## 原生音频分析
 

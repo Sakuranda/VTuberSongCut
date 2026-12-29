@@ -16,7 +16,7 @@ from pydantic import Field, StrictBool
 from typing import Literal
 
 from . import cover, character_backfill
-from .media_ownership import managed, private_asset, publish_source
+from .media_ownership import managed, managed_video, private_asset, publish_source
 from . import song_search, song_lyrics
 from .song_titles import (DEFAULT_TITLE, PLACEHOLDERS, TITLE_FORMAT, Song, SongEdit, apply_song,
                           filename, link_video, render_title)
@@ -220,7 +220,7 @@ def render_reason(draft, clip, defaults, data):
     if not draft or not draft.get("_video") or not Path(draft["_video"]).is_file():
         return "missing_video"
     try:
-        managed(data, "exports", Path(draft["_video"]))
+        managed_video(data, Path(draft["_video"]), draft.get("id", ""))
     except ValueError:
         return "unmanaged_video"
     if clip and _render_changed(Clip.model_validate(draft["_clip"]), clip):
@@ -782,7 +782,7 @@ class Publishing:
         if not path.is_file() or d["status"] == "preparing":
             raise KeyError(asset)
         if asset == "video":
-            path = publish_source(self.folder.parent, path)
+            path = publish_source(self.folder.parent, path, draft_id=d["id"])
             name = filename(d["title"], portable=portable)
             return FileResponse(path, filename=name, content_disposition_type="inline")
         return FileResponse(path)

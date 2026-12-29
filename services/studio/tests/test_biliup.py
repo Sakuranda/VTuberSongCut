@@ -133,6 +133,55 @@ def test_status_reuses_web_session_and_does_not_expose_credentials(site):
     assert not list(site.root.iterdir())
 
 
+def test_legacy_review_video_and_named_backup_are_scoped(site, monkeypatch, tmp_path):
+    from studio.media_ownership import publish_source
+    from studio.publishing import render_reason
+
+    ident = "a" * 32
+    data = site.api.data
+    folder = data / "publishing" / ident
+    folder.mkdir()
+    video, cover = folder / "video.mp4", folder / "cover.jpg"
+    video.write_bytes(b"review")
+    cover.write_bytes(b"cover")
+    draft = {"id": ident, "_video": str(video)}
+    assert render_reason(draft, None, None, data) == ""
+    assert render_reason(dict(draft, id="b" * 32), None, None, data) == "unmanaged_video"
+    with pytest.raises(ValueError):
+        site.api.submit(**{**site.options, "video": video})
+    named, backup = data / "named", tmp_path / "backup" / "named"
+    for parent in (named, backup):
+        parent.mkdir(parents=True)
+        (parent / "review.mp4").hardlink_to(video)
+    monkeypatch.delenv("SONGCUT_NAMED_BACKUP", raising=False)
+    with pytest.raises(ValueError, match="硬链接"):
+        publish_source(data, video, draft_id=ident)
+    monkeypatch.setenv("SONGCUT_NAMED_BACKUP", str(named))
+    with pytest.raises(ValueError, match="硬链接"):
+        publish_source(data, video, draft_id=ident)
+    monkeypatch.setenv("SONGCUT_NAMED_BACKUP", str(backup))
+    with pytest.raises(ValueError):
+        publish_source(data, backup / "review.mp4", draft_id=ident)
+    assert site.api.submit(**{**site.options, "video": video, "cover": cover})["status"] == "queued"
+    assert (site.root / site.upload["files"][0]).read_bytes() == b"review"
+    assert (backup / "review.mp4").stat().st_nlink == 3
+    (site.api.root / "unexpected.mp4").hardlink_to(video)
+    with pytest.raises(ValueError, match="硬链接"):
+        publish_source(data, video, draft_id=ident)
+
+
+def test_named_backup_cannot_authorize_raw_aliases(site, monkeypatch):
+    from studio.media_ownership import publish_source
+
+    folder = site.api.root / "named"
+    folder.mkdir()
+    video = site.options["video"]
+    (folder / "raw.mp4").hardlink_to(video)
+    monkeypatch.setenv("SONGCUT_NAMED_BACKUP", str(folder))
+    with pytest.raises(ValueError, match="重叠"):
+        publish_source(site.api.data, video)
+
+
 @pytest.mark.parametrize("kind", ["raw", "symlink", "hardlink", "cover", "staging", "outside"])
 def test_submission_never_stages_unmanaged_media(site, kind, tmp_path):
     from studio.song_titles import link_video

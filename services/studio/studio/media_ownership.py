@@ -1,6 +1,7 @@
 """Raw media is read-only. Only derived assets can cross the publish boundary."""
 import os
 from pathlib import Path
+import re
 
 
 def raw_root():
@@ -52,8 +53,15 @@ def managed(data: Path, kind: str, path: Path) -> Path:
     return resolved
 
 
-def publish_source(data: Path, path: Path, *, cover=False) -> Path:
-    source = managed(data, "publishing" if cover else "exports", path)
+def managed_video(data: Path, path: Path, draft_id: str = "") -> Path:
+    # Older manual review exports lived alongside that draft's cover.
+    if re.fullmatch(r"[0-9a-f]{32}", draft_id) and path == data / "publishing" / draft_id / "video.mp4":
+        return managed(data, "publishing", path)
+    return managed(data, "exports", path)
+
+
+def publish_source(data: Path, path: Path, *, cover=False, draft_id="") -> Path:
+    source = managed(data, "publishing", path) if cover else managed_video(data, path, draft_id)
     if source.suffix.lower() not in ({".png", ".jpeg", ".jpg"} if cover else {".mp4"}):
         raise ValueError("投稿需要受管的 MP4 成片和封面")
     if not source.is_file() or not source.stat().st_size:
@@ -61,7 +69,17 @@ def publish_source(data: Path, path: Path, *, cover=False) -> Path:
     links = source.stat().st_nlink
     if links > 1:
         named = managed(data, "named", data / "named")
-        known = sum(1 for item in named.glob("*.mp4") if not item.is_symlink() and item.samefile(source))
+        def count_names(folder):
+            return sum(1 for item in folder.glob("*.mp4") if not item.is_symlink() and item.samefile(source))
+
+        known = count_names(named)
+        backup = os.getenv("SONGCUT_NAMED_BACKUP")
+        if backup and links > known + 1 and not cover:
+            folder = Path(backup)
+            # Only count existing aliases. The backup is never an input or a write target.
+            if (folder.name == "named" and folder.is_dir() and folder == writable_root(folder)
+                    and not folder.is_relative_to(data.resolve()) and not (named.exists() and folder.samefile(named))):
+                known += count_names(folder)
         if cover or links != known + 1:
             raise ValueError("媒体存在非受管硬链接")
     return source

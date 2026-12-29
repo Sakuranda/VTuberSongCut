@@ -119,6 +119,8 @@ export SONGCUT_PORT=8765
 1. `SONGCUT_BILIUP_URL` 填 NAS 可访问的 biliup 网页根地址，不附登录信息和 `/v1`。`SONGCUT_BILIUP_MANAGE_URL` 填浏览器可访问的管理网关完整地址，留空时仅在 HTTP 工作台按当前主机和已启用的网关端口生成入口。`SONGCUT_PUBLISH_STAGING` 必须是独立可写目录，例如 `/mnt/pool/songcut-publish`；`SONGCUT_BILIUP_WORKDIR` 是同一目录在 biliup 容器内的绝对路径，例如 `/publish`。仅暂存受管成片和封面。必须确认 biliup 的 `/v1/videos` 可按文件名看到暂存成片；未配置暂存目录时默认拒绝投稿。
 
    仅当旧版 biliup 只能列出录播挂载根目录的文件时，可留空 `SONGCUT_PUBLISH_STAGING`，将 `SONGCUT_BILIUP_WORKDIR` 指向容器内该挂载点并显式设置 `SONGCUT_BILIUP_CREATE_ONLY=1`。此模式需要新建文件权限。人工确认后仅独占新建 `songcut-publish-<随机编号>` 成片与封面，不覆盖、重命名或清理任何文件。失败可能留下未写完的副本。确认两个文件已写完且成片可见后才提交。配置了独立暂存目录时始终按独立目录规则检查。
+
+   旧版手工导出的 `publishing/<稿件 ID>/video.mp4` 仅供同一稿件复用。如果历史备份保留了命名成片硬链接，可将 `SONGCUT_NAMED_BACKUP` 指向数据目录和录播目录之外、可信备份中 `named` 目录的绝对路径。此设置只核对已有硬链接，不从备份投稿或写入备份。无法解释的额外链接仍会阻止使用。
 2. 在工作台连接 biliup 网页账户。该账户需要文件查看、模板编辑、账号管理和投稿权限。B 站账号在 biliup 中添加并登录。网页连接资料保存在 `data/biliup-login.json`，限制该文件访问权限。
 3. `SONGCUT_PERFORMER` 提供默认主播名。稿件类型默认为「自制」（`copyright=1`），完全保留填写的简介文本；若改为「转载」（`copyright=2`），B 站投稿接口会强制将填写的「稿件来源」（或 `SONGCUT_SOURCE_URL`）插入简介第一行。「投稿设置」可配置账号、稿件类型、分区、标签、来源、**封面主人物设定与第一轮前置预提示词**（及选填的主人物立绘参考图，确保直播截图未出现人物时仍能稳定绘出主角）、单稿补充提示词及标题模板，如 `【{performer}】{title} · {date}`。
 4. 可选安装 Codex CLI（`codex`）或 Gemini Antigravity CLI（`agy`），放到 `bin/` 或设置 `SONGCUT_CODEX` / `SONGCUT_ANTIGRAVITY`，在工作台「账号连接」中完成 Codex 设备码授权或 Antigravity Google OAuth 无浏览器授权。若 NAS 直连 Google / OpenAI 受限，可在 `service.env` 配置 `SONGCUT_AI_PROXY`（或在「账号连接」面板填写并保存 AI 代理地址），该代理仅作用于 `codex` 与 `agy` 授权及封面生成，不影响 biliup 与国内接口。连接后可按「投稿设置」中的默认封面服务（自动选择 / Antigravity / Codex）调用对应引擎生成封面；每次 AI 生成封面后稿件均需人工确认（「确认使用此封面」），也可填写修改意见基于上一版封面与原始截图迭代重生成。如希望仅在本机处理素材，先在「投稿设置」关闭自动生成封面，复核时选「使用视频截图」。

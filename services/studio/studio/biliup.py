@@ -291,8 +291,8 @@ class Biliup:
             raise ValueError("请选择分区并填写标签")
         if scheduled_at is not None and not 7200 <= scheduled_at - int(time.time()) <= 15 * 86400:
             raise ValueError("请将定时发布时间设在 2 小时至 15 天后")
-        video = publish_source(self.data, video)
         cover = publish_source(self.data, cover, cover=True)
+        video = publish_source(self.data, video, draft_id=cover.parent.name)
         approved = {path: path.stat() for path in (video, cover)}
         # Some legacy biliup instances only list bare names in their recording
         # directory. This explicit mode can create reviewed outputs, never unlink.
@@ -334,7 +334,7 @@ class Biliup:
                 raise ValueError("投稿暂存目录已改变")
             for source_file, destination in ((cover, image), (video, movie if create_only else partial)):
                 with source_file.open("rb") as stream:
-                    publish_source(self.data, source_file, cover=source_file == cover)
+                    publish_source(self.data, source_file, cover=source_file == cover, draft_id=cover.parent.name)
                     if not os.path.samestat(approved[source_file], os.fstat(stream.fileno())):
                         raise ValueError("成片或封面已替换，请重新审核")
                     with destination.open("xb") as output:
