@@ -16,6 +16,8 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./api";
+import { RecordingPicker } from "./RecordingPicker";
+import type { Recording, Project } from "./api";
 import type {
   CharacterProfile,
   ModelCatalog,
@@ -52,6 +54,11 @@ function preferredMode(dataset: TrainingDataset): TrainingMode {
 }
 
 export function TrainingWorkspace({
+  character,
+  recordings,
+  projects,
+  onTrial,
+  onBound,
   active,
   catalog,
   characters = [],
@@ -60,6 +67,11 @@ export function TrainingWorkspace({
   onModelsChanged,
 }: {
   active: boolean;
+  character: string;
+  recordings?: Recording[];
+  projects: Project[];
+  onTrial: (id: string, model: string) => Promise<void>;
+  onBound: () => void;
   catalog: ModelCatalog | null;
   characters?: CharacterProfile[];
   modelManager: ReactNode;
@@ -73,6 +85,10 @@ export function TrainingWorkspace({
   const [jobs, setJobs] = useState<TrainingJob[]>([]);
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");
+  const [owner, setOwner] = useState("");
+  const [picker, setPicker] = useState<"reference" | ModelInfo | null>(null);
+  const [bound, setBound] = useState("");
+  const context = useRef<string | undefined>(undefined);
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -102,6 +118,33 @@ export function TrainingWorkspace({
         }
       : dataset;
   const currentJobs = jobs.filter((job) => job.dataset_id === dataset?.id);
+  const trained = currentJobs.find(
+    (job) => job.status === "succeeded" && job.model?.available,
+  )?.model;
+  const profile = characters.find((item) => item.id === dataset?.character_id);
+  const matches = (item: TrainingDataset) =>
+    !character || (item.character_id || "__unassigned__") === character;
+  useEffect(() => {
+    if (
+      !active ||
+      loading ||
+      busy ||
+      dirty ||
+      pending ||
+      context.current === character
+    )
+      return;
+    const selected = characters.find((item) => item.id === character);
+    if (character && character !== "__unassigned__" && !selected) return;
+    context.current = character;
+    setOwner(selected?.id ?? "");
+    setTarget(selected?.performer || selected?.name || "");
+    setName("");
+    setPicker(null);
+    const found = datasets.find(matches);
+    if (found && found.id !== dataset?.id) accept(found);
+    setCreating(!found);
+  }, [active, loading, busy, dirty, pending, character, characters, datasets]);
   const running = jobs.some((job) =>
     ["queued", "running"].includes(job.status),
   );
@@ -142,7 +185,8 @@ export function TrainingWorkspace({
       .then((items) => {
         if (stopped) return;
         setDatasets(items);
-        if (items.length) accept(items[0]);
+        const initial = items.find(matches);
+        if (initial) accept(initial);
       })
       .catch((err) => {
         if (!stopped) {
@@ -240,6 +284,7 @@ export function TrainingWorkspace({
       const next = await api.createTrainingDataset(
         name.trim() || target.trim(),
         target.trim(),
+        owner || undefined,
       );
       accept(next);
       setName("");
@@ -390,17 +435,25 @@ export function TrainingWorkspace({
             </label>
             {characters.length > 0 && (
               <div className="character-pills" style={{ marginBottom: 8 }}>
-                <small style={{ color: "var(--muted)" }}>快捷选择直播间人物：</small>
+                <small>训练项目归属：</small>
+                <button
+                  type="button"
+                  aria-pressed={!owner}
+                  disabled={!!busy}
+                  onClick={() => setOwner("")}
+                >
+                  未归类
+                </button>
                 {characters.map((c) => (
                   <button
                     key={c.id}
                     type="button"
                     className="character-pill"
-                    aria-pressed={target.trim() === c.performer}
+                    aria-pressed={owner === c.id}
                     disabled={!!busy}
                     onClick={() => {
-                      setTarget(c.performer);
-                      if (!name.trim()) setName(`${c.name} · 演唱检测`);
+                      setOwner(c.id);
+                      setTarget(c.performer || c.name);
                     }}
                   >
                     {characterDisplayLabel(c)}
@@ -419,7 +472,7 @@ export function TrainingWorkspace({
               />
             </label>
             <div className="train-row">
-              {creating && (
+              {creating && draft && matches(draft) && (
                 <button
                   type="button"
                   className="secondary"
@@ -456,6 +509,11 @@ export function TrainingWorkspace({
                     void operation("新建项目", async () => {
                       if (dataset) await saveChanges(dataset);
                       setPending(false);
+                      const selected = characters.find(
+                        (item) => item.id === character,
+                      );
+                      setOwner(selected?.id ?? "");
+                      setTarget(selected?.performer || selected?.name || "");
                       setCreating(true);
                     });
                   }}
@@ -470,11 +528,13 @@ export function TrainingWorkspace({
                 value={draft.id}
                 onChange={(event) => switchDataset(event.target.value)}
               >
-                {datasets.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.name}
-                  </option>
-                ))}
+                {datasets
+                  .filter((item) => matches(item) || item.id === draft.id)
+                  .map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
               </select>
               <div className="train-row">
                 <strong className="train-target" title={draft.target_name}>
@@ -484,6 +544,66 @@ export function TrainingWorkspace({
                   {draft.samples.length} 份录播
                 </span>
               </div>
+              {recordings && (
+                <>
+                  <button
+                    className="primary"
+                    disabled={!!busy}
+                    onClick={() => {
+                      if (canSwitch()) setPicker("reference");
+                    }}
+                  >
+                    从录播库选择已有录播
+                  </button>
+                  {picker && dataset && (
+                    <RecordingPicker
+                      items={recordings}
+                      dataset={dataset}
+                      projects={projects}
+                      trial={picker !== "reference"}
+                      busy={!!busy}
+                      error={error}
+                      onClose={() => setPicker(null)}
+                      onPick={(id, clips) =>
+                        void operation("选择录播", async () => {
+                          const saved = await saveChanges(dataset);
+                          if (picker !== "reference") {
+                            await onTrial(id, picker.id);
+                          } else {
+                            const next = await api.referenceRecording(
+                              saved,
+                              id,
+                              clips,
+                            );
+                            accept(next, next.samples.at(-1)?.id);
+                          }
+                          setPicker(null);
+                        })
+                      }
+                    />
+                  )}
+                </>
+              )}
+              {trained && profile && (
+                <button
+                  disabled={!!busy || profile.detector_model_id === trained.id}
+                  onClick={() =>
+                    void operation("设置默认模型", async () => {
+                      await api.updateCharacter(profile.id, {
+                        detector_model_id: trained.id,
+                      });
+                      setBound(`${profile.id}:${trained.id}`);
+                      onBound();
+                      onModelsChanged();
+                    })
+                  }
+                >
+                  {bound === `${profile.id}:${trained.id}` ||
+                  profile.detector_model_id === trained.id
+                    ? `已设为 ${profile.name} 默认模型`
+                    : `设为 ${profile.name} 默认模型`}
+                </button>
+              )}
               <input
                 hidden
                 type="file"
@@ -526,7 +646,7 @@ export function TrainingWorkspace({
                     onClick={() => upload.current?.click()}
                   >
                     <Upload size={15} />
-                    添加录播
+                    上传本地文件
                   </button>
                 </>
               )}
@@ -555,7 +675,8 @@ export function TrainingWorkspace({
                   job={currentJobs[0]}
                   disabled={!!busy}
                   onCancel={cancel}
-                  onUseModel={onUseModel}
+                  trial={!!recordings}
+                  onUseModel={recordings ? setPicker : onUseModel}
                 />
                 {currentJobs.length > 1 && (
                   <details>
@@ -566,7 +687,8 @@ export function TrainingWorkspace({
                         job={job}
                         disabled={!!busy}
                         onCancel={cancel}
-                        onUseModel={onUseModel}
+                        trial={!!recordings}
+                        onUseModel={recordings ? setPicker : onUseModel}
                       />
                     ))}
                   </details>
@@ -632,13 +754,15 @@ export function TrainingWorkspace({
                   <button
                     disabled={!!busy}
                     className="train-quiet train-remove"
-                    title="移除这份录播和标注"
-                    aria-label="移除此录播"
+                    title="从训练集移除样本与标注，不改动 NAS 原片"
+                    aria-label="移除训练样本和标注"
                     onClick={() => {
                       if (
-                        window.confirm(`移除「${sample.name}」和它的所有标注？`)
+                        window.confirm(
+                          `从训练集移除「${sample.name}」的样本与标注？不改动 NAS 原片。`,
+                        )
                       )
-                        void operation("移除录播", async () => {
+                        void operation("移除训练样本", async () => {
                           accept(
                             await api.deleteTrainingSample(dataset, sample),
                           );
@@ -693,7 +817,7 @@ export function TrainingWorkspace({
                 <strong>
                   {busy === "导入录播"
                     ? "正在导入录播…"
-                    : "拖放录播，或点击选择文件"}
+                    : "本地素材 · 拖放或点击上传"}
                 </strong>
                 <span>一份录播即可开始，也可以一次选择多份视频或音频。</span>
                 <span>MP4、FLV、MKV、MOV、WebM、MP3、WAV 等</span>

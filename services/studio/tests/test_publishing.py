@@ -57,14 +57,15 @@ def local(tmp_path, monkeypatch):
     submit = Mock(return_value=RECEIPT)
     connections = SimpleNamespace(status=lambda: status, exe="mock-codex", router=APIRouter(),
                                   lock=RLock(), close=lambda: None, bili=SimpleNamespace(submit=submit))
-    monkeypatch.setattr(publishing, "Connections", lambda data: connections)
+    monkeypatch.setattr(publishing, "Connections", lambda data, staging=None: connections)
     snap, generate = Mock(side_effect=snapshot), Mock(side_effect=artwork)
     monkeypatch.setattr(publishing.cover, "snapshot", snap)
     monkeypatch.setattr(publishing.cover, "generate", generate)
     clip = Clip(id="song", start_ms=62000, end_ms=142000, title="演唱片段 01", performer="主播")
     project = Project(id="show", name="录播", source_name="ii7-20261005-233212.flv", source_file="show.flv",
                       duration_ms=300000, clips=[clip])
-    video = tmp_path / "song.mp4"
+    video = cfg.data / "exports/song.mp4"
+    video.parent.mkdir(parents=True)
     video.write_bytes(b"export")
 
     @contextmanager
@@ -95,6 +96,87 @@ def export(client, local):
 
 def endpoint(item):
     return f"{QUEUE}/{item['id']}"
+
+
+def test_human_review_and_session_workflow(local):
+    with local.open() as client:
+        item = export(client, local)
+        assert item["review_decision"] == "pending" and not item["machine_busy"]
+        base = QUEUE + "/drafts"
+        route = f"{base}/{item['id']}/decision"
+        body = {"revision": item["revision"], "decision": "approved"}
+        approved = client.patch(route, json=body).json()
+        assert client.patch(route, json=body).status_code == 409
+        assert approved["review_decision"] == "approved"
+        edited = client.put(endpoint(item), json={**METADATA, "revision": approved["revision"]}).json()
+        assert edited["review_decision"] == "approved" and not edited["in_progress"]
+        selected = {"draft_ids": [item["id"], item["id"], "missing"]}
+        batch = client.post(base + "/batch-decision", json={**selected, "decision": "needs_trim"}).json()
+        assert len(batch["items"]) == len(batch["errors"]) == 1
+        frames = client.post(base + "/batch-use-frame-cover", json=selected).json()
+        assert frames["items"][0]["review_decision"] == "needs_trim"
+        assert not frames["items"][0]["machine_busy"]
+        session = client.get(QUEUE + "/sessions/show").json()
+        assert session["summary"]["needs_trim"] == session["summary"]["total"] == 1
+        assert not session["clips"][0]["needs_render"] and not session["drafts"][0]["render_reason"]
+        assert "remaining_s" in client.get(QUEUE).json()["song_cooldown"]
+        local.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("action,status", [("confirm_submitted", "submitted"), ("reopen_review", "review")])
+def test_uncertain_requires_explicit_resolution_without_resubmission(local, action, status):
+    with local.open() as client:
+        item = export(client, local)
+        local.submit.side_effect = BiliupSubmissionUnknown("unknown")
+        result = act(client, item, confirmed=True).json()
+        route = f"{QUEUE}/drafts/{item['id']}/resolve-uncertain"
+        body = {"revision": result["revision"], "action": action}
+        assert client.post(route, json=body).json()["status"] == status
+        assert client.post(route, json=body).status_code == 409
+        local.submit.assert_called_once()
+
+
+def test_batch_render_claims_one_and_continues_after_failure(local, monkeypatch):
+    local.project.clips.append(Clip(id="second", title="Second", start_ms=155000, end_ms=200000))
+    with local.open() as client:
+        service = client.app.state.publishing
+        service.store.create(local.project)
+        render_clip = service.media.review_video
+
+        def fail_first(project, clip, *args, **kwargs):
+            if clip.id == "song":
+                assert [draft["clip_id"] for draft in service.session("show")["drafts"]] == ["song"]
+                raise RuntimeError("first failed")
+            return render_clip(project, clip, *args, **kwargs)
+
+        monkeypatch.setattr(service.media, "review_video", fail_first)
+        response = client.post("/api/projects/show/sync", json={"revision": 0}).json()
+        assert response["synced"] == response["failed"] == 1 and response["skipped"] == 0
+        assert response["errors"][0]["clip_id"] == "song"
+        assert {row["status"] for row in response["items"]} == {"failed", "review"}
+        assert not any(row["machine_busy"] for row in response["items"])
+
+
+def test_retry_selection_does_not_cross_character_boundaries(local, monkeypatch):
+    monkeypatch.setenv("SONGCUT_SONG_MAX_RETRIES", "0")
+    with local.open() as client:
+        item = export(client, local)
+        service = client.app.state.publishing
+        monkeypatch.setattr(service.songs, "submit", Mock())
+        url = QUEUE + "/retry-songs"
+        with service.store.connect() as db:
+            row = service._read(db, item["id"])
+            row["song"] = {"status": "error", "message": "限流"}
+            row["character_id"] = "ssb"
+            service._write(db, row, "review", "")
+        assert client.post(url, json={"character_id": "__unassigned__"}).json()["queued"] == 0
+        assert client.post(url, json={"draft_ids": []}).json()["queued"] == 0
+        with service.store.connect() as db:
+            row["character_id"] = None
+            service._write(db, row, "review", "")
+        body = {"draft_ids": [item["id"]], "character_id": "__unassigned__"}
+        assert client.post(url, json=body).json()["queued"] == 1
+        service.songs.submit.assert_called_once()
 
 
 def act(client, item, operation="submit", **body):
@@ -412,14 +494,15 @@ def test_only_date_tokens_get_chinese_parentheses(local):
 
 def test_named_files_never_replace_older_versions(tmp_path):
     from studio.song_titles import link_video, filename
-    d = {"title": "【ii7】a/b | 歌词（26.11.23）", "_video": str(tmp_path/"first.mp4")}
-    (tmp_path/"first.mp4").write_bytes(b"one")
-    (tmp_path/"next.mp4").write_bytes(b"two")
+    (tmp_path / "exports").mkdir()
+    d = {"title": "【ii7】a/b | 歌词（26.11.23）", "_video": str(tmp_path/"exports/first.mp4")}
+    (tmp_path/"exports/first.mp4").write_bytes(b"one")
+    (tmp_path/"exports/next.mp4").write_bytes(b"two")
     first = link_video(tmp_path, d)
     assert link_video(tmp_path, d) == first
     separator = "｜" if os.name == "nt" else "|"
     assert first.name == f"【ii7】a／b {separator} 歌词（26.11.23）.mp4"
-    d["_video"] = str(tmp_path/"next.mp4")
+    d["_video"] = str(tmp_path/"exports/next.mp4")
     second = link_video(tmp_path, d)
     assert second != first and second.read_bytes() == b"two" and first.read_bytes() == b"one"
     assert len(filename("歌"*120+"(26.12.12)").encode()) <= 255
@@ -770,7 +853,6 @@ def test_default_copyright_is_self_made_and_ai_cover_requires_human_approval_wit
         service.covers.submit(lambda: None).result(timeout=5)
         after_cov = wait_draft_review(c, d_fresh["id"])
         assert seen_pre[-1] == ("antigravity", "主人物设定：浅金长发齐刘海，琥珀瞳色二次元少女", False)
-        # Stays in_progress after Antigravity finishes cover generation until submitted or explicitly deferred!
-        assert after_cov["in_progress"] is True
+        assert not after_cov["in_progress"] and not after_cov["machine_busy"]
         deferred = act(c, after_cov, "defer").json()
         assert deferred["in_progress"] is False

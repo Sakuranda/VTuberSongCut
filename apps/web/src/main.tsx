@@ -33,50 +33,94 @@ import { ModelSelector, ModelManager } from "./ModelControls";
 import { TrainingWorkspace } from "./TrainingWorkspace";
 import { ExportDialog, JobInfo, Modal } from "./Output";
 import { useRecording } from "./useRecording";
-import { modelForUpload } from "./editing";
+import { scopedModel } from "./editing";
 import { RecordingLibrary, useLibrary, errorText } from "./RecordingLibrary";
 import {
   characterDisplayLabel,
   matchCharacterForSource,
+  matchesCharacterFilter,
   unsyncedClips,
   DEFAULT_SUBTITLE_STYLE,
 } from "./recordings";
-import { DraftReview, PublishSettings } from "./PublishDialog";
+import { ReviewWorkspace } from "./ReviewWorkspace";
+import { ConnectionPanel } from "./ConnectionPanel";
+import { inQueue } from "./review";
+import { PublishSettings } from "./PublishDialog";
 import { GlobalSubtitleModal } from "./SubtitleStyleEditor";
 import "./styles.css";
 import "./training.css";
 
 import "./recordings.css";
 
-type Workspace = "library" | "cut" | "training";
+import "./workspace.css";
+const views = ["library", "review", "cut", "training", "settings"] as const;
+type Workspace = (typeof views)[number];
+const params = new URLSearchParams(location.search);
+const initialView = views.find((view) => view === params.get("view")) ?? null;
 function App() {
-  const [selectedWorkspace, setWorkspace] = useState<Workspace | null>(null);
-  const [publish, setPublish] = useState<Draft | "settings" | null>(null);
-  const [settingsCharId, setSettingsCharId] = useState<string | undefined>();
+  const [selectedWorkspace, setWorkspace] = useState<Workspace | null>(
+    initialView,
+  );
+  const [character, setCharacter] = useState(params.get("character") ?? "");
+  const [session, setSession] = useState(params.get("session") ?? "");
+  const [draftId, setDraftId] = useState(params.get("draft") ?? "");
+  const guard = useRef(() => true);
+  const [publish, setPublish] = useState(false);
   const [characterList, setCharacterList] = useState<CharacterProfile[]>([]);
   const [preparing, setPreparing] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [focusClip, setFocusClip] = useState<{ project: string; id: string }>();
+  const [focusClip, setFocusClip] = useState<
+    { project: string; id: string } | undefined
+  >(() =>
+    params.get("clip")
+      ? { project: params.get("project") ?? "", id: params.get("clip")! }
+      : undefined,
+  );
   const recordings = useLibrary(
     !selectedWorkspace ||
+      selectedWorkspace === "review" ||
       selectedWorkspace === "library" ||
-      !!publish ||
+      selectedWorkspace === "settings" ||
       preparing,
   );
+  const characters = recordings.publishing?.characters ?? characterList;
   const nas = recordings.catalog?.enabled;
   const workspace = selectedWorkspace ?? (nas ? "library" : "cut");
   const opening =
     !selectedWorkspace && !recordings.catalog && !recordings.error;
   const cutting = workspace === "cut" && !opening;
+  const [visitedCut, setVisitedCut] = useState(false);
+  useEffect(() => {
+    if (cutting) setVisitedCut(true);
+  }, [cutting]);
   const studio = useRecording(
     cutting,
     recordings.publishing?.items,
     recordings.refresh,
+    characters,
+    params.get("project") ?? undefined,
+    character,
   );
   const { project, locked, busy, jobs, runningJob, capabilities } = studio;
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [catalogError, setCatalogError] = useState("");
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState(params.get("clip") ?? "");
+  useEffect(() => {
+    if (opening) return;
+    const url = new URL(location.href);
+    for (const [key, value] of Object.entries({
+      view: workspace,
+      character,
+      project: project?.id ?? params.get("project"),
+      clip: selected,
+      draft: draftId,
+      session,
+    })) {
+      if (value) url.searchParams.set(key, value);
+      else url.searchParams.delete(key);
+    }
+    history.replaceState(null, "", url);
+  }, [workspace, opening, character, project?.id, selected, draftId, session]);
   const [dialog, setDialog] = useState<"export" | "jobs" | "subtitle" | null>(
     null,
   );
@@ -91,12 +135,12 @@ function App() {
   const job = runningJob || jobs[0];
   async function refreshCatalog() {
     try {
-      const [modelsRes, charsRes] = await Promise.all([
-        api.models(),
-        api.characters().catch(() => ({ items: [] as CharacterProfile[] })),
-      ]);
+      void api
+        .characters()
+        .then((result) => setCharacterList(result.items))
+        .catch(() => {});
+      const modelsRes = await api.models();
       setCatalog(modelsRes);
-      if (charsRes.items.length) setCharacterList(charsRes.items);
       setCatalogError("");
     } catch (e) {
       setCatalogError(e instanceof Error ? e.message : "无法读取模型库");
@@ -130,20 +174,28 @@ function App() {
       setCharacterList(recordings.publishing.characters);
     }
   }, [recordings.publishing?.characters]);
-  const characters = recordings.publishing?.characters ?? characterList;
-  const activeCharacter = project
-    ? matchCharacterForSource(project.source_name, characters)
-    : undefined;
+  const activeCharacter = project?.character_id
+    ? characters.find((item) => item.id === project.character_id)
+    : project
+      ? matchCharacterForSource(project.source_name, characters)
+      : characters.find((item) => item.id === character);
+  const pendingCount =
+    recordings.publishing?.items.filter(
+      (item) =>
+        inQueue(item, "pending") &&
+        matchesCharacterFilter(
+          item.character_id,
+          item.source_name,
+          character,
+          characters,
+        ),
+    ).length ?? 0;
   async function bindCharacterModel(
     charId: string,
-    nextModelId: string | null,
-    autoDetect: boolean,
+    patch: Partial<CharacterProfile>,
   ) {
     try {
-      const updated = await api.updateCharacter(charId, {
-        detector_model_id: nextModelId,
-        auto_detect: Boolean(nextModelId && autoDetect),
-      });
+      const updated = await api.updateCharacter(charId, patch);
       setCharacterList((prev) =>
         prev.map((c) => (c.id === charId ? { ...c, ...updated } : c)),
       );
@@ -152,10 +204,11 @@ function App() {
       studio.setError(errorText(err));
     }
   }
-  const pendingSync = nas
-    ? unsyncedClips(project, recordings.publishing?.items)
-    : [];
-  async function syncToLibrary(silentConflict = false) {
+  const pendingSync =
+    nas && recordings.publishing
+      ? unsyncedClips(project, recordings.publishing?.items)
+      : [];
+  async function syncToLibrary() {
     if (!nas || syncing) return;
     setSyncing(true);
     studio.setError("");
@@ -167,40 +220,40 @@ function App() {
       recordings.refresh();
       if (synced.queued > 0) await studio.refreshJobs(current.id);
     } catch (err) {
-      const isConflict =
-        typeof err === "object" &&
-        err !== null &&
-        "status" in err &&
-        (err as { status?: number }).status === 409;
-      if (!(silentConflict && isConflict)) studio.setError(errorText(err));
+      studio.setError(errorText(err));
     } finally {
       setSyncing(false);
     }
   }
   async function enterLibrary() {
-    try {
-      const current = await studio.saveCurrent();
-      if (
-        nas &&
-        current &&
-        unsyncedClips(current, recordings.publishing?.items).length > 0
-      ) {
-        await syncToLibrary(true);
-      } else {
-        recordings.refresh();
+    if (cutting) {
+      try {
+        await studio.saveCurrent();
+      } catch (err) {
+        studio.setError(errorText(err));
+        return;
       }
-      change("library");
-    } catch (err) {
-      studio.setError(errorText(err));
-      change("cut");
     }
+    change("library");
+    recordings.refresh();
   }
-  async function openRecording(id: string) {
-    if (await studio.open(id, true)) {
-      setFocusClip(undefined);
-      setSelected("");
+  async function openRecording(id: string, clipId = "", model?: string) {
+    if (await studio.open(id, true, model)) {
+      setSelected(clipId);
+      setFocusClip(clipId ? { project: id, id: clipId } : undefined);
       change("cut");
-    }
+    } else if (model) throw new Error("未能打开试切录播，请检查剪辑台提示。");
+  }
+  function review(sessionId: string, id = "") {
+    setSession(sessionId);
+    setDraftId(id);
+    change("review");
+  }
+  function train(id: string) {
+    setCharacter(id || "__unassigned__");
+    setSession("");
+    setDraftId("");
+    change("training");
   }
   async function editDraft(draft: Draft) {
     const row = recordings.catalog?.items.find(
@@ -210,7 +263,8 @@ function App() {
     if (opened) {
       setSelected(draft.clip_id);
       setFocusClip({ project: draft.project_id, id: draft.clip_id });
-      change("cut");
+      setWorkspace("cut");
+      window.scrollTo({ top: 0 });
     }
     return opened;
   }
@@ -227,7 +281,19 @@ function App() {
       const draft = data.items.find(
         (d) => d.project_id === current.id && d.clip_id === clip.id,
       );
-      setPublish(draft ?? (await api.prepareDraft(current, clip.id)));
+      const target = draft ?? (await api.prepareDraft(current, clip.id));
+      if (!draft)
+        recordings.setPublishing({ ...data, items: [target, ...data.items] });
+      if (
+        !matchesCharacterFilter(
+          target.character_id,
+          target.source_name,
+          character,
+          characters,
+        )
+      )
+        setCharacter("");
+      review(current.id, target.id);
       recordings.refresh();
     } catch (err) {
       studio.setError(errorText(err));
@@ -236,10 +302,12 @@ function App() {
     }
   }
   function closePublish() {
-    setPublish(null);
+    setPublish(false);
     recordings.refresh();
   }
   function change(next: Workspace) {
+    if (workspace === "review" && next !== workspace && !guard.current())
+      return;
     setWorkspace(next);
     window.scrollTo({ top: 0 });
   }
@@ -252,6 +320,13 @@ function App() {
     });
   }
   function useModel(model: ModelInfo) {
+    if (
+      project &&
+      !window.confirm(
+        `将「${model.name}」用于当前剪辑工程「${project.source_name}」？不会更改人物默认模型。`,
+      )
+    )
+      return;
     studio.chooseModel(model.id);
     void refreshCatalog();
     change("cut");
@@ -263,13 +338,18 @@ function App() {
       modelId={
         project
           ? project.detector_model_id
-          : modelForUpload(studio.preferred, null, catalog)
+          : scopedModel(
+              studio.preferred,
+              character,
+              activeCharacter?.detector_model_id,
+              catalog,
+            )
       }
       device={project?.detector_device ?? studio.device}
       disabled={locked || studio.conflict || studio.invalidTime || !!runningJob}
       onModel={studio.chooseModel}
       onDevice={studio.chooseDevice}
-      onTrain={() => change("training")}
+      onTrain={() => train(activeCharacter?.id ?? character)}
       onImport={library}
       onDetect={project ? () => void studio.run("detect") : undefined}
       onBindCharacterModel={bindCharacterModel}
@@ -304,6 +384,25 @@ function App() {
             </span>
             拾歌 <small>VTuber SongCut</small>
           </div>
+          <select
+            className="global-character"
+            aria-label="全局人物"
+            value={character}
+            onChange={(event) => {
+              if (!guard.current()) return;
+              setCharacter(event.target.value);
+              setSession("");
+              setDraftId("");
+            }}
+          >
+            <option value="">全部人物</option>
+            {characters.map((item) => (
+              <option value={item.id} key={item.id}>
+                {characterDisplayLabel(item)}
+              </option>
+            ))}
+            <option value="__unassigned__">未归类</option>
+          </select>
           <nav aria-label="工作区">
             {nas && (
               <button
@@ -314,12 +413,20 @@ function App() {
                 录播库
               </button>
             )}
+            {nas && (
+              <button
+                aria-current={workspace === "review" ? "page" : undefined}
+                onClick={() => change("review")}
+              >
+                复核工作站 <b>{pendingCount}</b>
+              </button>
+            )}
             <button
               aria-current={cutting ? "page" : undefined}
               onClick={() => change("cut")}
             >
               <Scissors size={17} />
-              录播切歌
+              剪辑台
             </button>
             <button
               aria-current={workspace === "training" ? "page" : undefined}
@@ -328,19 +435,24 @@ function App() {
               <MicVocal size={17} />
               模型训练
             </button>
+            <button
+              aria-current={workspace === "settings" ? "page" : undefined}
+              onClick={() => change("settings")}
+            >
+              账号与设置
+            </button>
           </nav>
           <div className="app-info">
-            <button
-              type="button"
-              className="top-link-btn"
-              onClick={() => setDialog("subtitle")}
-            >
-              <SlidersHorizontal size={15} />
-              全局字幕样式
-            </button>
-            <span className="connection" data-online={!!capabilities}>
-              {capabilities ? "服务已连接" : busy ? "连接中" : "服务未连接"}
-            </span>
+            {(recordings.error ||
+              (!busy && !capabilities) ||
+              recordings.publishing?.ready === false) && (
+              <button
+                className="health-alert"
+                onClick={() => change("settings")}
+              >
+                连接异常
+              </button>
+            )}
             <a href="/help/faq" target="_blank" rel="noreferrer">
               <CircleHelp size={16} />
               使用帮助
@@ -354,12 +466,13 @@ function App() {
             正在打开工作台…
           </p>
         )}
-        {!recordings.catalog && recordings.error && (
-          <div className="banner error" role="alert">
-            {recordings.error}
-            <button onClick={recordings.refresh}>重试连接录播库</button>
-          </div>
-        )}
+        {(!recordings.catalog || workspace !== "library") &&
+          recordings.error && (
+            <div className="banner error" role="alert">
+              {recordings.error}
+              <button onClick={recordings.refresh}>重试连接录播库</button>
+            </div>
+          )}
         {catalogError && (
           <div className="banner error" role="alert">
             {catalogError}
@@ -368,41 +481,78 @@ function App() {
         )}
         {nas && (
           <div hidden={workspace !== "library"}>
+            {pendingSync.length > 0 && (
+              <p className="banner">
+                {project?.source_name} · 有 {pendingSync.length}{" "}
+                首片段需要重新生成成片{" "}
+                <button
+                  disabled={syncing || studio.blocked}
+                  onClick={() => syncToLibrary()}
+                >
+                  重新生成成片
+                </button>
+              </p>
+            )}
             <RecordingLibrary
               library={recordings}
               blocked={!!busy || preparing}
               onOpen={openRecording}
-              onReview={(d) => {
-                setPublish(d);
-                recordings.refresh();
-              }}
-              onSettings={(charId) => {
-                setSettingsCharId(charId);
-                setPublish("settings");
-              }}
+              onReview={review}
+              onTrain={train}
+              characters={characters}
+              filter={character}
+              projects={studio.projects}
+              models={catalog}
               openError={studio.error}
             />
           </div>
         )}
-        {publish &&
-          recordings.publishing &&
-          (publish === "settings" ? (
-            <PublishSettings
+        {workspace === "review" &&
+          (recordings.publishing ? (
+            <ReviewWorkspace
+              key={character}
+              guard={guard}
               data={recordings.publishing}
-              initialCharacterId={settingsCharId}
-              catalog={catalog}
-              onClose={closePublish}
+              character={character}
+              session={session}
+              initialId={draftId}
+              onSession={setSession}
+              onSelect={setDraftId}
+              onEdit={editDraft}
               refresh={recordings.refresh}
             />
           ) : (
-            <DraftReview
-              initial={publish}
-              data={recordings.publishing}
-              onEdit={editDraft}
-              onClose={closePublish}
-              refresh={recordings.refresh}
-            />
+            <p>{recordings.error || "正在加载复核队列…"}</p>
           ))}
+        {workspace === "settings" && (
+          <section className="nas-workspace">
+            <h1>账号与设置</h1>
+            <div className="nas-actions">
+              <button onClick={() => setDialog("subtitle")}>
+                <SlidersHorizontal size={15} />
+                全局字幕样式
+              </button>
+              {nas && (
+                <button
+                  disabled={!recordings.publishing}
+                  onClick={() => setPublish(true)}
+                >
+                  人物、投稿模板与封面预设
+                </button>
+              )}
+            </div>
+            {nas && <ConnectionPanel onChange={recordings.refresh} />}
+          </section>
+        )}
+        {publish && recordings.publishing && (
+          <PublishSettings
+            data={recordings.publishing}
+            initialCharacterId={character}
+            catalog={catalog}
+            onClose={closePublish}
+            refresh={recordings.refresh}
+          />
+        )}
         <section
           className={project ? "cut-workspace" : "cut-workspace welcome"}
           hidden={!cutting}
@@ -437,7 +587,14 @@ function App() {
             <div className="banner error" role="alert">
               {studio.error}
               {!capabilities && (
-                <button onClick={() => location.reload()}>重新连接</button>
+                <button
+                  onClick={() => {
+                    recordings.refresh();
+                    void studio.reconnect();
+                  }}
+                >
+                  重新连接
+                </button>
               )}
               <button
                 aria-label="关闭错误提示"
@@ -591,7 +748,7 @@ function App() {
                     <RefreshCw size={16} />
                     {syncing
                       ? "同步中…"
-                      : `同步到录播库（${pendingSync.length}）`}
+                      : `有 ${pendingSync.length} 首片段需要重新生成成片 · 立即生成`}
                   </button>
                 )}
                 {nas && (
@@ -629,7 +786,7 @@ function App() {
                   )}
                 </div>
               )}
-              {(cutting || selectedWorkspace !== null) && (
+              {(cutting || visitedCut) && (
                 <RecordingEditor
                   key={project.id}
                   active={cutting}
@@ -683,6 +840,11 @@ function App() {
           active={workspace === "training"}
           catalog={catalog}
           characters={characters}
+          character={character}
+          recordings={recordings.catalog?.items}
+          projects={studio.projects}
+          onTrial={(id, model) => openRecording(id, "", model)}
+          onBound={recordings.refresh}
           onModelsChanged={refreshCatalog}
           onUseModel={useModel}
           modelManager={

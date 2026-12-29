@@ -102,6 +102,7 @@ export interface TrainingRegion {
   label: "target" | "other" | "speech" | "background";
 }
 export interface TrainingSample {
+  recording_id?: string;
   id: string;
   name: string;
   duration_ms: number;
@@ -112,6 +113,7 @@ export interface TrainingSample {
   preview_available?: boolean;
 }
 export interface TrainingDataset {
+  character_id?: string | null;
   id: string;
   name: string;
   target_name: string;
@@ -151,6 +153,7 @@ export interface TrainingJob {
   error: string | null;
 }
 export interface Project {
+  character_id?: string | null;
   id: string;
   revision: number;
   name: string;
@@ -185,6 +188,8 @@ export interface Capabilities {
   alignment: boolean;
 }
 export interface Recording {
+  reason_code?: string;
+  duration_ms?: number;
   id: string;
   name: string;
   size_bytes: number;
@@ -224,7 +229,13 @@ export interface Connections {
     message: string;
   };
   proxy?: string;
-  biliup: { configured: boolean; connected: boolean; message: string; gateway_port?: number };
+  biliup: {
+    configured: boolean;
+    connected: boolean;
+    message: string;
+    gateway_port?: number;
+    manage_url?: string;
+  };
 }
 export interface RecordingLibrary {
   error?: string;
@@ -256,6 +267,7 @@ export interface SongEdits {
   lyric: string;
 }
 export interface SongIdentification extends SongEdits {
+  error_code?: string | null;
   status:
     | "pending"
     | "recognizing"
@@ -278,7 +290,30 @@ export interface PublishEdits extends PublishFields {
   scheduled_at: number | null;
   revision: number;
 }
+export type Decision = "pending" | "approved" | "skipped" | "needs_trim";
+export interface Assignment {
+  project_id: string;
+  character_id: string;
+}
+export interface Evidence {
+  project_id: string;
+  character_id: string | null;
+  status: "matched" | "conflict" | "unknown";
+  evidence: string[];
+  unassigned_drafts: number;
+  draft_ids: string[];
+}
+interface BatchResult {
+  items: Draft[];
+  errors: { draft_id: string; message: string }[];
+}
 export interface Draft extends PublishEdits {
+  machine_busy?: boolean;
+  review_decision?: Decision;
+  needs_render?: boolean;
+  render_reason?: string;
+  lyrics?: Lyric[];
+  subtitle?: Subtitle;
   id: string;
   song?: SongIdentification;
   filename?: string;
@@ -288,6 +323,8 @@ export interface Draft extends PublishEdits {
   character_name?: string;
   status:
     | "preparing"
+    | "identifying"
+    | "queued_upstream"
     | "review"
     | "covering"
     | "submitting"
@@ -346,6 +383,11 @@ export interface CharacterProfile {
   preset_images?: PresetImageItem[];
 }
 export interface Publishing {
+  song_cooldown?: {
+    active: boolean;
+    remaining_s: number;
+    retry_after: number | null;
+  };
   ready: boolean;
   song_available?: boolean;
   message: string;
@@ -400,6 +442,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
             : message;
     } catch {
       /* retain status */
+    }
+    if (response.status === 401 || response.status === 403) {
+      session = undefined;
+      message += " · 请重新登录后重试，本页修改已保留。";
     }
     throw new ApiError(message, response.status);
   }
@@ -458,6 +504,7 @@ export async function uploadForm<T>(
         result = {};
       }
       if (xhr.status < 200 || xhr.status >= 300) {
+        if (xhr.status === 401 || xhr.status === 403) session = undefined;
         const fallback =
           xhr.status === 413
             ? "文件超过服务器允许的上传大小，请调整服务器限制或选择较小的文件。"
@@ -573,16 +620,15 @@ export const api = {
   uploadCharacterImage: (file: File) => {
     const body = new FormData();
     body.append("file", file);
-    return request<PresetImagesInfo>(
-      "/publishing/character-image",
-      { method: "POST", body },
-    );
+    return request<PresetImagesInfo>("/publishing/character-image", {
+      method: "POST",
+      body,
+    });
   },
   deleteCharacterImage: () =>
-    request<PresetImagesInfo>(
-      "/publishing/character-image",
-      { method: "DELETE" },
-    ),
+    request<PresetImagesInfo>("/publishing/character-image", {
+      method: "DELETE",
+    }),
   characterImage: (v = 0) => `/api/publishing/character-image?v=${v}`,
   prepareDraft: (project: Project, clip: string) =>
     post<Draft>(
@@ -600,6 +646,53 @@ export const api = {
     post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/identify`, {
       revision: draft.revision,
     }),
+  archiveRecording: (id: string, archived = true) =>
+    post<{ archived: boolean }>(
+      `/recordings/${encodeURIComponent(id)}/archive`,
+      { archived },
+    ),
+  sessionDetails: (id: string, signal?: AbortSignal) =>
+    request<{
+      clips: (Clip & { needs_render: boolean; render_reason: string })[];
+      drafts: Draft[];
+    }>(`/publishing/sessions/${encodeURIComponent(id)}`, { signal }),
+  previewAssignments: () =>
+    post<{ items: Evidence[] }>("/characters/backfill-preview"),
+  applyAssignments: (assignments: Assignment[]) =>
+    post<{ projects: number; drafts: number }>("/characters/backfill-apply", {
+      assignments,
+    }),
+  decide: (draft: Draft, decision: Decision) =>
+    request<Draft>(
+      `/publishing/drafts/${encodeURIComponent(draft.id)}/decision`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ revision: draft.revision, decision }),
+      },
+    ),
+  batchDecide: (draft_ids: string[], decision: Decision) =>
+    post<BatchResult>("/publishing/drafts/batch-decision", {
+      draft_ids,
+      decision,
+    }),
+  batchFrames: (draft_ids: string[]) =>
+    post<BatchResult>("/publishing/drafts/batch-use-frame-cover", {
+      draft_ids,
+    }),
+  resolveSubmission: (
+    draft: Draft,
+    action: "confirm_submitted" | "reopen_review",
+  ) =>
+    post<Draft>(
+      `/publishing/drafts/${encodeURIComponent(draft.id)}/resolve-uncertain`,
+      { revision: draft.revision, action },
+    ),
+  retrySongs: (scope: string[] | "__unassigned__") =>
+    post<Publishing & { queued: number }>(
+      "/publishing/retry-songs",
+      Array.isArray(scope) ? { draft_ids: scope } : { character_id: scope },
+    ),
   retryFailedSongs: (characterId = "") =>
     post<Publishing & { queued: number }>(
       `/publishing/identify-retry${characterId ? `?character_id=${encodeURIComponent(characterId)}` : ""}`,
@@ -625,10 +718,9 @@ export const api = {
         : {}),
     }),
   approveCover: (draft: Draft) =>
-    post<Draft>(
-      `/publishing/${encodeURIComponent(draft.id)}/cover-approve`,
-      { revision: draft.revision },
-    ),
+    post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/cover-approve`, {
+      revision: draft.revision,
+    }),
   deferDraft: (draft: Draft) =>
     post<Draft>(`/publishing/${encodeURIComponent(draft.id)}/defer`, {
       revision: draft.revision,
@@ -647,12 +739,7 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/lyrics/lrc`,
       { signal },
     ),
-  fetchClipLrc: (
-    projectId: string,
-    clipId: string,
-    title = "",
-    artist = "",
-  ) =>
+  fetchClipLrc: (projectId: string, clipId: string, title = "", artist = "") =>
     post<{ lrc: string; source: string }>(
       `/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/lyrics/fetch`,
       { title, artist },
@@ -692,8 +779,26 @@ export const api = {
   trainingDatasets: () => request<TrainingDataset[]>("/training/datasets"),
   trainingDataset: (id: string) =>
     request<TrainingDataset>(`/training/datasets/${id}`),
-  createTrainingDataset: (name: string, target_name: string) =>
-    post<TrainingDataset>("/training/datasets", { name, target_name }),
+  createTrainingDataset: (
+    name: string,
+    target_name: string,
+    character_id?: string,
+  ) =>
+    post<TrainingDataset>("/training/datasets", {
+      name,
+      target_name,
+      character_id,
+    }),
+  referenceRecording: (
+    dataset: TrainingDataset,
+    recording_id: string,
+    import_project_clips: boolean,
+    split: TrainingSample["split"] = "train",
+  ) =>
+    post<TrainingDataset>(
+      `/training/datasets/${encodeURIComponent(dataset.id)}/samples/from-recording`,
+      { recording_id, revision: dataset.revision, split, import_project_clips },
+    ),
   uploadTrainingSample: (
     dataset: TrainingDataset,
     file: File,

@@ -10,6 +10,21 @@ from .ports import SingingDetector
 from .adapters.media import FFmpegMedia
 from .adapters.lyrics import parse_lrc
 from .scene_filter import filter_clips
+from .suggestions import filter_detection
+from .media_ownership import preview_allowed
+
+
+def check_detection(original, current):
+    if (original.source_file, original.detector_model_id) != (current.source_file, current.detector_model_id):
+        raise ConflictError("检测期间素材或模型已变化，请重新检测")
+
+
+def source_stamp(path):
+    try:
+        stat = Path(path).stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+    except FileNotFoundError:
+        return None
 
 
 def _identity(path: Path):
@@ -50,19 +65,25 @@ class Studio:
         default_performer: str = "",
     ):
         project = self.store.get(ident)
+        if model_info and model_info.get("model_id") and model_info["model_id"] != project.detector_model_id:
+            raise ConflictError("模型已变化，请重新检测")
+        stamp = source_stamp(project.source_file)
         selected_detector = detector or self.detector
         if selected_detector is None:
             raise ValueError("请先选择主播声线模型")
         def operation(job_id):
             clips = selected_detector.detect(Path(project.source_file), self.data / "jobs" / job_id, project.duration_ms)
             if project.has_video and use_scene_filter:
-                clips = filter_clips(Path(project.source_file), clips)
+                clips = filter_detection(Path(project.source_file), clips, self.data / "jobs" / job_id, filter_clips)
             if default_performer:
                 for clip in clips:
                     if not clip.performer.strip():
                         clip.performer = default_performer
             # Keep manual edits: append to the newest revision, still reject concurrent writes.
             current = self.store.get(ident)
+            check_detection(project, current)
+            if stamp != source_stamp(current.source_file):
+                raise ConflictError("检测期间素材已变化，请重新检测")
             previous_count = len(current.clips)
             for clip in clips:
                 # Re-running detection should not duplicate already reviewed matching spans.
@@ -81,6 +102,8 @@ class Studio:
 
     def preview(self, ident: str, *, force=False):
         project = self.store.get(ident)
+        if not preview_allowed(Path(project.source_file)):
+            raise ValueError("原始录播禁止生成整场预览副本")
         if not force and (path := preview_path(project, verified=True)):
             previous = self.store.get_job(path.parent.name)
             if (previous and previous.project_id == ident and previous.kind == "preview"

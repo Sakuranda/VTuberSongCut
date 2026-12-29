@@ -31,7 +31,7 @@ class JobRunner:
                 raise ConflictError("这个项目已有任务在处理，请稍后再试")
             yield
 
-    def submit(self, project_id: str, kind: str, operation, input_revision: int | None = None, model_info: dict | None = None) -> Job:
+    def submit(self, project_id: str, kind: str, operation, input_revision: int | None = None, model_info: dict | None = None, *, wait=False) -> Job:
         with self.reserve(project_id):
             job = Job(project_id=project_id, kind=kind, input_revision=input_revision, **(model_info or {}))
             self.store.save_job(job)
@@ -52,10 +52,22 @@ class JobRunner:
                 job.status, job.message = "failed", str(exc)[-2000:]
             finally:
                 with self.lock:
-                    self.store.save_job(job)
-                    self._jobs.pop(job.id, None)
-                    self.active.discard(project_id)
-        self.pool.submit(run)
+                    try:
+                        self.store.save_job(job)
+                    finally:
+                        self._jobs.pop(job.id, None)
+                        self.active.discard(project_id)
+        try:
+            future = self.pool.submit(run)
+        except Exception:
+            with self.lock:
+                self._jobs.pop(job.id, None)
+                self.active.discard(project_id)
+                job.status, job.message = "failed", "无法启动任务"
+                self.store.save_job(job)
+            raise
+        if wait:
+            future.result()
         return job
 
     def update_progress(self, job_id: str, progress: float, message: str | None = None):

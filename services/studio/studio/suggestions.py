@@ -1,5 +1,6 @@
 """Optional listening cues from an existing AutoSlicer run. No writes or inference."""
 import json
+import logging
 from pathlib import Path
 
 from .domain import Clip, Job, Project
@@ -47,20 +48,37 @@ def _cues(probabilities, duration_ms, occupied):
     return sorted(ranked[:MAX_CUES], key=lambda row: row[1])
 
 
-def review_suggestions(project: Project, history: list[Job], jobs: Path) -> dict:
+def filter_detection(source, clips, folder, apply_filter):
+    kept = apply_filter(source, clips)
+    removed = [[clip.start_ms, clip.end_ms] for clip in clips if clip not in kept]
+    if removed and folder.is_dir():
+        try:
+            (folder / "scene-filtered.json").write_text(json.dumps(removed))
+        except OSError:
+            logging.getLogger(__name__).warning("Cannot save filtered suggestions for %s", folder.name)
+    return kept
+
+
+def review_suggestions(project: Project, history: list[Job], jobs: Path, use_scene_filter=True) -> dict:
+    missing = False
     source = Path(project.source_file)
     for job in history:
-        if job.kind != "detect" or job.status != "succeeded" or job.project_id != project.id:
+        if job.kind != "detect" or job.project_id != project.id:
             continue
-        if job.model_id != project.detector_model_id:
-            return dict(items=[], message="已切换模型，请用当前模型检测一次再查漏。")
         folder = jobs / job.id
+        if job.status != "succeeded" and not (folder / "detection-complete").is_file():
+            continue
         meta = folder / f"{source.stem}.segments.json"
         scores = folder / f"{source.stem}.probs.npy"
         # A resumed NAS export can finish without running detection again.
-        if scores.exists() or meta.exists():
+        if scores.is_file():
+            if job.model_id != project.detector_model_id:
+                return dict(items=[], message="已切换模型，请用当前模型检测一次再查漏。")
             break
+        missing |= meta.exists()
     else:
+        if missing:
+            return dict(items=[], message="分析文件缺失，请重新检测演唱。")
         return dict(items=[], message="没有可用的检测记录，请先检测演唱。")
 
     try:
@@ -84,8 +102,18 @@ def review_suggestions(project: Project, history: list[Job], jobs: Path) -> dict
     cues = _cues(p, project.duration_ms, occupied)
     clips = [Clip(start_ms=a, end_ms=b) for _, a, b, _ in cues]
     listen = {clip.id: row[3] for clip, row in zip(clips, cues)}
-    if project.has_video:
+    if project.has_video and use_scene_filter:
         clips = filter_clips(source, clips)
     items = [dict(start_ms=c.start_ms, end_ms=c.end_ms, listen_ms=listen[c.id]) for c in clips]
+    filtered = folder / "scene-filtered.json"
+    if filtered.is_file():
+        try:
+            for start, end in json.loads(filtered.read_text()):
+                if 0 <= start < end <= project.duration_ms and not any(
+                        start < clip.end_ms and end > clip.start_ms for clip in project.clips):
+                    items.append(dict(start_ms=start, end_ms=end, listen_ms=start, reason_code="scene_filtered"))
+        except (OSError, ValueError, TypeError):
+            pass
+    items.sort(key=lambda item: item["start_ms"])
     return dict(items=items, message="以下时段可能有演唱，试听后可手动添加。" if items else
                 "没有发现其他持续演唱的线索。仍可拖选波形添加片段。")

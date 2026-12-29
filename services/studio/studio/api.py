@@ -32,6 +32,7 @@ from .training import TrainingService, normalize_settings
 from .recordings import Recordings
 from .scene_filter import filter_clips
 from .suggestions import review_suggestions
+from .media_ownership import preview_allowed, writable_root
 
 
 MEDIA_SUFFIXES = {".mp4", ".flv", ".mkv", ".mov", ".webm", ".avi", ".ts", ".m4v",
@@ -74,7 +75,15 @@ class UpdateSubtitles(Record):
     bold: bool = False
 
 
+class RecordingSample(Record):
+    recording_id: str
+    revision: int
+    split: Literal["train", "validation"] = "train"
+    import_project_clips: bool = False
+
+
 class CreateDataset(Record):
+    character_id: str | None = None
     name: str
     target_name: str
 
@@ -99,12 +108,15 @@ class StartTraining(Record):
 def create_app(settings: Settings | None = None):
     server = ServerConfig.load()
     config = settings or Settings.load()
+    writable_root(config.data)
+    for subdir in ("media", "jobs", "training", "training/uploads", "training/previews", "models/managed"):
+        writable_root(config.data / subdir)
     store = Store(config.data / "studio.sqlite3")
     runner = JobRunner(store)
     media = FFmpegMedia(subtitle_defaults=store.subtitle_defaults)
     library = ModelLibrary(config, store)
     studio = Studio(config.data, store, runner, None, media)
-    training = TrainingService(config, store, register_model=lambda path, metadata:
+    training = TrainingService(config, store, library=library, register_model=lambda path, metadata:
         library.register_file(path, f"{metadata['target_name']} · 训练模型", "trained", metadata).model_dump())
     compute_lock = Lock()
     token = secrets.token_urlsafe(32)
@@ -281,7 +293,7 @@ def create_app(settings: Settings | None = None):
             device = library.resolve_device(project.detector_device)
             detector = AutoSlicerDetector(config.upstream, checkpoint, device, config.model_python, media.ffmpeg,
                                           postprocess=info.metadata.get("songcut_postprocess"))
-            matched_char = characters.match_filename(project.source_name)
+            matched_char = characters.get(project.character_id) if project.character_id else characters.match_filename(project.source_name)
             return studio.detect(
                 ident,
                 detector,
@@ -380,7 +392,8 @@ def create_app(settings: Settings | None = None):
     def suggestions(ident: str):
         project = store.get(ident)
         history = store.jobs(limit=None, project_id=ident)
-        return review_suggestions(project, history, config.data / "jobs")
+        char = characters.get(project.character_id) if project.character_id else characters.match_filename(project.source_name)
+        return review_suggestions(project, history, config.data / "jobs", char.use_scene_filter if char else True)
 
     @app.get("/api/training/datasets/{dataset_id}/samples/{sample_id}/waveform")
     def training_waveform(dataset_id: str, sample_id: str) -> list[int]:
@@ -402,11 +415,11 @@ def create_app(settings: Settings | None = None):
         return FileResponse(config.data / "jobs" / job_id / filename, filename=download)
 
     @app.get("/api/models")
-    def models():
-        items = library.list()
-        runtime = library.runtime()
+    def models(refresh: bool = False):
+        items = library.list(seed=False)
+        runtime = library.runtime_status(refresh)
         return {"models": items, "default_model_id": recordings.model_id or None,
-                "devices": runtime["devices"], "engine_ready": runtime["engine_ready"],
+                "engine_probing": runtime["engine_probing"], "devices": runtime["devices"], "engine_ready": runtime["engine_ready"],
                 "engine_error": runtime["engine_error"] or library.seed_error}
 
     @app.post("/api/models/upload", status_code=201)
@@ -434,6 +447,7 @@ def create_app(settings: Settings | None = None):
         return FileResponse(path, filename="voice-model.pt", media_type="application/octet-stream")
 
     def dataset_view(dataset):
+        dataset.setdefault("character_id", None)
         for sample in dataset["samples"]:
             sample["preview_available"] = (config.data / "training/previews" / (sample["id"] + ".mp4")).is_file()
         return dataset
@@ -444,7 +458,7 @@ def create_app(settings: Settings | None = None):
 
     @app.post("/api/training/datasets", status_code=201)
     def create_dataset(body: CreateDataset):
-        return dataset_view(training.create_dataset(body.name, body.target_name))
+        return dataset_view(training.create_dataset(body.name, body.target_name, body.character_id))
 
     @app.get("/api/training/datasets/{dataset_id}")
     def dataset(dataset_id: str):
@@ -471,6 +485,24 @@ def create_app(settings: Settings | None = None):
         finally:
             file.file.close()
 
+    @app.post("/api/training/datasets/{dataset_id}/samples/from-recording", status_code=201)
+    def reference_recording(dataset_id: str, body: RecordingSample):
+        if training.get_dataset(dataset_id)["revision"] != body.revision:
+            raise ConflictError("数据集已更新，请重新载入")
+        path = recordings.reference(body.recording_id)
+        try:
+            project = store.get(body.recording_id)
+        except KeyError:
+            project = None
+        if project and Path(project.source_file) != path:
+            raise ConflictError("录播项目素材已变化")
+        duration = project.duration_ms if project else media.probe(path)[0]
+        regions = []
+        if project and body.import_project_clips:
+            regions = [dict(start_ms=clip.start_ms, end_ms=clip.end_ms, label="target") for clip in project.clips]
+        return dataset_view(training.add_sample(dataset_id, path, path.name, duration, split=body.split,
+                            expected_revision=body.revision, recording_id=body.recording_id, regions=regions))
+
     @app.put("/api/training/datasets/{dataset_id}/samples/{sample_id}")
     def update_sample(dataset_id: str, sample_id: str, body: UpdateSample):
         return dataset_view(training.update_sample(dataset_id, sample_id, body.model_dump(exclude={"revision"}), body.revision))
@@ -492,6 +524,8 @@ def create_app(settings: Settings | None = None):
         sample = next((s for s in training.get_dataset(dataset_id)["samples"] if s["id"] == sample_id), None)
         if not sample:
             raise KeyError(sample_id)
+        if not preview_allowed(Path(sample["path"])):
+            raise ValueError("原始录播禁止生成整场预览副本")
         project_id = "training-media:" + sample_id
         preview = config.data / "training/previews" / (sample_id + ".mp4")
         if preview.is_file():

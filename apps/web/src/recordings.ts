@@ -73,12 +73,14 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleDefaults = {
   bold: false,
 };
 
-export const SUBTITLE_LAYOUT_LABELS: Record<SubtitleDefaults["layout"], string> =
-  {
-    single: "单行字幕",
-    double: "双行预告",
-    ktv: "左右双行（KTV）",
-  };
+export const SUBTITLE_LAYOUT_LABELS: Record<
+  SubtitleDefaults["layout"],
+  string
+> = {
+  single: "单行字幕",
+  double: "双行预告",
+  ktv: "左右双行（KTV）",
+};
 
 export const SUBTITLE_POSITION_LABELS: Record<SubtitlePosition, string> = {
   bottom_center: "底部居中",
@@ -193,6 +195,8 @@ export const rowStatus: Record<Recording["status"], string> = {
   failed: "处理失败",
 };
 export const draftStatus: Record<Draft["status"], string> = {
+  identifying: "识曲中",
+  queued_upstream: "已提交",
   preparing: "准备成片",
   covering: "生成封面",
   review: "待复核",
@@ -204,14 +208,18 @@ export const draftStatus: Record<Draft["status"], string> = {
 export const activeRecording = (item: Recording) =>
   ["recording", "queued", "detecting", "exporting"].includes(item.status);
 export const activeDraft = (d: Draft) =>
-  ["preparing", "covering", "submitting"].includes(d.status);
+  d.machine_busy ??
+  ["preparing", "identifying", "covering", "submitting"].includes(d.status);
 export const finalDraft = (d: Draft) =>
-  ["submitting", "submitted", "uncertain"].includes(d.status);
+  ["submitting", "submitted", "queued_upstream", "uncertain"].includes(
+    d.status,
+  );
 export const inProgressDraft = (d: Draft) =>
-  d.status !== "submitted" &&
-  (activeDraft(d) ||
-    songState(d) === "recognizing" ||
-    Boolean(d.in_progress));
+  !["submitted", "queued_upstream"].includes(d.status) &&
+  (d.machine_busy ??
+    (activeDraft(d) ||
+      songState(d) === "recognizing" ||
+      Boolean(d.in_progress)));
 
 export function draftBadge(d: Draft): { state: string; label: string } {
   if (d.status === "review" && d.cover_review_required) {
@@ -235,11 +243,17 @@ export function unsyncedClips(project: Project | null, drafts: Draft[] = []) {
     if (!d) return true;
     if (activeDraft(d) || finalDraft(d) || songState(d) === "recognizing")
       return false;
+    if (d.needs_render !== undefined) return d.needs_render;
+    if (d.render_reason !== undefined) return !!d.render_reason;
     return (
       !d.has_video ||
+      d.subtitle_stale ||
       d.start_ms !== clip.start_ms ||
       d.end_ms !== clip.end_ms ||
-      d.clip_title !== clip.title
+      (d.lyrics !== undefined &&
+        JSON.stringify(d.lyrics) !== JSON.stringify(clip.lyrics)) ||
+      (d.subtitle !== undefined &&
+        JSON.stringify(d.subtitle) !== JSON.stringify(clip.subtitle))
     );
   });
 }
@@ -272,7 +286,7 @@ export function reviewIssue(
   const clip = project.clips.find((c) => c.id === d.clip_id);
   if (!clip) return "原片段已移除，请返回剪辑台检查。";
   if (
-    d.project_revision !== project.revision ||
+    (d.needs_render ?? d.project_revision !== project.revision) ||
     clip.start_ms !== d.start_ms ||
     clip.end_ms !== d.end_ms
   )

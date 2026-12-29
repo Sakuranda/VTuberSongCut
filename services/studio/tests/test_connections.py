@@ -27,12 +27,13 @@ def test_login_replacement_preserves_previous_credentials_and_refresh(tmp_path, 
         return httpx.Response(200, json=account)
 
     monkeypatch.setenv("SONGCUT_BILIUP_URL", "http://test.invalid")
-    monkeypatch.setenv("SONGCUT_RECORDINGS", str(tmp_path))
+    (tmp_path / "recordings").mkdir()
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(tmp_path / "recordings"))
     monkeypatch.setenv("SONGCUT_CODEX", "missing-program")
     monkeypatch.setenv("SONGCUT_ANTIGRAVITY", "missing-agy-program")
     monkeypatch.setenv("SONGCUT_SERVER", "0")
     real = connections.Biliup
-    monkeypatch.setattr(connections, "Biliup", lambda login: real(login=login, transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(connections, "Biliup", lambda **kwargs: real(**kwargs, transport=httpx.MockTransport(handle)))
     cfg = Settings(tmp_path, tmp_path/"data", tmp_path/"src", tmp_path/"model")
     with TestClient(create_app(cfg)) as client:
         client.headers["x-studio-token"] = client.get("/api/session").json()["token"]
@@ -51,6 +52,13 @@ def test_login_replacement_preserves_previous_credentials_and_refresh(tmp_path, 
         assert bad.status_code == 422 and json.loads(file.read_text()) == body
         account.append({"id": 3, "platform": "bilibili-cookies", "value": "secret"})
         assert client.get("/api/connections").json()["biliup"]["connected"]
+        monkeypatch.setenv("SONGCUT_BILIUP_GATEWAY_PORT", "19158")
+        monkeypatch.setenv("SONGCUT_BILIUP_MANAGE_URL", "https://manage.example/")
+        assert client.get("/api/connections").json()["biliup"]["manage_url"] == "https://manage.example/"
+        monkeypatch.delenv("SONGCUT_BILIUP_MANAGE_URL")
+        assert client.get("/api/connections").json()["biliup"]["manage_url"] == "http://testserver:19158/"
+        monkeypatch.setenv("SONGCUT_BILIUP_GATEWAY_PORT", "0")
+        assert client.get("/api/connections").json()["biliup"]["manage_url"] == ""
         assert client.get("/api/publishing").json()["accounts"] == [{"id":"3", "name":"账号 #3"}]
         assert client.post("/api/connections/codex/start").status_code == 422
         assert client.post("/api/connections/antigravity/start").status_code == 422
@@ -117,7 +125,8 @@ exit 2
     monkeypatch.setenv("SONGCUT_CODEX", "missing-codex")
     monkeypatch.setenv("SONGCUT_ANTIGRAVITY", str(exe))
     monkeypatch.delenv("SONGCUT_BILIUP_URL", raising=False)
-    monkeypatch.setenv("SONGCUT_RECORDINGS", str(tmp_path))
+    (tmp_path / "recordings").mkdir()
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(tmp_path / "recordings"))
     monkeypatch.setenv("SONGCUT_SERVER", "0")
     cfg = Settings(tmp_path, tmp_path / "data", tmp_path / "src", tmp_path / "model")
     with TestClient(create_app(cfg)) as client:
@@ -163,7 +172,8 @@ exit 1
     exe.chmod(0o700)
     monkeypatch.setenv("SONGCUT_CODEX", "missing-codex")
     monkeypatch.setenv("SONGCUT_ANTIGRAVITY", str(exe))
-    monkeypatch.setenv("SONGCUT_RECORDINGS", str(tmp_path))
+    (tmp_path / "recordings").mkdir()
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(tmp_path / "recordings"))
     monkeypatch.setenv("SONGCUT_SERVER", "0")
     cfg = Settings(tmp_path, tmp_path / "data", tmp_path / "src", tmp_path / "model")
     with TestClient(create_app(cfg)) as client:

@@ -15,6 +15,12 @@ import hmac
 from importlib.util import find_spec
 import io
 import logging
+import json
+import math
+from email.utils import parsedate_to_datetime
+from tempfile import NamedTemporaryFile
+from .runtime import data_root, resource_root
+from .media_ownership import writable_root
 import os
 from pathlib import Path
 import re
@@ -38,8 +44,52 @@ _serial = threading.Lock()
 _next_request = 0.0
 _limited_until = 0.0
 _endpoint_cooldown: dict[str, float] = {}
-_rate_limited_endpoints: set[str] = set()
 _provider_cooldown: dict[str, float] = {}
+
+
+def _cooldown_file():
+    return data_root(resource_root()) / "song-cooldown.json"
+
+
+def _saved_limit():
+    try:
+        saved = json.loads(_cooldown_file().read_text())
+        deadline = float(saved["retry_after"])
+        if math.isfinite(deadline):
+            return deadline, max(0, int(saved["attempt"]))
+        return 0, 0
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return 0, 0
+
+
+def get_cooldown_status():
+    deadline, _ = _saved_limit()
+    remaining = math.ceil(max(0, deadline - time.time(), _limited_until - time.monotonic()))
+    return dict(active=remaining > 0, remaining_s=remaining,
+                retry_after=round(time.time() + remaining) if remaining else None,
+                reason="rate_limited" if remaining else "")
+
+
+def _rate_limit(retry):
+    global _limited_until
+    now = time.time()
+    previous, attempt = _saved_limit()
+    attempt = min(4, attempt + 1) if previous and previous > now - 3600 else 0
+    try:
+        seconds = int(retry) if retry.isdecimal() and len(retry) <= 9 else parsedate_to_datetime(retry[:128]).timestamp() - now
+        if seconds <= 0:
+            raise ValueError
+    except (ValueError, TypeError, OverflowError, OSError):
+        seconds = (120, 300, 600, 1200, 1800)[attempt]
+    _limited_until = time.monotonic() + seconds
+    try:
+        path = _cooldown_file()
+        writable_root(path.parent).mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+            json.dump(dict(host="amp.shazam.com", retry_after=now + seconds, attempt=attempt), stream)
+        Path(stream.name).replace(path)
+    except (OSError, ValueError):
+        log.warning("Cannot persist Shazam cooldown")
 
 
 def configured_shazam_endpoints() -> list[str]:
@@ -101,8 +151,8 @@ def cooldown_remaining() -> float:
     waits: list[float] = []
     for name in configured_providers():
         if name == "shazam" and find_spec("shazamio") is not None:
-            if _limited_until > now:
-                waits.append(_limited_until - now)
+            if (delay := get_cooldown_status()["remaining_s"]):
+                waits.append(delay)
                 continue
             eps = configured_shazam_endpoints()
             ep_waits = [max(0.0, _endpoint_cooldown.get(ep, 0.0) - now) for ep in eps]
@@ -188,7 +238,7 @@ class _Signatures:
         self.client = client
 
     async def request(self, method, url, *, headers, json, **kwargs):
-        global _next_request, _limited_until
+        global _next_request
         signature = json.get("signature", {})
         uri = signature.get("uri", "")
         if (method != "POST" or not url.startswith("https://amp.shazam.com/")
@@ -204,54 +254,41 @@ class _Signatures:
             candidates = [(ep, _rewrite_shazam_url(url, ep))
                           for ep in all_eps if _endpoint_cooldown.get(ep, 0.0) <= now]
             if not candidates:
-                earliest = min((_endpoint_cooldown.get(ep, now + 60.0) for ep in all_eps), default=now + 60.0)
-                if all(ep in _rate_limited_endpoints for ep in all_eps):
-                    _limited_until = max(_limited_until, earliest)
-                    raise _LookupError("识曲服务限流，请稍后重试")
                 raise _LookupError("连接识曲服务失败，请检查网络后重试")
         else:
             candidates = [("default", url)]
 
         last_error = "连接识曲服务失败，请检查网络后重试"
-        saw_rate_limit = False
         for ep_idx, (ep_key, target_url) in enumerate(candidates):
+            if httpx.URL(target_url).host == "amp.shazam.com" and get_cooldown_status()["active"]:
+                raise _LookupError("识曲服务限流，请稍后重试")
             for attempt in range(2):
                 await asyncio.sleep(max(0, _next_request - time.monotonic()))
                 _next_request = time.monotonic() + REQUEST_INTERVAL
                 try:
                     response = await self.client.post(target_url, headers=headers, json=payload)
-                except httpx.TransportError:
+                except httpx.TransportError as exc:
                     if not attempt:
                         await asyncio.sleep(1.5)
                         continue
                     if is_discovery:
                         _endpoint_cooldown[ep_key] = time.monotonic() + 45.0
-                        _rate_limited_endpoints.discard(ep_key)
                         if ep_idx + 1 < len(candidates):
                             log.warning("Shazam endpoint %s unreachable, switching to %s", ep_key, candidates[ep_idx + 1][0])
-                    last_error = "连接识曲服务失败，请检查网络后重试"
+                    last_error = "识曲服务超时" if isinstance(exc, httpx.TimeoutException) else "连接识曲服务失败，请检查网络后重试"
                     break
                 if response.status_code == 429:
-                    retry = response.headers.get("Retry-After", "").strip()
-                    seconds = int(retry) if len(retry) <= 6 and retry.isdecimal() else 60
-                    until = time.monotonic() + min(3600, max(60, seconds))
-                    saw_rate_limit = True
-                    if not is_discovery:
-                        _limited_until = until
-                        raise _LookupError("识曲服务限流，请稍后重试")
-                    _endpoint_cooldown[ep_key] = until
-                    _rate_limited_endpoints.add(ep_key)
-                    if ep_idx + 1 < len(candidates):
-                        log.warning("Shazam endpoint %s rate-limited (429), switching to %s", ep_key, candidates[ep_idx + 1][0])
-                    last_error = "识曲服务限流，请稍后重试"
-                    break
+                    if httpx.URL(target_url).host == "amp.shazam.com":
+                        _rate_limit(response.headers.get("Retry-After", "").strip())
+                    else:
+                        _endpoint_cooldown[ep_key] = time.monotonic() + 120
+                    raise _LookupError("识曲服务限流，请稍后重试")
                 if response.status_code >= 500 and not attempt:
                     await asyncio.sleep(1.5)
                     continue
                 if not response.is_success:
                     if is_discovery:
                         _endpoint_cooldown[ep_key] = time.monotonic() + 45.0
-                        _rate_limited_endpoints.discard(ep_key)
                         if ep_idx + 1 < len(candidates):
                             log.warning("Shazam endpoint %s HTTP %s, switching to %s",
                                         ep_key, response.status_code, candidates[ep_idx + 1][0])
@@ -259,22 +296,23 @@ class _Signatures:
                     break
                 if is_discovery:
                     _endpoint_cooldown.pop(ep_key, None)
-                    _rate_limited_endpoints.discard(ep_key)
                 return response.json()
 
-        if is_discovery and saw_rate_limit:
-            all_eps = configured_shazam_endpoints()
-            now = time.monotonic()
-            if all(_endpoint_cooldown.get(ep, 0.0) > now and ep in _rate_limited_endpoints for ep in all_eps):
-                _limited_until = min(_endpoint_cooldown[ep] for ep in all_eps)
-                raise _LookupError("识曲服务限流，请稍后重试")
         raise _LookupError(last_error)
 
 
 def _result(status, message, candidates=None):
     suggestions = candidates or []
     first = suggestions[0] if status == "matched" else {}
-    return dict(status=status, title=first.get("title", ""), artist=first.get("artist", ""),
+    code = {"unknown": "no_match", "uncertain": "conflicting_matches" if len(suggestions) > 1 else "weak_match",
+            "error": "provider_error"}.get(status)
+    if "限流" in message:
+        code = "rate_limited"
+    elif "超时" in message:
+        code = "network_timeout"
+    elif "连接识曲" in message:
+        code = "network_error"
+    return dict(status=status, error_code=code, title=first.get("title", ""), artist=first.get("artist", ""),
                 message=message, candidates=suggestions)
 
 
@@ -351,6 +389,8 @@ async def _identify_shazam(path, duration_ms, ffmpeg, shazam, sample_cache=None)
                         if (not isinstance(track, dict) or not isinstance(track.get("title"), str)
                                 or not track["title"].strip() or not isinstance(track.get("subtitle") or "", str)):
                             raise _LookupError("识曲结果缺少有效歌名，请稍后重试")
+                    except (TimeoutError, httpx.TimeoutException):
+                        return _aggregate(hits, "识曲服务超时，请稍后重试"), hits
                     except _LookupError as exc:
                         return _aggregate(hits, str(exc)), hits
                     except Exception:
@@ -590,9 +630,6 @@ def identify(path: Path, duration_ms: int, ffmpeg: str = "ffmpeg") -> dict:
         return _result("error", "未安装识曲组件，请安装 shazamio==0.9.0")
 
     with _serial:
-        if _limited_until == 0:
-            _endpoint_cooldown.clear()
-            _rate_limited_endpoints.clear()
         sample_cache: dict[tuple[int, bool], bytes] = {}
         accumulated_hits: list = []
         collected_candidates: list[dict] = []
@@ -602,7 +639,7 @@ def identify(path: Path, duration_ms: int, ffmpeg: str = "ffmpeg") -> dict:
             if name == "shazam":
                 if not has_shazam:
                     continue
-                if _limited_until > time.monotonic():
+                if get_cooldown_status()["active"]:
                     last_result = _result("error", "识曲服务限流，请稍后重试")
                     continue
                 try:

@@ -15,7 +15,8 @@ from fastapi.responses import FileResponse
 from pydantic import Field, StrictBool
 from typing import Literal
 
-from . import cover
+from . import cover, character_backfill
+from .media_ownership import managed, private_asset, publish_source
 from . import song_search, song_lyrics
 from .song_titles import (DEFAULT_TITLE, PLACEHOLDERS, TITLE_FORMAT, Song, SongEdit, apply_song,
                           filename, link_video, render_title)
@@ -178,15 +179,67 @@ class Submit(Revision):
     confirmed: StrictBool
 
 
+Decision = Literal["pending", "approved", "skipped", "needs_trim"]
+
+
+class Review(Revision):
+    decision: Decision
+
+
+class Batch(Record):
+    draft_ids: list[str]
+
+
+class BatchReview(Batch):
+    decision: Decision
+
+
+class RetrySongs(Record):
+    draft_ids: list[str] | None = None
+    character_id: str = ""
+
+
+class Resolution(Revision):
+    action: Literal["confirm_submitted", "reopen_review"]
+
+
+class Assignment(Record):
+    project_id: str
+    character_id: str
+
+
+class Backfill(Record):
+    assignments: list[Assignment]
+
+
+def machine_busy(draft):
+    return bool(draft.get("_identifying") or draft["status"] in {"preparing", "identifying", "covering", "submitting"})
+
+
+def render_reason(draft, clip, defaults, data):
+    if not draft or not draft.get("_video") or not Path(draft["_video"]).is_file():
+        return "missing_video"
+    try:
+        managed(data, "exports", Path(draft["_video"]))
+    except ValueError:
+        return "unmanaged_video"
+    if clip and _render_changed(Clip.model_validate(draft["_clip"]), clip):
+        return "clip_changed"
+    if (clip and clip.subtitle.enabled and clip.lyrics and not clip.subtitle.customized
+            and draft.get("_subtitle_style") and draft["_subtitle_style"] != defaults.model_dump()):
+        return "subtitle_changed"
+    return ""
+
+
 class Publishing:
     def __init__(self, config, store, media, runner, characters=None):
         self.store, self.media, self.runner = store, media, runner
         self.characters = characters
-        self.folder = config.data / "publishing"
-        self.character_image_path = config.data / "cover-character.jpg"
-        self.preset_images_dir = config.data / "cover-presets"
+        self.folder = managed(config.data, "publishing", config.data / "publishing")
+        self.character_image_path = private_asset(config.data / "cover-character.jpg")
+        self.preset_images_dir = private_asset(config.data / "cover-presets")
         self._preset_lock = Lock()
-        self.connections = Connections(config.data)
+        self.connections = Connections(config.data, config.publish_staging)
         self.stopping = Event()
         self._retry_wakeup = Event()
         self._retry_lock = Lock()
@@ -196,6 +249,14 @@ class Publishing:
         self.router = APIRouter(prefix="/api")
         for path, func, method in [
             ("/publishing", self.listing, "GET"),
+            ("/publishing/drafts/{draft_id}/decision", self.decision, "PATCH"),
+            ("/publishing/drafts/batch-decision", self.batch_decision, "POST"),
+            ("/publishing/drafts/batch-use-frame-cover", self.batch_frame, "POST"),
+            ("/publishing/drafts/{draft_id}/resolve-uncertain", self.resolve_uncertain, "POST"),
+            ("/publishing/sessions/{project_id}", self.session, "GET"),
+            ("/publishing/retry-songs", self.retry_songs, "POST"),
+            ("/characters/backfill-preview", self.backfill_preview, "POST"),
+            ("/characters/backfill-apply", self.backfill_apply, "POST"),
             ("/publishing/settings", self.save_settings, "PUT"),
             ("/publishing/cover-preset", self.save_cover_preset, "PUT"),
             ("/publishing/preset-images", self.upload_preset_image, "POST"),
@@ -260,7 +321,7 @@ class Publishing:
     def _character_for_project(self, project: Project | None):
         if self.characters is None or project is None:
             return None
-        return self.characters.match_filename(project.source_name)
+        return self.characters.get(project.character_id) if project.character_id else self.characters.match_filename(project.source_name)
 
     def _performer_for_project(self, project: Project | None) -> str:
         char = self._character_for_project(project)
@@ -451,7 +512,7 @@ class Publishing:
         if char is None:
             raise HTTPException(404, "未找到该人物档案")
         is_primary = self.characters._is_primary_legacy_room(char.prefix, char.name, char.room_url)
-        char_dir = self.preset_images_dir / char.id
+        char_dir = private_asset(self.preset_images_dir / char.id)
         # One-time seamless migration of pre-existing global preset images to the primary legacy character (ii7)
         if is_primary and not (char_dir / "manifest.json").is_file() and (self.preset_images_dir / "manifest.json").is_file():
             with suppress(OSError, ValueError):
@@ -462,9 +523,9 @@ class Publishing:
                     for row in raw[:6]:
                         if isinstance(row, dict) and isinstance(row.get("id"), str) and re.fullmatch(r"[0-9a-f]{12,32}", row["id"]):
                             src = self.preset_images_dir / f"{row['id']}.jpg"
-                            if src.is_file():
+                            if private_asset(src).is_file():
                                 dst = char_dir / f"{row['id']}.jpg"
-                                if not dst.is_file():
+                                if not private_asset(dst).is_file():
                                     dst.write_bytes(src.read_bytes())
                                 copied.append({"id": row["id"], "label": str(row.get("label") or "").strip()[:80]})
                     (char_dir / "manifest.json").write_text(json.dumps(copied, ensure_ascii=False), encoding="utf-8")
@@ -481,7 +542,7 @@ class Publishing:
                     for row in raw:
                         if isinstance(row, dict) and isinstance(row.get("id"), str) and re.fullmatch(r"[0-9a-f]{12,32}", row["id"]):
                             img_path = preset_dir / f"{row['id']}.jpg"
-                            if img_path.is_file():
+                            if private_asset(img_path).is_file():
                                 items.append({
                                     "id": row["id"],
                                     "label": str(row.get("label") or "").strip()[:80],
@@ -626,7 +687,9 @@ class Publishing:
 
     @staticmethod
     def _write(db, d, status, message):
+        d.setdefault("review_decision", "pending")
         d.update(status=status, message=message, revision=d["revision"] + 1)
+        d.pop("in_progress", None)
         db.execute("""INSERT INTO drafts VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data""",
                    (d["id"], d["project_id"], d["clip_id"], json.dumps(d, ensure_ascii=False)))
 
@@ -651,18 +714,24 @@ class Publishing:
         song = Song.model_validate(d.get("song") or {})
         if d.get("_identifying"):
             song.status, song.message = "recognizing", "正在排队识曲或比对歌曲，请稍候"
+        current = next((item for item in project.clips if item.id == d["clip_id"]), None)
+        reason = render_reason(d, current, global_sub, self.folder.parent)
         result.update(song=song.model_dump(), filename=filename(d["title"]),
                       character_id=char.id if char is not None else "",
                       character_name=char.name if char is not None else "",
                       has_video=bool(d["_video"] and Path(d["_video"]).is_file()),
                       has_cover=self._cover(d).is_file(), clip_title=clip.title,
-                      in_progress=bool(d.get("in_progress", False)),
+                      in_progress=machine_busy(d), machine_busy=machine_busy(d),
+                      review_decision=d.get("review_decision", "pending"),
+                      needs_render=bool(reason), render_reason=reason,
                       updated_at=float(d.get("_updated_at", 0.0)),
                       subtitle_enabled=sub_enabled,
                       subtitle_lines=len(clip.lyrics),
                       subtitle_customized=clip.subtitle.customized,
                       subtitle_stale=sub_stale,
                       start_ms=clip.start_ms, end_ms=clip.end_ms, source_name=project.source_name)
+        if d.get("_identifying"):
+            result["status"] = "identifying"
         if clip in project.clips:
             result["project_revision"] = project.revision
         return result
@@ -670,11 +739,15 @@ class Publishing:
     def listing(self):
         global_sub = self.store.subtitle_defaults()
         with self.store.connect() as db:
-            rows = db.execute("""SELECT d.data,p.data FROM drafts d JOIN projects p ON d.project_id=p.id
-                                 ORDER BY d.rowid DESC""").fetchall()
+            rows = db.execute("SELECT data FROM drafts ORDER BY rowid DESC").fetchall()
+            projects = {ident: Project.model_validate_json(raw) for ident, raw in db.execute(
+                "SELECT id,data FROM projects WHERE id IN (SELECT project_id FROM drafts)")}
         items = []
-        for raw, data in rows:
-            project, d = Project.model_validate_json(data), json.loads(raw)
+        for raw, in rows:
+            d = json.loads(raw)
+            project = projects.get(d["project_id"])
+            if project is None:
+                continue
             if any(c.id == d["clip_id"] for c in project.clips) or d["status"] in {"submitted", "uncertain", "submitting"}:
                 items.append(self._view(d, project, global_sub))
         available = song_search.local_enabled() or song_search.song_identification.any_provider_available()
@@ -696,10 +769,11 @@ class Publishing:
             "settings": self.settings(),
             "items": items,
             "song_available": available,
+            "song_cooldown": song_search.song_identification.get_cooldown_status(),
         }
 
     def _cover(self, d):
-        return self.folder / d["id"] / "cover.jpg"
+        return private_asset(managed(self.folder.parent, "publishing", self.folder / d["id"] / "cover.jpg"))
 
     def asset(self, ident: str, asset: str, portable: bool = False):
         with self.store.connect() as db:
@@ -708,6 +782,7 @@ class Publishing:
         if not path.is_file() or d["status"] == "preparing":
             raise KeyError(asset)
         if asset == "video":
+            path = publish_source(self.folder.parent, path)
             name = filename(d["title"], portable=portable)
             return FileResponse(path, filename=name, content_disposition_type="inline")
         return FileResponse(path)
@@ -719,7 +794,6 @@ class Publishing:
             title_changed = d["title"] != body.title
             if title_changed:
                 d["_custom_title"] = True
-            d["in_progress"] = True
             d["_updated_at"] = time.time()
             d.update(body.model_dump(exclude={"revision"}))
             self._write(db, d, d["status"], "已保存修改" if d["status"] == "review" else d["message"])
@@ -731,7 +805,6 @@ class Publishing:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)
-            d["in_progress"] = False
             self._write(db, d, d["status"], "已移回待复核列表")
         return self._view(d)
 
@@ -765,14 +838,12 @@ class Publishing:
                 )
                 d.update(id=uid(), revision=0, project_id=project.id, clip_id=clip.id,
                          character_id=char.id if char is not None else "",
-                         _template=defaults.title_template, _custom_title=False, scheduled_at=None,
-                         in_progress=False)
+                         _template=defaults.title_template, _custom_title=False, scheduled_at=None)
                 if d.get("copyright") == 2:
                     d["source"] = d["source"] or (char.room_url if char is not None else "") or os.getenv("SONGCUT_SOURCE_URL", "")
                 else:
                     d["source"] = ""
             if not auto:
-                d["in_progress"] = True
                 d["_updated_at"] = time.time()
             self._clear_retry(d["id"])
             d.pop("_song_retries", None)
@@ -839,7 +910,6 @@ class Publishing:
                 dirty = False
                 title_changed = False
                 if render_changed or meta_changed:
-                    d["in_progress"] = True
                     d["_updated_at"] = time.time()
                     dirty = True
                 if meta_changed:
@@ -865,69 +935,131 @@ class Publishing:
         for item in to_link:
             self._named_copy(item)
 
+    def backfill_preview(self):
+        with self.store.connect() as db:
+            return {"items": character_backfill.preview(db)}
+
+    def backfill_apply(self, body: Backfill):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return character_backfill.apply_assignments(db, body.model_dump()["assignments"])
+
+    def retry_songs(self, body: RetrySongs | None = None, character_id: str = ""):
+        body = body or RetrySongs()
+        return self.retry_identifications(body.character_id or character_id, body.draft_ids)
+
+    def decision(self, draft_id: str, body: Review):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            draft = self._read(db, draft_id, body.revision)
+            draft["review_decision"] = body.decision
+            self._write(db, draft, draft["status"], draft["message"])
+        return self._view(draft)
+
+    def resolve_uncertain(self, draft_id: str, body: Resolution):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            draft = self._read(db, draft_id)
+            if draft["revision"] != body.revision or draft["status"] != "uncertain":
+                raise ConflictError("稿件已变化或无需核对")
+            if body.action == "confirm_submitted":
+                self._write(db, draft, "submitted", "人工确认已投稿")
+            else:
+                self._write(db, draft, "review", "人工确认未投稿，已恢复复核")
+        return self._view(draft)
+
+    def _batch(self, ids, operation):
+        items, errors = [], []
+        for ident in dict.fromkeys(ids):
+            try:
+                with self.store.connect() as db:
+                    revision = self._read(db, ident)["revision"]
+                items.append(operation(ident, revision))
+            except (KeyError, ConflictError, ValueError, OSError):
+                errors.append({"draft_id": ident, "message": "稿件不可用或已变化"})
+        return dict(items=items, errors=errors)
+
+    def batch_decision(self, body: BatchReview):
+        return self._batch(body.draft_ids, lambda ident, rev: self.decision(ident, Review(revision=rev, decision=body.decision)))
+
+    def batch_frame(self, body: Batch):
+        return self._batch(body.draft_ids, lambda ident, rev: self.frame(ident, Revision(revision=rev)))
+
+    def session(self, project_id: str):
+        project = self.store.get(project_id)
+        defaults = self.store.subtitle_defaults()
+        with self.store.connect() as db:
+            drafts = [self._view(json.loads(raw), project, defaults) for raw, in db.execute(
+                "SELECT data FROM drafts WHERE project_id=?", (project_id,))]
+        by_clip = {draft["clip_id"]: draft for draft in drafts}
+        counts = dict(total=len(project.clips), pending=0, approved=0, skipped=0, needs_trim=0, submitted=0, failed=0, busy=0)
+        clips = []
+        for clip in project.clips:
+            draft = by_clip.get(clip.id)
+            reason = draft["render_reason"] if draft else "missing_video"
+            clips.append(dict(**clip.model_dump(), needs_render=bool(reason), render_reason=reason))
+            if draft and draft["machine_busy"]:
+                counts["busy"] += 1
+            elif draft and draft["status"] in {"submitted", "failed"}:
+                counts[draft["status"]] += 1
+            else:
+                counts[draft["review_decision"] if draft else "pending"] += 1
+        return dict(project_id=project_id, clips=clips, drafts=drafts, summary=counts)
+
+    def _render_clip(self, project, clip, draft, progress):
+        data = self.folder.parent
+        folder = managed(data, "exports", data / "exports" / project.id)
+        folder.mkdir(parents=True, exist_ok=True)
+        output = managed(data, "exports", folder / (draft["id"] + ".mp4"))
+        with TemporaryDirectory(dir=folder) as tmp:
+            video = self.media.review_video(project, clip, Path(tmp), on_progress=progress)
+            video.replace(output)
+        self._ready(draft, output)
+
     def sync_project(self, ident: str, body: Revision):
         project = self.store.get(ident)
         if project.revision != body.revision:
             raise ConflictError("录播已修改，请重新载入")
         self.on_project_saved(project)
-        if not project.has_video:
-            return {**self.listing(), "queued": 0}
         with self.store.connect() as db:
-            rows = db.execute("SELECT data FROM drafts WHERE project_id=?", (project.id,)).fetchall()
-        drafts_by_clip = {json.loads(raw)["clip_id"]: json.loads(raw) for (raw,) in rows}
-        to_render: list[Clip] = []
+            drafts = {key: json.loads(raw) for key, raw in db.execute(
+                "SELECT clip_id,data FROM drafts WHERE project_id=?", (project.id,))}
+        defaults = self.store.subtitle_defaults()
+        selected = []
         for clip in project.clips:
-            d = drafts_by_clip.get(clip.id)
-            if d is None:
-                to_render.append(clip)
+            draft = drafts.get(clip.id)
+            if draft and (machine_busy(draft) or draft["status"] not in {"review", "failed"}):
                 continue
-            if d.get("_identifying") or d.get("status") not in {"review", "failed"}:
-                continue
-            old = Clip.model_validate(d["_clip"])
-            has_video = bool(d.get("_video") and Path(d["_video"]).is_file())
-            if not has_video or _render_changed(old, clip):
-                to_render.append(clip)
-        if not to_render:
-            return {**self.listing(), "queued": 0}
-        with self.runner.reserve(project.id):
-            claimed: list[tuple[dict, Clip]] = []
-            for clip in to_render:
-                claimed.append((self._begin(project, clip), clip))
+            if project.has_video and render_reason(draft, clip, defaults, self.folder.parent):
+                selected.append(clip)
+        summary = dict(synced=0, failed=0, skipped=len(project.clips) - len(selected), errors=[])
 
-            def render_batch(job):
-                total = len(claimed)
-                for idx, (draft_item, clip_item) in enumerate(claimed):
-                    folder = self.folder / draft_item["id"]
-                    try:
-                        folder.mkdir(parents=True, exist_ok=True)
-                        self.runner.update_progress(
-                            job,
-                            idx / total,
-                            f"正在同步成片 {idx + 1}/{total} · {clip_item.title}",
-                        )
-                        with TemporaryDirectory(dir=folder) as tmp:
-                            video = self.media.review_video(
-                                project,
-                                clip_item,
-                                Path(tmp),
-                                on_progress=lambda value, i=idx: self.runner.update_progress(
-                                    job, (i + value) / total
-                                ),
-                            )
-                            video.replace(folder / "video.mp4")
-                        self._ready(draft_item, folder / "video.mp4")
-                    except Exception:
-                        self._finish(draft_item, "failed", "成片准备失败，请检查视频、字幕设置和磁盘空间后重试")
-                        raise
-                return []
+        def render_batch(job):
+            for index, clip in enumerate(selected):
+                draft = None
+                try:
+                    current = self.store.get(ident)
+                    if clip not in current.clips or current.source_file != project.source_file:
+                        summary["skipped"] += 1
+                        continue
+                    draft = self._begin(current, clip)
+                    self._render_clip(current, clip, draft, lambda value: self.runner.update_progress(
+                        job, (index + value) / len(selected)))
+                    if draft["status"] == "failed":
+                        raise ValueError(draft["message"])
+                    summary["synced"] += 1
+                except Exception:
+                    log.exception("Clip sync failed: %s", clip.id)
+                    message = "成片准备失败，请检查视频、字幕设置和磁盘空间后重试"
+                    if draft and draft["status"] == "preparing":
+                        self._finish(draft, "failed", message)
+                    summary["failed"] += 1
+                    summary["errors"].append(dict(clip_id=clip.id, message=message))
+            return []
 
-            try:
-                self.runner.submit(project.id, "prepare", render_batch, project.revision)
-            except Exception:
-                for draft_item, _ in claimed:
-                    self._finish(draft_item, "failed", "无法启动成片同步任务，请稍后重试")
-                raise
-        return {**self.listing(), "queued": len(claimed)}
+        if selected:
+            self.runner.submit(project.id, "prepare", render_batch, project.revision, wait=True)
+        return {**self.listing(), "queued": len(selected), **summary}
 
     def prepare(self, ident: str, clip_id: str, body: Revision):
         project = self.store.get(ident)
@@ -937,14 +1069,8 @@ class Publishing:
         if not clip or not project.has_video:
             raise ValueError("请选择包含视频的片段")
         def render(job):
-            folder = self.folder / d["id"]
             try:
-                folder.mkdir(parents=True, exist_ok=True)
-                with TemporaryDirectory(dir=folder) as tmp:
-                    video = self.media.review_video(project, clip, Path(tmp),
-                                on_progress=lambda value: self.runner.update_progress(job, value))
-                    video.replace(folder / "video.mp4")
-                self._ready(d, folder / "video.mp4")
+                self._render_clip(project, clip, d, lambda value: self.runner.update_progress(job, value))
             except Exception:
                 self._finish(d, "failed", "成片准备失败，请检查视频、字幕设置和磁盘空间后重试")
                 raise
@@ -966,6 +1092,7 @@ class Publishing:
             self._ready(d, path)
 
     def _ready(self, d, path):
+        self._cover(d).parent.mkdir(parents=True, exist_ok=True)
         d["_video"] = str(path)
         keep_cover = bool(d.pop("_keep_cover", False)) and self._cover(d).is_file()
         if not keep_cover:
@@ -1012,9 +1139,10 @@ class Publishing:
         self.songs.submit(self._identify, d, False, False)
         return view
 
-    def retry_identifications(self, character_id: str = ""):
+    def retry_identifications(self, character_id: str = "", draft_ids: list[str] | None = None):
         """Reset retry counters and queue review drafts with failed or transient-degraded recognition."""
         target_char = character_id.strip().lower()
+        selected = set(draft_ids) if draft_ids is not None else None
         immediate: dict | None = None
         scheduled: list[str] = []
         busy_now = self._any_identifying()
@@ -1024,6 +1152,8 @@ class Publishing:
                                  ORDER BY d.rowid DESC""").fetchall()
             for raw, proj_raw in rows:
                 d = json.loads(raw)
+                if selected is not None and d["id"] not in selected:
+                    continue
                 if d.get("_identifying") or d.get("status") != "review":
                     continue
                 if not d.get("_video") or not Path(d["_video"]).is_file():
@@ -1031,8 +1161,8 @@ class Publishing:
                 project = Project.model_validate_json(proj_raw)
                 if target_char:
                     proj_char = self._character_for_project(project)
-                    actual_char_id = (d.get("character_id") or (proj_char.id if proj_char else "")).strip().lower()
-                    if actual_char_id != target_char:
+                    actual_char_id = (d.get("character_id") or project.character_id or (proj_char.id if proj_char else "")).strip().lower()
+                    if (actual_char_id or "__unassigned__") != target_char:
                         continue
                 if Clip.model_validate(d["_clip"]) not in project.clips:
                     continue
@@ -1167,7 +1297,6 @@ class Publishing:
             if not Path(d["_video"]).is_file():
                 raise ValueError("请先准备成片")
             if manual:
-                d["in_progress"] = True
                 d["_updated_at"] = time.time()
             self._write(db, d, "covering", "正在准备封面")
         return d
@@ -1190,7 +1319,6 @@ class Publishing:
             if not self._cover(d).is_file():
                 raise ValueError("尚未生成可确认的封面图片")
             d["cover_review_required"] = False
-            d["in_progress"] = True
             d["_updated_at"] = time.time()
             self._write(db, d, d["status"], "封面已人工确认，可提交投稿")
         return self._view(d)
@@ -1314,8 +1442,7 @@ class Publishing:
                     self._named_copy(d)
                 d["_ai_cover"] = True
                 d["cover_review_required"] = True
-                if d.get("in_progress"):
-                    d["_updated_at"] = time.time()
+                d["_updated_at"] = time.time()
                 self._finish(
                     d,
                     "review",
@@ -1344,6 +1471,8 @@ class Publishing:
             d = self._read(db, ident, body.revision)
             project = Project.model_validate_json(db.execute("SELECT data FROM projects WHERE id=?",
                                                                (d["project_id"],)).fetchone()[0])
+            if d.get("review_decision") in {"skipped", "needs_trim"}:
+                raise ConflictError("稿件已跳过或需要修剪，请先更新复核决定")
             if d["status"] != "review" or Clip.model_validate(d["_clip"]) not in project.clips:
                 raise ConflictError("成片未准备好或原片段已修改，请重新导出并复核")
             rendered_clip = Clip.model_validate(d["_clip"])

@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  useImperativeHandle,
+  type RefObject,
+} from "react";
 import { Captions, DownloadCloud, Film, SlidersHorizontal } from "lucide-react";
 import { api } from "./api";
 import type { Clip, Draft, Project, SubtitleDefaults } from "./api";
@@ -20,6 +26,10 @@ function extractSampleLines(lrc: string): [string, string] | undefined {
 }
 
 export function SubtitleReview({
+  onDirty,
+  saveRef,
+  onSaved,
+  allowRender,
   project,
   clip,
   draft,
@@ -29,6 +39,12 @@ export function SubtitleReview({
   onApplyAndRender,
 }: {
   project: Project | null;
+  onDirty: (value: boolean) => void;
+  saveRef: RefObject<
+    ((project: Project) => Promise<Project | undefined>) | null
+  >;
+  onSaved: (value: Project) => void;
+  allowRender: boolean;
   clip: Clip | undefined;
   draft: Draft;
   globalSubtitle?: SubtitleDefaults;
@@ -55,6 +71,14 @@ export function SubtitleReview({
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [dirty, setDirty] = useState(false);
+  useEffect(
+    () => onDirty(dirty || globalDirty || saving || fetching),
+    [onDirty, dirty, globalDirty, saving, fetching],
+  );
+  useImperativeHandle(
+    saveRef,
+    () => (current) => saveSubtitles(false, current),
+  );
 
   useEffect(() => {
     if (globalSubtitle && !globalDirty) {
@@ -63,7 +87,10 @@ export function SubtitleReview({
   }, [globalSubtitle, globalDirty]);
 
   useEffect(() => {
-    if (!project || !clip) return;
+    if (!project || !clip || dirty || globalDirty || fetching || saving) {
+      setLoading(false);
+      return;
+    }
     const ctrl = new AbortController();
     setLoading(true);
     setError("");
@@ -92,14 +119,18 @@ export function SubtitleReview({
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [project?.id, project?.revision, clip?.id]);
+  }, [
+    project?.id,
+    project?.revision,
+    clip?.id,
+    dirty,
+    globalDirty,
+    fetching,
+    saving,
+  ]);
 
   const songTitle = (draft.song?.title || clip?.title || "").trim();
-  const songArtist = (
-    draft.song?.artist ||
-    clip?.original_artist ||
-    ""
-  ).trim();
+  const songArtist = (draft.song?.artist || clip?.original_artist || "").trim();
   const sampleLines = useMemo(() => extractSampleLines(lrc), [lrc]);
   const activeStyle = customized ? customStyle : globalStyle;
 
@@ -152,8 +183,8 @@ export function SubtitleReview({
     }
   }
 
-  async function saveSubtitles(renderNow: boolean) {
-    if (!project || !clip || saving || fetching) return;
+  async function saveSubtitles(renderNow: boolean, current = project) {
+    if (!current || !clip || saving || fetching) return;
     setSaving(true);
     setError("");
     setNotice("");
@@ -167,7 +198,7 @@ export function SubtitleReview({
         onGlobalSaved?.();
       }
       const chosen = customized ? customStyle : latestGlobal;
-      const updated = await api.saveClipSubtitles(project, clip.id, {
+      const updated = await api.saveClipSubtitles(current, clip.id, {
         lrc,
         offset_ms: Math.round(offsetSec * 1000),
         enabled,
@@ -176,12 +207,16 @@ export function SubtitleReview({
       });
       setOffsetSec(0);
       setDirty(false);
+      onSaved(updated);
       if (renderNow) {
         await onApplyAndRender(updated);
-        setNotice("已提交重压带字幕成片，完成后可在左侧播放器直接预览画面字幕。");
+        setNotice(
+          "已提交重压带字幕成片，完成后可在左侧播放器直接预览画面字幕。",
+        );
       } else {
         setNotice("字幕配置已保存，投稿前请重新导出 MP4 以压入画面。");
       }
+      return updated;
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -209,15 +244,7 @@ export function SubtitleReview({
           : "未嵌入硬字幕";
 
   return (
-    <details
-      className="song-editor subtitle-review"
-      open={
-        burned ||
-        staleStyle ||
-        Boolean(clip?.subtitle.enabled) ||
-        Boolean(clip?.lyrics.length)
-      }
-    >
+    <details className="song-editor subtitle-review" open>
       <summary className="section-head">
         <strong>
           <Captions size={15} />
@@ -379,11 +406,15 @@ export function SubtitleReview({
         </p>
       )}
       <div className="nas-actions">
+        {!allowRender && (
+          <p className="hint">请先保存稿件的其他修改，再单独重压成片。</p>
+        )}
         <button
           type="button"
           className="primary"
           disabled={
             busy ||
+            !allowRender ||
             (!dirty && !globalDirty && !staleStyle && enabled === burned)
           }
           onClick={() => void saveSubtitles(true)}

@@ -150,6 +150,15 @@ def _quiet_playback(source, clip):
 
 def filter_clips(source: Path, clips: list[Clip]) -> list[Clip]:
     """Veto clear game scenes only. Missing models or failed sampling retain candidates."""
+    keep = []
+    for clip in clips:
+        try:
+            if _quiet_playback(source, clip):
+                continue
+        except Exception:
+            logger.warning("Audio check unavailable", exc_info=True)
+        keep.append(clip)
+    clips = keep
     path = os.getenv("SONGCUT_SCENE_MODEL")
     if not clips or not path or not Path(path).is_file():
         return clips
@@ -183,9 +192,6 @@ def filter_clips(source: Path, clips: list[Clip]) -> list[Clip]:
             scores = [_scores(frame, model) for frame in frames]
             if _gameplay(scores) or _layout_gameplay(frames, layouts) or _cutscene(clip, scores, sample):
                 logger.info("Filtered gameplay in %s at %d–%d ms", source.name, clip.start_ms, clip.end_ms)
-                continue
-            if _quiet_playback(source, clip):
-                logger.info("Filtered quiet playback in %s at %d–%d ms", source.name, clip.start_ms, clip.end_ms)
                 continue
         except Exception:
             logger.warning("Cannot check game UI in %s, keeping clip %s", source, clip.id, exc_info=True)

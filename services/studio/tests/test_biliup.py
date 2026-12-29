@@ -13,10 +13,18 @@ from studio.biliup import Biliup, BiliupSubmissionUnknown
 def site(tmp_path, monkeypatch):
     root = tmp_path / "recordings"
     root.mkdir()
-    video, cover = tmp_path / "歌.mp4", tmp_path / "封面.png"
+    raw = root
+    root = tmp_path / "staging"
+    root.mkdir()
+    data = tmp_path / "studio"
+    video, cover = data / "exports/歌.mp4", data / "publishing/封面.png"
+    video.parent.mkdir(parents=True)
+    cover.parent.mkdir()
+    monkeypatch.setenv("SONGCUT_DATA", str(data))
+    monkeypatch.setenv("SONGCUT_PUBLISH_STAGING", str(root))
     video.write_bytes(b"reviewed video")
     cover.write_bytes(b"reviewed cover")
-    monkeypatch.setenv("SONGCUT_RECORDINGS", str(root))
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(raw))
     monkeypatch.setenv("SONGCUT_BILIUP_URL", "http://biliup.invalid:19159/")
     monkeypatch.setenv("SONGCUT_BILIUP_USERNAME", "web-user")
     monkeypatch.setenv("SONGCUT_BILIUP_PASSWORD", "web-password")
@@ -64,6 +72,58 @@ def site(tmp_path, monkeypatch):
     site.api.close()
 
 
+def test_source_replaced_during_login_is_not_copied(site):
+    raw = site.api.root / "raw.mp4"
+    raw.write_bytes(b"raw")
+
+    def swap(request):
+        video = site.options["video"]
+        video.unlink()
+        video.symlink_to(raw)
+        return httpx.Response(200, json={"data": {"name": "account"}})
+
+    site.overrides["/v1/users/7"] = swap
+    with pytest.raises(ValueError):
+        site.api.submit(**site.options)
+    assert not list(site.root.iterdir())
+    assert raw.read_bytes() == b"raw"
+
+
+def test_single_mount_requires_opt_in_and_never_replaces_files(site, monkeypatch):
+    monkeypatch.delenv("SONGCUT_PUBLISH_STAGING")
+    monkeypatch.delenv("SONGCUT_BILIUP_CREATE_ONLY", raising=False)
+    api = Biliup(transport=site.transport)
+    raw = api.root / "original.mp4"
+    raw.write_bytes(b"raw")
+    before = raw.stat()
+    site.overrides["/v1/videos"] = lambda _: httpx.Response(
+        200, json=[{"name": p.name} for p in api.root.glob("*.mp4")])
+    try:
+        with pytest.raises(ValueError, match="SONGCUT_PUBLISH_STAGING"):
+            api.submit(**site.options)
+        monkeypatch.setenv("SONGCUT_BILIUP_CREATE_ONLY", "1")
+        with pytest.raises(ValueError):
+            api.submit(**{**site.options, "video": raw})
+        assert not site.requests and list(api.root.iterdir()) == [raw]
+        assert api.submit(**site.options)["status"] == "queued"
+        movie = api.root / site.upload["files"][0]
+        assert movie.read_bytes() == b"reviewed video"
+        assert (api.root / Path(site.template["cover_path"]).name).read_bytes() == b"reviewed cover"
+        monkeypatch.setattr("studio.biliup.uuid4", lambda: SimpleNamespace(hex="collision"))
+        collision = api.root / "songcut-publish-collision.mp4"
+        collision.write_bytes(b"existing")
+        with pytest.raises(RuntimeError):
+            api.submit(**site.options)
+        assert collision.read_bytes() == b"existing"
+        assert site.requests.count(("POST", "/v1/uploads")) == 1
+        assert raw.stat().st_ino == before.st_ino and raw.read_bytes() == b"raw"
+        api.staging = api.root
+        with pytest.raises(ValueError, match="重叠"):
+            api.submit(**site.options)
+    finally:
+        api.close()
+
+
 def test_status_reuses_web_session_and_does_not_expose_credentials(site):
     for _ in range(2):
         result = site.api.status()
@@ -71,6 +131,42 @@ def test_status_reuses_web_session_and_does_not_expose_credentials(site):
         assert "secret" not in str(result) and "web-" not in str(result)
     assert [path for method, path in site.requests if method == "POST"] == ["/v1/users/login"]
     assert not list(site.root.iterdir())
+
+
+@pytest.mark.parametrize("kind", ["raw", "symlink", "hardlink", "cover", "staging", "outside"])
+def test_submission_never_stages_unmanaged_media(site, kind, tmp_path):
+    from studio.song_titles import link_video
+
+    raw = site.api.root / "original.mp4"
+    raw.write_bytes(b"original")
+    video = site.options["video"]
+    if kind == "raw":
+        site.options["video"] = raw
+    elif kind in {"symlink", "hardlink"}:
+        video.unlink()
+        (video.symlink_to if kind == "symlink" else video.hardlink_to)(raw)
+    elif kind == "cover":
+        cover = site.options["cover"]
+        cover.unlink()
+        cover.symlink_to(raw)
+    elif kind == "staging":
+        site.api.staging = tmp_path / "alias"
+        site.api.staging.symlink_to(site.api.root, target_is_directory=True)
+    else:
+        site.options["video"] = tmp_path / "outside.mp4"
+        site.options["video"].write_bytes(b"other")
+    before = raw.stat()
+    with pytest.raises(ValueError):
+        site.api.submit(**site.options)
+    if kind not in {"cover", "staging"}:
+        try:
+            assert link_video(site.api.data, {"_video": str(site.options["video"]), "title": "test"}) is None
+        except ValueError:
+            pass
+        assert not (site.api.data / "named").exists()
+    assert not site.requests and not list(site.root.iterdir())
+    assert raw.read_bytes() == b"original" and raw.stat().st_nlink == before.st_nlink
+    assert list(site.api.root.iterdir()) == [raw]
 
 
 def test_login_with_cookie_file(site, tmp_path, monkeypatch):
@@ -185,7 +281,8 @@ def test_unknown_queue_result_keeps_files_and_never_retries(site, response):
     assert sorted(p.suffix for p in site.root.iterdir()) == [".mp4", ".png"]
 
 
-def test_guard_retention_protects_working_streamer_and_reloads_when_idle(site, tmp_path):
+def test_guard_retention_read_only_unless_opted_in(site, tmp_path, monkeypatch):
+    site.root = site.api.root
     import sqlite3
 
     data_dir = site.root / "data"
@@ -232,14 +329,18 @@ def test_guard_retention_protects_working_streamer_and_reloads_when_idle(site, t
     site.overrides["/v1/streamers"] = handle_streamers
     state_file = tmp_path / "biliup-retention-guard.json"
 
-    # 1. While ssb is actively recording (Working), never drop the live worker via PUT,
-    #    but immediately fix DB postprocessor, pin session retain_until, and create a hardlink.
+    before = db_file.read_bytes()
+    assert {item["code"] for item in site.api.guard_retention(state_file)["warnings"]} == {"rm", "retention"}
+    assert db_file.read_bytes() == before and not state_file.exists()
+    assert not (site.root / ".songcut-protect").exists()
+    monkeypatch.setenv("SONGCUT_BILIUP_LEGACY_MUTATE_GUARD", "1")
+    state_file = site.options["video"].parent / "state.json"
     first = site.api.guard_retention(state_file)
     assert first["pending_worker_reload"] == [3]
     assert first["fixed_db"] == [3]
     assert first["reloaded"] == []
     assert put_payloads == []
-    assert (site.root / ".songcut-protect" / live_flv.name).is_file()
+    assert live_flv.stat().st_nlink == 1
 
     con = sqlite3.connect(db_file)
     pp = con.execute("SELECT postprocessor FROM livestreamers WHERE id=3").fetchone()[0]
@@ -250,10 +351,6 @@ def test_guard_retention_protects_working_streamer_and_reloads_when_idle(site, t
     with con:
         con.execute("UPDATE segments SET state='pending_delete', delete_after=1798212000000 WHERE id=199")
     con.close()
-    live_flv.unlink()  # Even if an old worker unlinked the main path, hardlink restores it!
-
-    # 2. Once ssb returns to Idle, worker 3 is reloaded via PUT /v1/streamers, file is restored,
-    #    pending_delete is cleared back to finished, and temporary hardlink dir is cleaned up.
     streamer_state.update(status="Idle", upload_status="Idle", postprocessor=[])
     second = site.api.guard_retention(state_file)
     assert second["pending_worker_reload"] == []

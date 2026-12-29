@@ -231,12 +231,14 @@ export function TrainingRun({
 }
 
 export function TrainingProgress({
+  trial,
   job,
   disabled,
   onCancel,
   onUseModel,
 }: {
   job: TrainingJob;
+  trial?: boolean;
   disabled: boolean;
   onCancel: (id: string) => void;
   onUseModel: (model: ModelInfo) => void;
@@ -262,7 +264,8 @@ export function TrainingProgress({
             disabled={disabled}
             onClick={() => onUseModel(model)}
           >
-            用此模型去切歌 <ArrowRight size={16} />
+            {trial ? "选一场未训练录播试切" : "用此模型去切歌"}{" "}
+            <ArrowRight size={16} />
           </button>
           <p className="train-muted">建议用一场新录播检查误切和漏歌。</p>
         </>

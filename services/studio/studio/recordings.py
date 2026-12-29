@@ -15,10 +15,16 @@ import time
 from fastapi import APIRouter
 
 from .adapters.autoslicer import AutoSlicerDetector
-from .domain import Clip, ExportSettings, Project
+from .domain import Clip, ExportSettings, Project, Record
 from .jobs import JobResult
 from .store import ConflictError
-from .service import preview_path
+from .service import preview_path, check_detection
+from .media_ownership import managed, preview_allowed, raw_root
+from .suggestions import filter_detection
+
+
+class Archive(Record):
+    archived: bool
 
 
 VIDEO = {".flv", ".mp4", ".mkv", ".mov", ".webm", ".ts", ".m4v", ".avi"}
@@ -34,19 +40,22 @@ class Recordings:
         self.biliup_guard = biliup_guard
         self.characters = characters
         self._guard_state_file = self.config.data / "biliup-retention-guard.json"
-        self.root = Path(folder).expanduser().resolve() if (folder := os.getenv("SONGCUT_RECORDINGS")) else None
+        self.root = raw_root()
         self.model_id = os.getenv("SONGCUT_AUTO_MODEL_ID", "").strip()
         self.pattern = os.getenv("SONGCUT_AUTO_PATTERN", "ii7*")
         self.router = APIRouter(prefix="/api/recordings")
         self.router.add_api_route("", self.listing, methods=["GET"])
         self.router.add_api_route("/{ident}/open", self.open, methods=["POST"])
         self.router.add_api_route("/{ident}/process", self.process, methods=["POST"], status_code=202)
+        self.router.add_api_route("/{ident}/archive", self.archive, methods=["POST"])
         self.visible = set()
+        self.retention = {}
         self.error = ""
         self.stop, self.wake = Event(), Event()
         self.thread = Thread(target=self._watch, name="recording-index", daemon=True)
         if not self.root:
             return
+        self.min_auto_bytes = max(0, int(os.getenv("SONGCUT_MIN_AUTO_BYTES", 4 * 1024 * 1024)))
         self.interval = max(1, int(os.getenv("SONGCUT_SCAN_SECONDS", "15")))
         self.stable = max(1, int(os.getenv("SONGCUT_STABLE_SECONDS", "90")))
         with self.store.connect() as db:
@@ -55,6 +64,11 @@ class Recordings:
                 id TEXT PRIMARY KEY, root TEXT, name TEXT, size_bytes INTEGER, mtime_ns INTEGER,
                 changed REAL, auto INTEGER, status TEXT, message TEXT, plan TEXT,
                 UNIQUE(root, name))""")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(recordings)")}
+            if "archived" not in columns:
+                db.execute("ALTER TABLE recordings ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+            if "reason_code" not in columns:
+                db.execute("ALTER TABLE recordings ADD COLUMN reason_code TEXT DEFAULT ''")
             db.execute("""UPDATE recordings SET status='queued', message='服务重启，等待继续处理'
                           WHERE root=? AND status IN ('detecting','exporting')""", (str(self.root),))
 
@@ -125,7 +139,7 @@ class Recordings:
             try:
                 bili = self.biliup_guard()
                 if bili is not None:
-                    bili.guard_retention(self._guard_state_file)
+                    self.retention = bili.guard_retention(self._guard_state_file)
             except Exception:
                 logger.debug("biliup retention guard skipped", exc_info=True)
         if self.characters is not None:
@@ -145,34 +159,57 @@ class Recordings:
                 # On first install, index old recordings without starting a backlog.
                 # A growing file changes identity and begins its own quiet period.
                 status = "ready" if first and settled else "recording"
-                db.execute("""INSERT INTO recordings VALUES (?,?,?,?,?,?,?,?,?,NULL)
+                db.execute("""INSERT INTO recordings (id,root,name,size_bytes,mtime_ns,changed,auto,status,message,plan) VALUES (?,?,?,?,?,?,?,?,?,NULL)
                     ON CONFLICT(root,name) DO UPDATE SET id=excluded.id,size_bytes=excluded.size_bytes,
                     mtime_ns=excluded.mtime_ns,changed=excluded.changed,auto=excluded.auto,
-                    status=excluded.status,message='',plan=NULL WHERE recordings.id != excluded.id""",
+                    status=excluded.status,message='',plan=NULL,archived=0,reason_code='' WHERE recordings.id != excluded.id""",
                            (ident, root, str(path.relative_to(self.root)), stat.st_size, stat.st_mtime_ns,
                             now, auto and not first, status, ""))
-                if settled:
-                    db.execute("""UPDATE recordings SET status=CASE WHEN auto AND ? THEN 'queued' ELSE 'ready' END
-                        WHERE id=? AND status='recording' AND changed<=?""", (auto, ident, now - self.stable))
+                state = db.execute("SELECT auto,changed,status FROM recordings WHERE id=?", (ident,)).fetchone()
+                if state[2] != "recording" and not (first and state[2] == "ready"):
+                    continue
+                status, reason, message = "recording", "writing", "等待录播文件稳定"
+                if not stat.st_size:
+                    reason, message = "zero_byte", "录播文件为零字节，等待写入"
+                elif stat.st_mtime > now:
+                    reason, message = "future_mtime", "文件修改时间在未来，请检查录制端时钟"
+                elif settled and (state[2] == "ready" or state[1] <= now - self.stable):
+                    status, reason, message = "ready", "settled", "录播已稳定，可手动打开"
+                    if state[0] and auto and state[2] == "recording":
+                        if stat.st_size < self.min_auto_bytes:
+                            status, reason, message = "empty", "tiny_fragment", "片段过短（疑似断流碎片），已跳过自动检测"
+                        else:
+                            status, message = "queued", "等待检测"
+                db.execute("UPDATE recordings SET status=?,reason_code=?,message=? WHERE id=?",
+                           (status, reason, message, ident))
         self.visible = visible
 
-    def listing(self):
+    def archive(self, ident: str, body: Archive):
+        with self.store.connect() as db:
+            if not self.root or not db.execute("UPDATE recordings SET archived=? WHERE id=? AND root=?",
+                                               (body.archived, ident, str(self.root))).rowcount:
+                raise KeyError(ident)
+        return {"id": ident, "archived": body.archived}
+
+    def listing(self, include_archived: bool = False):
         char_list = self.characters.all() if self.characters is not None else []
         if char_list:
             auto_enabled = bool(self.root and any(c.auto_detect and c.detector_model_id for c in char_list))
         else:
             auto_enabled = bool(self.root and self.model_id)
-        result = dict(enabled=bool(self.root), auto=auto_enabled, items=[], error=self.error)
+        result = dict(enabled=bool(self.root), auto=auto_enabled, items=[], error=self.error, retention=self.retention)
         if self.root:
             with self.store.connect() as db:
                 db.row_factory = sqlite3.Row
                 rows = db.execute("""SELECT r.id,r.name,r.size_bytes,r.mtime_ns / 1000000000.0 AS mtime,
-                     r.status,r.message,p.id AS project_id,coalesce(json_array_length(p.data,'$.clips'),0) AS clips
+                     r.status,r.message,r.reason_code,r.archived,json_extract(p.data,'$.character_id') AS assigned,p.id AS project_id,coalesce(json_array_length(p.data,'$.clips'),0) AS clips
                      FROM recordings r LEFT JOIN projects p ON r.id=p.id WHERE r.root=? ORDER BY r.mtime_ns DESC""",
                                   (str(self.root),))
-                result["items"] = [dict(row) for row in rows if row["id"] in self.visible]
+                result["items"] = [dict(row) for row in rows if row["id"] in self.visible and (include_archived or not row["archived"])]
             for item in result["items"]:
-                char = self.characters.match_filename(item["name"]) if self.characters is not None else None
+                item["archived"] = bool(item["archived"])
+                assigned = item.pop("assigned")
+                char = (self.characters.get(assigned) if assigned else self.characters.match_filename(item["name"])) if self.characters else None
                 item["character_id"] = char.id if char is not None else ""
                 item["character_name"] = char.name if char is not None else ""
                 # Keep the index consistent with manual removals and added clips.
@@ -194,9 +231,12 @@ class Recordings:
         if row["status"] == "recording":
             raise ConflictError("录播还在写入，文件稳定后再打开")
         path = self.root / row["name"]
-        if not path.is_file() or path.resolve() != path or self._identity(path, path.stat()) != ident:
+        if not path.is_relative_to(self.root) or not path.is_file() or path.resolve() != path or self._identity(path, path.stat()) != ident:
             raise ConflictError("录播文件已变动，请刷新目录")
         return row, path
+
+    def reference(self, ident: str) -> Path:
+        return self._source(ident)[1]
 
     def _project(self, ident, path):
         try:
@@ -205,8 +245,8 @@ class Recordings:
             duration, video = self.media.probe(path)
             if not video:
                 raise ValueError("录播文件没有视频画面")
-            _, model_id, _, _ = self._detection_config(path.name)
-            project = Project(id=ident, name=path.stem, source_name=path.name, source_file=str(path),
+            char, model_id, _, _ = self._detection_config(path.name)
+            project = Project(id=ident, character_id=char.id if char else None, name=path.stem, source_name=path.name, source_file=str(path),
                               duration_ms=duration, source_fps=self.media.source_fps(path),
                               detector_model_id=model_id or None, detector_device="cpu")
             self._source(ident)
@@ -218,7 +258,12 @@ class Recordings:
         char, char_model_id, _, use_scene = self._detection_config(source_name)
         project_model = ""
         try:
-            project_model = (self.store.get(ident).detector_model_id or "").strip()
+            current = self.store.get(ident)
+            project_model = (current.detector_model_id or "").strip()
+            if current.character_id and self.characters:
+                char = self.characters.get(current.character_id)
+                char_model_id = char.detector_model_id if char else ""
+                use_scene = bool(char and char.use_scene_filter)
         except KeyError:
             pass
         return char, (project_model or char_model_id), use_scene
@@ -226,7 +271,7 @@ class Recordings:
     def open(self, ident: str) -> Project:
         _, path = self._source(ident)
         project = self._project(ident, path)
-        if path.suffix.lower() not in {".mp4", ".webm", ".m4v"} and not preview_path(project):
+        if preview_allowed(path) and path.suffix.lower() not in {".mp4", ".webm", ".m4v"} and not preview_path(project):
             try:
                 self.studio.preview(ident)
             except ConflictError:
@@ -252,14 +297,14 @@ class Recordings:
         return self._item(ident)
 
     def _item(self, ident):
-        for item in self.listing()["items"]:
+        for item in self.listing(include_archived=True)["items"]:
             if item["id"] == ident:
                 return item
         raise KeyError(ident)
 
     def _status(self, ident, status, message):
         with self.store.connect() as db:
-            db.execute("UPDATE recordings SET status=?,message=? WHERE id=?", (status, message, ident))
+            db.execute("UPDATE recordings SET status=?,message=?,reason_code=? WHERE id=?", (status, message, status, ident))
 
     def _dispatch(self):
         # Share the studio worker and training interlock: at most one expensive NAS job at once.
@@ -300,20 +345,30 @@ class Recordings:
             char, model_id, use_scene = self._effective_model_for(ident, row["name"])
             if not model_id:
                 raise ValueError("未找到可用的演唱检测模型")
+            if Path(project.source_file) != source:
+                raise ConflictError("项目与录播素材不一致")
             if row["plan"] is None:
                 self._status(ident, "detecting", "正在识别演唱")
                 model, path = self.library.resolve(model_id)
                 detector = AutoSlicerDetector(self.config.upstream, path, "cpu", self.config.model_python,
                                               self.media.ffmpeg, postprocess=model.metadata.get("songcut_postprocess"))
-                clips = detector.detect(source, self.config.data / "jobs" / job, project.duration_ms)
+                analysis = self.config.data / "jobs" / job
+                clips = detector.detect(source, analysis, project.duration_ms)
                 if use_scene and self.filter_clips and clips:
-                    clips = self.filter_clips(source, clips)
+                    clips = filter_detection(source, clips, analysis, self.filter_clips)
                 if char is not None:
                     for c in clips:
                         if not c.performer.strip():
                             c.performer = char.performer
                 self._source(ident)
-                plan = self._save_detection(ident, clips)
+                if self._effective_model_for(ident, row["name"])[1] != model_id:
+                    raise ConflictError("检测期间模型已变化，请重新检测")
+                plan = self._save_detection(ident, clips, project)
+                if analysis.is_dir():
+                    try:
+                        (analysis / "detection-complete").touch()
+                    except OSError:
+                        logger.warning("Cannot mark completed inference for %s", job)
             else:
                 plan = json.loads(row["plan"])
             count = len(plan)
@@ -344,11 +399,12 @@ class Recordings:
         finally:
             self.wake.set()
 
-    def _save_detection(self, ident, clips):
+    def _save_detection(self, ident, clips, original):
         # Commit the new clips and recovery plan together, even across a power loss.
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             project = Project.model_validate_json(db.execute("SELECT data FROM projects WHERE id=?", (ident,)).fetchone()[0])
+            check_detection(original, project)
             plan = []
             for clip in clips:
                 if any(clip.start_ms < c.end_ms and clip.end_ms > c.start_ms for c in project.clips):
@@ -366,9 +422,9 @@ class Recordings:
             return plan
 
     def _export(self, project, clip):
-        folder = self.config.data / "exports" / project.id
+        folder = managed(self.config.data, "exports", self.config.data / "exports" / project.id)
         folder.mkdir(parents=True, exist_ok=True)
-        output = folder / (clip.id + ".mp4")
+        output = managed(self.config.data, "exports", folder / (clip.id + ".mp4"))
         if output.is_file():
             return output
         with TemporaryDirectory(dir=folder) as tmp:

@@ -5,8 +5,14 @@ import os
 import subprocess
 from threading import Timer
 
+from . import rust_audio
+
 
 def waveform(ffmpeg: str, source: Path, duration_ms: int) -> list[int]:
+    if os.getenv("SONGCUT_DISABLE_RUST_AUDIO") != "1":
+        peaks = rust_audio.compute_waveform(source, duration_ms, ffmpeg=ffmpeg)
+        if peaks is not None:
+            return peaks
     return _peaks(ffmpeg, source, duration_ms, source.stat().st_mtime_ns)
 
 

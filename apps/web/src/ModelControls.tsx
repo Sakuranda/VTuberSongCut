@@ -1,5 +1,12 @@
 import { useRef, useState } from "react";
-import { AudioLines, Check, CircleHelp, Import, MicVocal, UserRound } from "lucide-react";
+import {
+  AudioLines,
+  Check,
+  CircleHelp,
+  Import,
+  MicVocal,
+  UserRound,
+} from "lucide-react";
 import { api } from "./api";
 import type {
   CharacterProfile,
@@ -35,8 +42,7 @@ export function ModelSelector({
   onDetect?: () => void;
   onBindCharacterModel?: (
     charId: string,
-    nextModelId: string | null,
-    autoDetect: boolean,
+    patch: Partial<CharacterProfile>,
   ) => Promise<void>;
 }) {
   const [binding, setBinding] = useState(false);
@@ -55,7 +61,7 @@ export function ModelSelector({
       <div className="section-head">
         <h3>
           <MicVocal size={17} />
-          主播模型
+          本场检测模型
         </h3>
         <a
           className="model-help"
@@ -93,6 +99,14 @@ export function ModelSelector({
               </span>
             ) : null}
           </div>
+          <small>
+            人物默认模型：
+            {catalog?.models.find(
+              (item) => item.id === character.detector_model_id,
+            )?.name ||
+              character.detector_model_id ||
+              "未设置"}
+          </small>
           {onBindCharacterModel && (
             <div className="row-between">
               <label
@@ -108,21 +122,13 @@ export function ModelSelector({
                   checked={Boolean(
                     character.auto_detect && character.detector_model_id,
                   )}
-                  disabled={
-                    disabled ||
-                    binding ||
-                    !(modelId || character.detector_model_id)
-                  }
+                  disabled={disabled || binding || !character.detector_model_id}
                   onChange={async (e) => {
-                    const targetModel =
-                      modelId || character.detector_model_id || null;
                     setBinding(true);
                     try {
-                      await onBindCharacterModel(
-                        character.id,
-                        targetModel,
-                        e.target.checked,
-                      );
+                      await onBindCharacterModel(character.id, {
+                        auto_detect: e.target.checked,
+                      });
                     } finally {
                       setBinding(false);
                     }
@@ -140,8 +146,9 @@ export function ModelSelector({
                     try {
                       await onBindCharacterModel(
                         character.id,
-                        modelId || null,
-                        Boolean(modelId && character.auto_detect),
+                        modelId
+                          ? { detector_model_id: modelId }
+                          : { detector_model_id: null, auto_detect: false },
                       );
                     } finally {
                       setBinding(false);

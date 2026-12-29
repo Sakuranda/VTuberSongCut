@@ -193,12 +193,12 @@ def _fetch_netease_lrc(client: httpx.Client, title: str, artist: str) -> str:
         if _key(s_name) != t_key:
             continue
         artists = [str(a.get("name") or "") for a in (song.get("artists") or []) if isinstance(a, dict)]
-        if a_key and artists and not any(a_key in _key(a) or _key(a) in a_key for a in artists):
+        if a_key and not any(_key(a) == a_key for a in artists):
             continue
         chosen_id = song.get("id")
         if chosen_id:
             break
-    if not chosen_id and songs and isinstance(songs[0], dict):
+    if not a_key and not chosen_id and songs and isinstance(songs[0], dict):
         s_name = _VERSION.sub("", str(songs[0].get("name") or "").strip())
         if t_key and (t_key in _key(s_name) or _key(s_name) in t_key):
             chosen_id = songs[0].get("id")

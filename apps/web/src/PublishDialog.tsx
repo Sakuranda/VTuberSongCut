@@ -1,54 +1,35 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  Camera,
   Captions,
-  Check,
-  Download,
   ImagePlus,
   MicVocal,
   Plus,
-  Scissors,
-  Send,
-  Sparkles,
   Trash2,
   UserRound,
 } from "lucide-react";
-import { api, downloadLink } from "./api";
+import { api } from "./api";
 import type {
   CharacterProfile,
   CoverProvider,
-  Draft,
   ModelCatalog,
   PresetImageItem,
   PresetImagesInfo,
-  Project,
   PublishFields,
   Publishing,
-  SongEdits,
   SubtitleDefaults,
 } from "./api";
 import { Modal } from "./Output";
-import { SongEditor } from "./SongEditor";
-import { SubtitleReview } from "./SubtitleReview";
 import { SubtitleStyleEditor } from "./SubtitleStyleEditor";
 import { errorText } from "./RecordingLibrary";
 import {
   DEFAULT_SUBTITLE_STYLE,
-  activeDraft,
   characterDisplayLabel,
-  draftStatus,
-  finalDraft,
-  localSchedule,
-  matchCharacterForSource,
-  reviewIssue,
-  songState,
   songTemplate,
   splitTags,
   subtitleStyleSummary,
 } from "./recordings";
-import { formatTimecode } from "./editing";
 
-function commonValues(form: FormData): PublishFields {
+export function commonValues(form: FormData): PublishFields {
   return {
     description: String(form.get("description")),
     tags: splitTags(String(form.get("tags"))),
@@ -59,7 +40,7 @@ function commonValues(form: FormData): PublishFields {
     source: String(form.get("source") ?? "").trim(),
   };
 }
-function CommonFields({
+export function CommonFields({
   data,
   values,
   defaults = false,
@@ -127,13 +108,12 @@ function CommonFields({
             name="source"
             defaultValue={values.source}
             placeholder={
-              defaults
-                ? "填写原直播间或原视频链接"
-                : "粘贴直播间或原视频地址"
+              defaults ? "填写原直播间或原视频链接" : "粘贴直播间或原视频地址"
             }
           />
           <small>
-            注：B 站官方会对「转载」稿件强制把此链接加到简介第一行；如需仅保留下方所填简介，请选择「自制」。
+            注：B
+            站官方会对「转载」稿件强制把此链接加到简介第一行；如需仅保留下方所填简介，请选择「自制」。
           </small>
         </label>
       )}
@@ -199,7 +179,7 @@ function prePromptPlaceholderFor(characterName?: string) {
   );
 }
 
-function CoverCharacterPresetFields({
+export function CoverCharacterPresetFields({
   characterId = "",
   characterName = "",
   prePrompt,
@@ -284,7 +264,9 @@ function CoverCharacterPresetFields({
         />
         <small>
           每次为{characterName ? `「${characterName}」` : "该稿件"}调用
-          Antigravity 或 Codex 生图时，这段文字与下方参考图会一起固定放在第一轮对话最开头（与其他直播间人物完全独立）。可按编号写「参考【预设图 1】的主人物立绘」「参考【预设图 2】的歌衣/版式」。
+          Antigravity 或 Codex
+          生图时，这段文字与下方参考图会一起固定放在第一轮对话最开头（与其他直播间人物完全独立）。可按编号写「参考【预设图
+          1】的主人物立绘」「参考【预设图 2】的歌衣/版式」。
         </small>
       </label>
       <div className="preset-gallery-box">
@@ -320,7 +302,8 @@ function CoverCharacterPresetFields({
         {images.length === 0 ? (
           <p className="hint" style={{ margin: 0 }}>
             可为{characterName ? `「${characterName}」` : "当前人物"}
-            独立上传最多 6 张参考图（如正面立绘、头部特写、歌衣/常服、封面排版样图），不同直播间人物的参考图互不混用。
+            独立上传最多 6
+            张参考图（如正面立绘、头部特写、歌衣/常服、封面排版样图），不同直播间人物的参考图互不混用。
           </p>
         ) : (
           <div className="preset-image-grid">
@@ -399,7 +382,7 @@ function CoverCharacterPresetFields({
   );
 }
 
-function useChanges(onClose: () => void, extraChanges = false) {
+export function useChanges(onClose: () => void, extraChanges = false) {
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -479,7 +462,8 @@ export function PublishSettings({
     activeChar?.title_template ?? settings.title_template,
   );
   const [coverPrePrompt, setCoverPrePrompt] = useState(
-    (activeChar ? activeChar.cover_pre_prompt : settings.cover_pre_prompt) ?? "",
+    (activeChar ? activeChar.cover_pre_prompt : settings.cover_pre_prompt) ??
+      "",
   );
   const [presetImgs, setPresetImgs] = useState<PresetImageItem[]>(
     (activeChar ? activeChar.preset_images : data.preset_images) ?? [],
@@ -514,7 +498,8 @@ export function PublishSettings({
 
   function switchCharacter(nextId: string) {
     if (nextId === selectedCharId || busy) return;
-    if (dirty && !window.confirm("切换人物前放弃当前人物未保存的修改？")) return;
+    if (dirty && !window.confirm("切换人物前放弃当前人物未保存的修改？"))
+      return;
     setSelectedCharId(nextId);
     loadCharState(characters.find((c) => c.id === nextId));
   }
@@ -635,10 +620,15 @@ export function PublishSettings({
     <Modal title="人物档案与投稿设置" onClose={close}>
       <div className="dialog-body publish-settings">
         <p className="hint">
-          每个直播间人物拥有独立的演唱检测模型、自动切歌/识曲开关、标题与简介标签模板以及 AI 封面立绘预设，互不串台。
+          每个直播间人物拥有独立的演唱检测模型、自动切歌/识曲开关、标题与简介标签模板以及
+          AI 封面立绘预设，互不串台。
         </p>
         {data.message && <p className="banner">{data.message}</p>}
-        <div className="character-settings-tabs" role="tablist" aria-label="选择要配置的人物">
+        <div
+          className="character-settings-tabs"
+          role="tablist"
+          aria-label="选择要配置的人物"
+        >
           {characters.map((c) => (
             <button
               key={c.id}
@@ -699,7 +689,9 @@ export function PublishSettings({
               <button
                 type="button"
                 className="primary"
-                disabled={!newCharName.trim() || !newCharPrefix.trim() || !!busy}
+                disabled={
+                  !newCharName.trim() || !newCharPrefix.trim() || !!busy
+                }
                 onClick={() => void createNewCharacter()}
               >
                 确认添加人物
@@ -718,7 +710,8 @@ export function PublishSettings({
               <div className="character-profile-card">
                 <div className="section-head">
                   <strong>
-                    <MicVocal size={15} />「{activeChar.name}」身份与演唱自动识别配置
+                    <MicVocal size={15} />「{activeChar.name}
+                    」身份与演唱自动识别配置
                   </strong>
                   <span
                     data-song={
@@ -789,7 +782,9 @@ export function PublishSettings({
                         setDirty(true);
                       }}
                     >
-                      <option value="">暂不绑定（手动切歌 / 待训练模型）</option>
+                      <option value="">
+                        暂不绑定（手动切歌 / 待训练模型）
+                      </option>
                       {charModelId &&
                         catalog &&
                         !catalog.models.some((m) => m.id === charModelId) && (
@@ -828,7 +823,8 @@ export function PublishSettings({
                         setDirty(true);
                       }}
                     />
-                    启用游戏画面与低音量混音过滤（仅建议已专门标定过 OBS 画面的 ii7 开启）
+                    启用游戏画面与低音量混音过滤（仅建议已专门标定过 OBS 画面的
+                    ii7 开启）
                   </label>
                 </div>
               </div>
@@ -992,7 +988,8 @@ export function PublishSettings({
                 </span>
               </summary>
               <p className="hint">
-                统一设置歌词烧录进 MP4 时的排版样式、字体大小、画面位置、边距、颜色与描边。所有开启硬字幕的稿件默认自动应用此全局设计。
+                统一设置歌词烧录进 MP4
+                时的排版样式、字体大小、画面位置、边距、颜色与描边。所有开启硬字幕的稿件默认自动应用此全局设计。
               </p>
               <SubtitleStyleEditor
                 value={subtitleStyle}
@@ -1018,611 +1015,8 @@ export function PublishSettings({
           className="primary"
           onClick={() => void save()}
         >
-          {busy ||
-            (activeChar ? `保存「${activeChar.name}」设置` : "保存设置")}
+          {busy || (activeChar ? `保存「${activeChar.name}」设置` : "保存设置")}
         </button>
-      </footer>
-    </Modal>
-  );
-}
-
-export function DraftReview({
-  data,
-  initial,
-  onClose,
-  onEdit,
-  refresh,
-}: Props & {
-  initial: Draft;
-  onEdit: (draft: Draft) => Promise<boolean | undefined>;
-  refresh: () => void;
-}) {
-  const [songEdits, setSongEdits] = useState<SongEdits | null>(null);
-  const [titleEdit, setTitleEdit] = useState<string | null>(null);
-  const [coverFeedback, setCoverFeedback] = useState(
-    initial.cover_feedback ?? "",
-  );
-  const draftChar =
-    (initial.character_id
-      ? (data.characters ?? []).find((c) => c.id === initial.character_id)
-      : undefined) ??
-    matchCharacterForSource(initial.source_name, data.characters ?? []);
-  const draftCharId = draftChar?.id ?? "";
-  const draftCharName =
-    draftChar?.name ?? initial.character_name ?? "";
-  const effectivePrePrompt =
-    (draftChar ? draftChar.cover_pre_prompt : data.settings.cover_pre_prompt) ??
-    "";
-  const effectivePresetImgs =
-    (draftChar ? draftChar.preset_images : data.preset_images) ?? [];
-
-  const [prePromptDraft, setPrePromptDraft] = useState(effectivePrePrompt);
-  const [prePromptDirty, setPrePromptDirty] = useState(false);
-  const [savingPrePrompt, setSavingPrePrompt] = useState(false);
-  const [prePromptNotice, setPrePromptNotice] = useState("");
-  const [presetImgs, setPresetImgs] =
-    useState<PresetImageItem[]>(effectivePresetImgs);
-  useEffect(() => {
-    if (!prePromptDirty) {
-      setPrePromptDraft(effectivePrePrompt);
-    }
-  }, [effectivePrePrompt, prePromptDirty]);
-  useEffect(() => {
-    setPresetImgs(effectivePresetImgs);
-  }, [draftCharId, data.characters, data.preset_images]);
-  const { dirty, setDirty, busy, setBusy, error, setError, close } = useChanges(
-    onClose,
-    !!songEdits,
-  );
-  const unsaved = dirty || !!songEdits;
-  const invalidSong = !!songEdits && !songEdits.title.trim();
-  const [draft, setDraft] = useState(initial);
-  const download = downloadLink(api.draftAsset(draft, "video"), draft.filename);
-  // Keep the other inputs mounted if the song saves but the metadata write fails.
-  const [formRevision, setFormRevision] = useState(initial.revision);
-  const [project, setProject] = useState<Project | null>(null);
-  const [projectError, setProjectError] = useState("");
-  const form = useRef<HTMLFormElement>(null);
-  const latest = data.items.find((d) => d.id === draft.id);
-  const changed = latest && latest.revision > draft.revision;
-  useEffect(() => {
-    if (busy) return;
-    // Identification in a sibling clip advances the project without changing
-    // this draft. Keep this form and its unsaved song edits mounted.
-    if (
-      latest &&
-      latest.revision === draft.revision &&
-      latest.project_revision > draft.project_revision
-    ) {
-      setDraft(latest);
-      return;
-    }
-    if (!unsaved && changed) {
-      setDraft(latest);
-      setFormRevision(latest.revision);
-    }
-  }, [busy, unsaved, changed, latest, draft]);
-  // Metadata revisions should not restart playback during a listening check.
-  const video = useMemo(
-    () => api.draftAsset(draft, "video"),
-    [draft.id, draft.has_video, draft.start_ms, draft.end_ms],
-  );
-  useEffect(() => {
-    const ctrl = new AbortController();
-    api
-      .project(draft.project_id, ctrl.signal)
-      .then((p) => {
-        if (!ctrl.signal.aborted) {
-          setProject(p);
-          setProjectError("");
-        }
-      })
-      .catch((err) => {
-        if (!ctrl.signal.aborted) setProjectError(errorText(err));
-      });
-    return () => ctrl.abort();
-  }, [draft.project_id, draft.project_revision, draft.revision]);
-  const clip = project?.clips.find((c) => c.id === draft.clip_id);
-  const stale =
-    !!project &&
-    (project.revision !== draft.project_revision ||
-      clip?.start_ms !== draft.start_ms ||
-      clip?.end_ms !== draft.end_ms);
-  const issue = reviewIssue(draft, data, project);
-  const readOnly =
-    !!busy ||
-    activeDraft(draft) ||
-    finalDraft(draft) ||
-    !!changed ||
-    songState(draft) === "recognizing";
-  const account = data.accounts.find((a) => a.id === draft.account);
-  async function act(
-    action:
-      | "save"
-      | "prepare"
-      | "frame"
-      | "cover"
-      | "cover-codex"
-      | "cover-antigravity"
-      | "cover-approve"
-      | "submit"
-      | "edit"
-      | "identify",
-  ) {
-    if (busy || (readOnly && action !== "edit") || !form.current || invalidSong)
-      return;
-    if (action === "identify" && songEdits) return;
-    if (action === "submit") {
-      if (unsaved || issue) return;
-      const when = draft.scheduled_at
-        ? new Date(draft.scheduled_at * 1000).toLocaleString()
-        : "立即投稿";
-      if (
-        !window.confirm(
-          `确认将这份成片真实投递到 B 站？\n\n账号　${account?.name}\n标题　${draft.title}\n时间　${when}\n\n确认后会调用 biliup 上传视频。`,
-        )
-      )
-        return;
-    }
-    if (dirty && !form.current.reportValidity()) return;
-    const fields = dirty ? new FormData(form.current) : null;
-    setError("");
-    setBusy(
-      {
-        save: "保存中…",
-        identify: "正在请求识曲…",
-        prepare: "准备成片…",
-        frame: "截取封面…",
-        cover: "请求生成封面…",
-        "cover-codex": "请求 Codex 生成封面…",
-        "cover-antigravity": "请求 Antigravity 生成封面…",
-        "cover-approve": "确认封面中…",
-        submit: "提交中…",
-        edit: "打开剪辑台…",
-      }[action],
-    );
-    try {
-      let current = draft;
-      if (songEdits) {
-        current = await api.saveSong(current, songEdits);
-        setDraft(current);
-        setSongEdits(null);
-      }
-      if (fields) {
-        const time = String(fields.get("scheduled_at"));
-        current = await api.saveDraft(draft.id, {
-          ...commonValues(fields),
-          revision: current.revision,
-          title: titleEdit?.trim() ?? current.title,
-          scheduled_at: time
-            ? Math.floor(new Date(time).getTime() / 1000)
-            : null,
-        });
-        setDraft(current);
-        setDirty(false);
-        setTitleEdit(null);
-      }
-      setFormRevision(current.revision);
-      if (action === "edit") {
-        if (await onEdit(current)) onClose();
-        else setError("无法打开原始录播，请检查剪辑工作区的提示。");
-        return;
-      }
-      if (action === "prepare" && project) {
-        const revision = songEdits ? current.project_revision : project.revision;
-        current = await api.prepareDraft({ ...project, revision }, draft.clip_id);
-      }
-      if (action === "identify") current = await api.identifySong(current);
-      if (action === "frame") current = await api.generateCover(current, "frame");
-      if (action === "cover")
-        current = await api.generateCover(
-          current,
-          "cover",
-          undefined,
-          coverFeedback,
-        );
-      if (action === "cover-codex")
-        current = await api.generateCover(
-          current,
-          "cover",
-          "codex",
-          coverFeedback,
-        );
-      if (action === "cover-antigravity")
-        current = await api.generateCover(
-          current,
-          "cover",
-          "antigravity",
-          coverFeedback,
-        );
-      if (action === "cover-approve") current = await api.approveCover(current);
-      if (action === "submit") current = await api.submitDraft(current);
-      setDraft(current);
-      setFormRevision(current.revision);
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy("");
-      refresh();
-    }
-  }
-  const canPrepare =
-    !!clip &&
-    !readOnly &&
-    !invalidSong &&
-    (stale || !draft.has_video || draft.status === "failed");
-  const canCover =
-    !!clip && !readOnly && !invalidSong && draft.has_video && !stale;
-  return (
-    <Modal title="复核投稿" onClose={close}>
-      <div className="dialog-body publish-review">
-        <div className="publish-media">
-          <div className="section-head">
-            <h3>{draftStatus[draft.status]}</h3>
-            {draft.has_video && (
-              <a {...download} title={draft.filename}>
-                <Download size={14} />
-                下载 MP4
-              </a>
-            )}
-          </div>
-          {draft.has_video ? (
-            <video controls preload="metadata" src={video} />
-          ) : (
-            <div className="publish-poster">等待导出成片</div>
-          )}
-          <div className="hint">
-            {draftCharName && (
-              <span
-                className="char-badge"
-                data-char={draftCharId || undefined}
-              >
-                {draftCharName}
-              </span>
-            )}
-            {draft.source_name}
-            <br />
-            {formatTimecode(draft.start_ms)} – {formatTimecode(draft.end_ms)}
-          </div>
-          <div className="nas-actions">
-            <button
-              disabled={
-                !clip ||
-                !!busy ||
-                !!changed ||
-                activeDraft(draft) ||
-                invalidSong ||
-                songState(draft) === "recognizing"
-              }
-              onClick={() => void act("edit")}
-            >
-              <Scissors size={15} />
-              调整切点
-            </button>
-            {canPrepare && (
-              <button className="primary" onClick={() => void act("prepare")}>
-                {draft.has_video ? "重新导出 MP4" : "准备成片"}
-              </button>
-            )}
-          </div>
-          {!finalDraft(draft) && (
-            <p className="hint">
-              保留专门演唱和跟唱翻唱的片段。遇到游戏时随口哼唱，可返回剪辑台按
-              Delete 移除。
-            </p>
-          )}
-          <div className="publish-cover">
-            <div className="section-head">
-              <h3>投稿封面</h3>
-              {draft.has_cover && (
-                <span
-                  data-song={
-                    draft.cover_review_required ? "uncertain" : "matched"
-                  }
-                >
-                  {draft.cover_review_required ? "待人工确认" : "封面已确认"}
-                </span>
-              )}
-            </div>
-            {draft.has_cover ? (
-              <a
-                href={api.draftAsset(draft, "cover")}
-                target="_blank"
-                rel="noreferrer"
-              >
-                <img alt="投稿封面预览" src={api.draftAsset(draft, "cover")} />
-              </a>
-            ) : (
-              <div className="publish-poster">
-                {draft.status === "covering" ? "正在生成封面…" : "尚未选择封面"}
-              </div>
-            )}
-            {(data.codex || data.antigravity) && !finalDraft(draft) && (
-              <>
-                <details
-                  className="song-editor subtitle-review"
-                  open={!effectivePrePrompt.trim() && presetImgs.length === 0}
-                >
-                  <summary className="section-head">
-                    <strong>
-                      <UserRound size={15} />
-                      {draftCharName
-                        ? `${draftCharName} · 主人物 & 封面前置预提示词`
-                        : "主人物 & 封面前置预提示词"}
-                    </strong>
-                    <span
-                      data-song={
-                        prePromptDirty
-                          ? "uncertain"
-                          : prePromptDraft.trim() || presetImgs.length > 0
-                            ? "matched"
-                            : "pending"
-                      }
-                    >
-                      {prePromptDirty
-                        ? "文字待保存"
-                        : prePromptDraft.trim() && presetImgs.length > 0
-                          ? `已生效（含 ${presetImgs.length} 张图）`
-                          : prePromptDraft.trim() || presetImgs.length > 0
-                            ? "已生效"
-                            : "点此配置该人物立绘与提示词"}
-                    </span>
-                  </summary>
-                  <CoverCharacterPresetFields
-                    characterId={draftCharId}
-                    characterName={draftCharName}
-                    prePrompt={prePromptDraft}
-                    onPrePromptChange={(next) => {
-                      setPrePromptDraft(next);
-                      setPrePromptDirty(true);
-                      setPrePromptNotice("");
-                    }}
-                    images={presetImgs}
-                    disabled={readOnly || savingPrePrompt}
-                    onImagesChanged={(info) => {
-                      setPresetImgs(info.preset_images);
-                      refresh();
-                    }}
-                    onError={setError}
-                  />
-                  {prePromptNotice && <p className="hint">{prePromptNotice}</p>}
-                  <div className="nas-actions">
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={readOnly || savingPrePrompt || !prePromptDirty}
-                      onClick={async () => {
-                        setSavingPrePrompt(true);
-                        setError("");
-                        try {
-                          const res = await api.saveCoverPreset(
-                            prePromptDraft,
-                            draftCharId,
-                          );
-                          setPrePromptDraft(res.cover_pre_prompt);
-                          setPrePromptDirty(false);
-                          setPrePromptNotice(
-                            draftCharName
-                              ? `「${draftCharName}」专属前置预提示词已保存，点击下方生成封面即可按该人物设定出图。`
-                              : "前置预提示词已保存，现在点击下方生成封面即可按最新人物设定出图。",
-                          );
-                          refresh();
-                        } catch (err) {
-                          setError(errorText(err));
-                        } finally {
-                          setSavingPrePrompt(false);
-                        }
-                      }}
-                    >
-                      {savingPrePrompt
-                        ? "保存中…"
-                        : draftCharName
-                          ? `保存「${draftCharName}」前置预提示词`
-                          : "保存前置预提示词"}
-                    </button>
-                  </div>
-                </details>
-                <label className="field">
-                  修改意见（选填，不满意当前封面时可描述修改点后点击重新生成）
-                <textarea
-                  rows={2}
-                  value={coverFeedback}
-                  disabled={!canCover}
-                  onChange={(e) => setCoverFeedback(e.target.value)}
-                  placeholder="例如：把歌名文字放大放中间、背景换成暖色星空舞台、去掉多余小字…"
-                />
-              </label>
-              </>
-            )}
-            <div className="nas-actions">
-              {draft.cover_review_required && draft.has_cover && (
-                <button
-                  className="primary"
-                  disabled={!canCover}
-                  onClick={() => void act("cover-approve")}
-                >
-                  <Check size={15} />
-                  确认使用此封面
-                </button>
-              )}
-              <button disabled={!canCover} onClick={() => void act("frame")}>
-                <Camera size={15} />
-                使用视频截图
-              </button>
-              {data.codex && data.antigravity ? (
-                <>
-                  <button
-                    disabled={!canCover}
-                    onClick={() => void act("cover-antigravity")}
-                  >
-                    <Sparkles size={15} />
-                    {coverFeedback.trim()
-                      ? "Antigravity 按意见重生成"
-                      : "Antigravity 生成"}
-                  </button>
-                  <button
-                    disabled={!canCover}
-                    onClick={() => void act("cover-codex")}
-                  >
-                    <Sparkles size={15} />
-                    {coverFeedback.trim() ? "Codex 按意见重生成" : "Codex 生成"}
-                  </button>
-                </>
-              ) : data.antigravity ? (
-                <button
-                  disabled={!canCover}
-                  onClick={() => void act("cover-antigravity")}
-                >
-                  <Sparkles size={15} />
-                  {coverFeedback.trim()
-                    ? "Antigravity 按意见重生成"
-                    : draft.has_cover
-                      ? "Antigravity 重新生成"
-                      : "Antigravity 生成封面"}
-                </button>
-              ) : (
-                <button
-                  disabled={!data.codex || !canCover}
-                  onClick={() =>
-                    void act(data.codex ? "cover-codex" : "cover")
-                  }
-                >
-                  <Sparkles size={15} />
-                  {coverFeedback.trim()
-                    ? "按意见重新生成"
-                    : draft.has_cover
-                      ? data.codex
-                        ? "Codex 重新生成"
-                        : "重新生成"
-                      : data.codex
-                        ? "Codex 生成封面"
-                        : "生成封面"}
-                </button>
-              )}
-            </div>
-            {draft.cover_review_required && (
-              <p className="hint">
-                点击封面可查看高清原图。满意请点「确认使用此封面」解锁投稿，不满意可填写修改意见继续迭代。
-              </p>
-            )}
-            {!data.codex && !data.antigravity && (
-              <p className="hint">
-                Codex 与 Antigravity 暂不可用，可用视频截图作为封面。
-              </p>
-            )}
-          </div>
-        </div>
-        <div className="publish-details">
-          {data.song_available !== undefined && (
-            <SongEditor
-              draft={draft}
-              available={data.song_available}
-              disabled={readOnly || stale || !clip}
-              edits={songEdits}
-              onChange={setSongEdits}
-              onIdentify={() => void act("identify")}
-            />
-          )}
-          {!finalDraft(draft) && (
-            <SubtitleReview
-              project={project}
-              clip={clip}
-              draft={draft}
-              globalSubtitle={data.settings.subtitle_defaults}
-              disabled={readOnly}
-              onGlobalSaved={refresh}
-              onApplyAndRender={async (updatedProject) => {
-                setProject(updatedProject);
-                const nextDraft = await api.prepareDraft(
-                  updatedProject,
-                  draft.clip_id,
-                );
-                setDraft(nextDraft);
-                setFormRevision(nextDraft.revision);
-                refresh();
-              }}
-            />
-          )}
-          <form
-            key={draft.id + ":" + formRevision}
-            ref={form}
-            onChange={() => setDirty(true)}
-            onSubmit={(e) => e.preventDefault()}
-          >
-            <fieldset className="publish-fields" disabled={readOnly}>
-              <label className="field">
-                投稿标题（最多 80 字）
-                <input
-                  name="title"
-                  required
-                  value={titleEdit ?? draft.title}
-                  onChange={(e) =>
-                    setTitleEdit(
-                      e.target.value === draft.title ? null : e.target.value,
-                    )
-                  }
-                />
-                {draft.filename && (
-                  <small className="draft-filename">
-                    {unsaved ? "当前下载文件名（保存后更新）" : "下载文件名"}　
-                    {download.download}
-                  </small>
-                )}
-              </label>
-              <CommonFields data={data} values={draft} />
-              <label className="field">
-                定时发布 · {Intl.DateTimeFormat().resolvedOptions().timeZone}
-                <input
-                  type="datetime-local"
-                  name="scheduled_at"
-                  defaultValue={localSchedule(draft.scheduled_at)}
-                />
-                <small>
-                  留空立即投稿，定时请选择 2 小时至 15
-                  天后。生成封面或调整切点前会自动保存填写的内容。
-                </small>
-              </label>
-            </fieldset>
-            {draft.message && <p className="banner">{draft.message}</p>}
-          </form>
-        </div>
-      </div>
-      <footer className="review-footer">
-        <span
-          role="status"
-          className={error || projectError ? "publish-error" : ""}
-        >
-          {error ||
-            projectError ||
-            busy ||
-            (changed
-              ? "稿件已由其他窗口更新，请关闭后重新打开。"
-              : invalidSong
-                ? "请填写歌名，或撤销歌曲修改。"
-                : unsaved
-                  ? "请保存更改后再确认投稿。"
-                  : issue || "确认后会真实投递到 B 站。")}
-        </span>
-        {finalDraft(draft) ? (
-          <button onClick={close}>关闭</button>
-        ) : (
-          <>
-            <button
-              disabled={!unsaved || readOnly || invalidSong}
-              onClick={() => void act("save")}
-            >
-              保存稿件
-            </button>
-            <button
-              className="primary"
-              disabled={readOnly || unsaved || !!issue || !!projectError}
-              onClick={() => void act("submit")}
-            >
-              <Send size={15} />
-              确认投稿到 B 站
-            </button>
-          </>
-        )}
       </footer>
     </Modal>
   );

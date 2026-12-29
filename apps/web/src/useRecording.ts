@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api";
 import type {
   Capabilities,
+  CharacterProfile,
   Clip,
   DetectorDevice,
   Draft,
@@ -10,7 +11,13 @@ import type {
   Project,
 } from "./api";
 import type { FileUploadState } from "./UploadFeedback";
-import { modelForUpload, normalizeProject, validateProject } from "./editing";
+import {
+  scopedModel,
+  modelKey,
+  normalizeProject,
+  validateProject,
+} from "./editing";
+import { resolveItemCharacterId } from "./recordings";
 import { usePolling } from "./usePolling";
 
 export const jobRunning = (job: Job) =>
@@ -22,6 +29,9 @@ export function useRecording(
   active: boolean,
   drafts: Draft[] = [],
   onSaved?: () => void,
+  characters: CharacterProfile[] = [],
+  initialProject?: string,
+  browseCharacter = "",
 ) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
@@ -35,13 +45,22 @@ export function useRecording(
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const [uploadState, setUploadState] = useState<FileUploadState | null>(null);
-  const [preferred, setPreferred] = useState<string | null>(() => {
+  const owner = (item: Project) =>
+    resolveItemCharacterId(
+      item.character_id ?? undefined,
+      item.source_name,
+      characters,
+    );
+  const key = modelKey(project ? owner(project) : browseCharacter);
+  const [preferences, setPreferences] = useState<Record<string, string>>({});
+  function preference(key: string) {
     try {
-      return localStorage.getItem("songcut-model");
+      return preferences[key] ?? localStorage.getItem(key);
     } catch {
-      return null;
+      return preferences[key] ?? null;
     }
-  });
+  }
+  const preferred = preference(key);
   const [device, setDevice] = useState<DetectorDevice>("auto");
   const pending = useRef<Promise<void> | null>(null);
   const current = useRef<Project | null>(null);
@@ -75,11 +94,11 @@ export function useRecording(
   }
   function chooseModel(id: string | null) {
     try {
-      localStorage.setItem("songcut-model", id ?? "");
+      localStorage.setItem(key, id ?? "");
     } catch {
       /* Storage may be disabled in an embedded browser. */
     }
-    setPreferred(id ?? "");
+    setPreferences((prev) => ({ ...prev, [key]: id ?? "" }));
     if (!locked) edit({ detector_model_id: id });
   }
   function chooseDevice(next: DetectorDevice) {
@@ -193,7 +212,7 @@ export function useRecording(
       setBusy("");
     }
   }
-  async function open(id: string, fromLibrary = false) {
+  async function open(id: string, fromLibrary = false, trialModel?: string) {
     if (
       conflict &&
       !window.confirm("重新载入会丢弃本窗口未保存的修改，继续吗？")
@@ -208,6 +227,7 @@ export function useRecording(
       setJobs(history);
       setInvalidTime(false);
       accept(fresh);
+      if (trialModel) edit({ detector_model_id: trialModel });
       setUploadState(null);
       opened = true;
     });
@@ -215,16 +235,28 @@ export function useRecording(
   }
   useEffect(() => {
     let stale = false;
-    Promise.all([api.projects(), api.capabilities()])
-      .then(async ([list, caps]) => {
+    api
+      .capabilities()
+      .then((caps) => {
+        if (!stale) setCapabilities(caps);
+      })
+      .catch((reason) => {
+        if (!stale) fail(reason);
+      });
+    api
+      .projects()
+      .then(async (list) => {
         if (stale) return;
-        setCapabilities(caps);
         setProjects(list);
         if (!list.length) return;
-        const id = list[0].id;
-        const history = await api.jobs(id);
+        const id =
+          list.find((item) => item.id === initialProject)?.id ?? list[0].id;
+        const history = await api.jobs(id).catch((reason) => {
+          if (!stale) fail(reason);
+          return [];
+        });
         const latest = await api.project(id);
-        if (!stale) {
+        if (!stale && !current.current) {
           setJobs(history);
           accept(latest);
         }
@@ -277,7 +309,7 @@ export function useRecording(
 
   function upload(file: File) {
     return guarded("导入录播", async () => {
-      const previous = await save();
+      await save();
       setUploadState({
         filename: file.name,
         phase: "uploading",
@@ -293,7 +325,14 @@ export function useRecording(
         setUploadState(null);
         // A long upload can outlive a model installation or removal.
         const catalog = await api.models().catch(() => null);
-        const model = modelForUpload(preferred, previous, catalog);
+        const target = owner(p);
+        const profile = characters.find((item) => item.id === target);
+        const model = scopedModel(
+          preference(modelKey(target)),
+          target || (characters.length ? "__unassigned__" : ""),
+          profile?.detector_model_id,
+          catalog,
+        );
         if (model || device !== "auto")
           edit({ detector_model_id: model, detector_device: device });
       } catch (reason) {
@@ -358,6 +397,11 @@ export function useRecording(
     preferred,
     device,
     chooseModel,
+    reconnect: () =>
+      guarded("重新连接", async () => {
+        setCapabilities(await api.capabilities());
+        setProjects(await api.projects());
+      }),
     chooseDevice,
     open,
     upload,

@@ -13,6 +13,7 @@ import unicodedata
 from pydantic import Field
 
 from .domain import Clip, Project, Record, SongCandidate
+from .media_ownership import managed, publish_source
 from .store import ConflictError
 
 TITLE_FORMAT = "【{performer}】{title}{lyric}（{short_date}）"
@@ -22,6 +23,7 @@ log = logging.getLogger(__name__)
 
 
 class Song(Record):
+    error_code: str | None = None
     status: Literal["pending", "recognizing", "matched", "uncertain", "unknown", "error", "manual"] = "pending"
     title: str = ""
     artist: str = ""
@@ -92,7 +94,8 @@ def link_video(data: Path, draft: dict) -> Path | None:
     video = Path(draft["_video"])
     if not video.is_file() or not video.resolve().is_relative_to(data.resolve()):
         return None
-    folder = data / "named"
+    video = publish_source(data, video)
+    folder = managed(data, "named", data / "named")
     folder.mkdir(mode=0o700, exist_ok=True)
     if folder.is_symlink():
         raise ValueError("命名目录不能是符号链接")

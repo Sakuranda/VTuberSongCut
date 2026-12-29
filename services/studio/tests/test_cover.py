@@ -124,6 +124,35 @@ def test_timeout_cleans_up_the_generation(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("songcut-cover-*"))
 
 
+def test_diagnostics_bound_and_redact_cli_output(tmp_path, monkeypatch, caplog):
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"sample")
+    exe = fake_cli(tmp_path, monkeypatch, '''
+        print("diagnostic " * 600, file=sys.stderr)
+        print("Authorization: Bearer topsecret", file=sys.stderr)
+        print("/private/token.txt", file=sys.stderr)
+        sys.exit(7)
+    ''')
+    with pytest.raises(RuntimeError):
+        cover.generate(exe, frame, tmp_path / "cover.jpg", "", "")
+    details = next(record.cover_job for record in caplog.records if hasattr(record, "cover_job"))
+    assert details["exit_code"] == 7 and details["elapsed_ms"] >= 0 and not details["timeout"]
+    assert details["candidate_count"] == 0 and details["rejection_reason"]
+    assert 0 < len(details["stderr"]) <= 1024 and "topsecret" not in caplog.text and "/private/" not in caplog.text
+
+
+def test_reported_cover_file_must_stay_in_workdir(tmp_path):
+    work = tmp_path / "job"
+    work.mkdir()
+    (tmp_path / "external.png").write_bytes(b"outside")
+    (work / "reply.json").write_text('{"cover_file":"../external.png"}')
+    with pytest.raises(RuntimeError):
+        cover._find_artwork(work, "antigravity")
+    (work / "result.png").write_bytes(b"inside")
+    (work / "reply.json").write_text('{"cover_file":"result.png"}')
+    assert cover._find_artwork(work, "antigravity") == work / "result.png"
+
+
 @pytest.mark.parametrize(("stdout_payload", "expected"), [
     ('{"status":"SUCCESS","structured_output":{"song_title":"晴天"}}', "晴天"),
     ('{"status":"SUCCESS","response":"Done\\n{\\"song_title\\":\\"夜曲\\"}"}', "夜曲"),
@@ -222,7 +251,7 @@ def test_antigravity_iterative_feedback_passes_previous_cover_and_rejects_unmodi
     assert rgb[0] > 200 and rgb[1] > 200
 
 
-def test_antigravity_fast_path_skips_json_schema_and_reads_brain_image_directly_without_cp(
+def test_antigravity_fast_path_requires_local_artifact(
     tmp_path, ffmpeg, monkeypatch
 ):
     if os.name != "posix":
@@ -251,19 +280,10 @@ def test_antigravity_fast_path_skips_json_schema_and_reads_brain_image_directly_
     """), encoding="utf-8")
     exe.chmod(0o700)
 
-    title = cover.generate(
-        str(exe),
-        frame,
-        dest,
-        "舞台",
-        "【ii7】情花",
-        provider="antigravity",
-        need_song_title=False,
-    )
-    assert title == ""
-    assert pixels(ffmpeg, dest)[1] > 100
+    with pytest.raises(RuntimeError, match="没有输出封面图片"):
+        cover.generate(str(exe), frame, dest, "舞台", "【ii7】情花", provider="antigravity", need_song_title=False)
+    assert not dest.exists()
 
-    # Also verify arbitrary paths outside /.gemini/antigravity*/brain/ are strictly rejected
     bad_exe = tmp_path / "mock-agy-outside"
     bad_payload = '{"status":"SUCCESS","response":"COVER_PATH: ' + str(outside_img) + '"}'
     bad_exe.write_text(f"#!{sys.executable}\nprint({bad_payload!r})\n", encoding="utf-8")

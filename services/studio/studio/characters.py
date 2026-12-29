@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import fnmatch
+from .character_backfill import matches_prefix
 import json
 import os
 from pathlib import Path
@@ -392,14 +393,8 @@ class CharacterRegistry:
     def match_filename(self, source_name: str) -> CharacterProfile | None:
         if not source_name:
             return None
-        base = Path(source_name).name
-        lower = base.lower()
         for profile in self._sorted_by_prefix():
-            pref = profile.prefix.lower()
-            if not pref or not lower.startswith(pref):
-                continue
-            rest = base[len(pref):]
-            if not rest or rest[0].isdigit() or rest[0] in ("_", "-", ".", " ", "T", "t"):
+            if matches_prefix(source_name, profile.prefix):
                 return profile.model_copy(deep=True)
         return None
 

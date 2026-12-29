@@ -13,12 +13,15 @@ class Settings:
     device: str = "auto"
     model_python: str | None = None
 
+    publish_staging: Path | None = None
+
     @classmethod
     def load(cls):
         configure_runtime()
         root = resource_root()
         data = data_root(root)
-        return cls(root=root, data=data,
+        staging = os.getenv("SONGCUT_PUBLISH_STAGING")
+        return cls(root=root, data=data, publish_staging=Path(staging).expanduser() if staging else None,
                    upstream=Path(os.environ.get("SONGCUT_UPSTREAM", root / "upstream/AutoSlicer-v2")).expanduser().resolve(),
                    checkpoint=Path(os.environ.get("SONGCUT_CHECKPOINT", data / "models/best.pt")).expanduser().resolve(),
                    device=os.environ.get("SONGCUT_DEVICE", "auto"),

@@ -44,7 +44,7 @@ test -f app/apps/web/dist/index.html && test -f app/upstream/AutoSlicer-v2/src/i
 
 [配置示例](../deploy/truenas/service.env.example) 使用 POSIX shell 的 `export` 语法。文件由部署账户自行维护，权限设为 `0600`。更新时保留已有配置。初次部署可先只配置 `SONGCUT_RECORDINGS`，检查历史录播是否完整。
 
-1. 将 `SONGCUT_RECORDINGS` 设为 NAS 上 biliup 的实际录播目录，例如 `/mnt/pool/recordings/biliup`。目录扫描和剪辑只需读取权限。预览与导出保存在 `data/`，应留出足够空间。
+1. 将 `SONGCUT_RECORDINGS` 设为 NAS 上 biliup 的实际录播目录，例如 `/mnt/pool/recordings/biliup`，给拾歌只读挂载。该目录与 `SONGCUT_DATA`、投稿暂存目录不得重叠。不得复制、移动、改名或删除原始录播。归档只改变 SQLite 元数据，网关拒绝 `delete_files=1/true`。NAS 保持 `SONGCUT_ALLOW_FULL_PREVIEW_COPY=0`，不生成整场预览副本。默认只对稳定且至少 4 MiB 的新自动录播启动检测（`SONGCUT_MIN_AUTO_BYTES=4194304`），更小的片段仍可手动打开。
 2. 把训练好的兼容 `.pt` 或 `.pth` 文件放在当前账户能读取的位置。可通过工作台导入模型，也可使用下面的注册命令。命令会验证模型、复制到模型库并输出完整的 SHA-256 模型 ID。重复注册相同内容会复用模型。
 3. 将输出的 64 位 ID 填入 `SONGCUT_AUTO_MODEL_ID`。用 `SONGCUT_AUTO_PATTERN='ii7*'` 选择自动处理的文件名，保留引号。清空模型 ID 可关闭自动处理。
 4. 有配套的游戏画面模板时，复制到 `data/models/scene.npz` 并启用 `SONGCUT_SCENE_MODEL`。该模板需与主播及其游戏界面匹配。模板和主播权重均需自行提供。
@@ -116,7 +116,9 @@ export SONGCUT_PORT=8765
 
 ## 配置投稿并人工复核
 
-1. `SONGCUT_BILIUP_URL` 填从 NAS 可访问的 biliup 网页根地址，不附登录信息和 `/v1`。将 `SONGCUT_BILIUP_WORKDIR` 设为同一录播目录在 biliup 容器内的绝对路径，例如 `/opt`。提交时工作台需要在共享目录创建 MP4 和封面副本，biliup 进程须有权读取这两个文件。
+1. `SONGCUT_BILIUP_URL` 填 NAS 可访问的 biliup 网页根地址，不附登录信息和 `/v1`。`SONGCUT_BILIUP_MANAGE_URL` 填浏览器可访问的管理网关完整地址，留空时仅在 HTTP 工作台按当前主机和已启用的网关端口生成入口。`SONGCUT_PUBLISH_STAGING` 必须是独立可写目录，例如 `/mnt/pool/songcut-publish`；`SONGCUT_BILIUP_WORKDIR` 是同一目录在 biliup 容器内的绝对路径，例如 `/publish`。仅暂存受管成片和封面。必须确认 biliup 的 `/v1/videos` 可按文件名看到暂存成片；未配置暂存目录时默认拒绝投稿。
+
+   仅当旧版 biliup 只能列出录播挂载根目录的文件时，可留空 `SONGCUT_PUBLISH_STAGING`，将 `SONGCUT_BILIUP_WORKDIR` 指向容器内该挂载点并显式设置 `SONGCUT_BILIUP_CREATE_ONLY=1`。此模式需要新建文件权限。人工确认后仅独占新建 `songcut-publish-<随机编号>` 成片与封面，不覆盖、重命名或清理任何文件。失败可能留下未写完的副本。确认两个文件已写完且成片可见后才提交。配置了独立暂存目录时始终按独立目录规则检查。
 2. 在工作台连接 biliup 网页账户。该账户需要文件查看、模板编辑、账号管理和投稿权限。B 站账号在 biliup 中添加并登录。网页连接资料保存在 `data/biliup-login.json`，限制该文件访问权限。
 3. `SONGCUT_PERFORMER` 提供默认主播名。稿件类型默认为「自制」（`copyright=1`），完全保留填写的简介文本；若改为「转载」（`copyright=2`），B 站投稿接口会强制将填写的「稿件来源」（或 `SONGCUT_SOURCE_URL`）插入简介第一行。「投稿设置」可配置账号、稿件类型、分区、标签、来源、**封面主人物设定与第一轮前置预提示词**（及选填的主人物立绘参考图，确保直播截图未出现人物时仍能稳定绘出主角）、单稿补充提示词及标题模板，如 `【{performer}】{title} · {date}`。
 4. 可选安装 Codex CLI（`codex`）或 Gemini Antigravity CLI（`agy`），放到 `bin/` 或设置 `SONGCUT_CODEX` / `SONGCUT_ANTIGRAVITY`，在工作台「账号连接」中完成 Codex 设备码授权或 Antigravity Google OAuth 无浏览器授权。若 NAS 直连 Google / OpenAI 受限，可在 `service.env` 配置 `SONGCUT_AI_PROXY`（或在「账号连接」面板填写并保存 AI 代理地址），该代理仅作用于 `codex` 与 `agy` 授权及封面生成，不影响 biliup 与国内接口。连接后可按「投稿设置」中的默认封面服务（自动选择 / Antigravity / Codex）调用对应引擎生成封面；每次 AI 生成封面后稿件均需人工确认（「确认使用此封面」），也可填写修改意见基于上一版封面与原始截图迭代重生成。如希望仅在本机处理素材，先在「投稿设置」关闭自动生成封面，复核时选「使用视频截图」。
@@ -140,7 +142,13 @@ kill -TERM "$(cat run/studio.pid)"
 flock -w 120 run/studio.lock true
 ```
 
-等锁释放后备份 `data/`、`service.env` 和原始录播。记录当前应用的 Git 版本，以便恢复对应的前后端。更新 `app/`、前端产物和依赖时保留用户目录与数据路径。不要删除正在使用的锁文件。日志按需在停机期间归档。完成后恢复自动启动。
+等锁释放后仅备份 `data/` 和 `service.env`，升级过程不要操作原始录播。记录当前应用的 Git 版本，以便恢复对应的前后端。更新 `app/`、前端产物和依赖时保留用户目录与数据路径。不要删除正在使用的锁文件。日志按需在停机期间归档。完成后恢复自动启动。
+
+### 保留策略与历史人物
+
+默认 `SONGCUT_BILIUP_LEGACY_MUTATE_GUARD=0`，拾歌只检查 biliup 的 `rm`、保留期限及待删除风险，不会阻止上游自行清理。请在 biliup 禁用自动删除。旧版数据库与空闲房间配置修正仅在显式设置 `1` 时尝试，不再创建、恢复或清理 `.songcut-protect` 链接。NAS 请保持默认值。
+
+加载部署环境后运行 `python scripts/audit_studio_data.py --db "$SONGCUT_DATA/studio.sqlite3"` 只读检查。停服后用 `python scripts/backfill_draft_characters.py --db "$SONGCUT_DATA/studio.sqlite3"` 预览；核实后追加 `--apply --backup /安全目录/新文件.sqlite3`，仅写入无冲突的人物身份。已提交、回执不明和处理中的稿件不变。不要把数据库备份放在原片目录。
 
 ```sh
 cd "$HOME/songcut"
@@ -166,7 +174,7 @@ rm -f run/disabled
 .venv/bin/python -m pip install './app/services/studio[songs]'
 ```
 
-[ShazamIO](https://github.com/shazamio/ShazamIO) 在本机生成指纹，向 Shazam 的查询接口发送指纹及必要的请求元数据，并支持通过 `SONGCUT_SHAZAM_ENDPOINTS`（默认 `zh-CN/CN,zh-TW/TW,zh-HK/HK,ja-JP/JP,en-US/US`）在单节点限流或连接异常时自动切换区域节点；同时可通过 `SONGCUT_SONG_PROVIDERS`、`SONGCUT_AUDD_TOKEN`、`SONGCUT_ACRCLOUD_ENDPOINTS`、`SONGCUT_CUSTOM_SONG_APIS` 配置多指纹服务轮换（支持配置多个逗号分隔的 Token 或节点）。开启本地 Whisper 听写时，离线歌词库未命中的片段还会按 `SONGCUT_LYRIC_SEARCH_APIS`（默认 `qqmusic,netease,lrclib,amll`）在多个在线歌词检索接口间自动切换并用相同的多片段五字特征校验歌名。不同时间位置匹配同一版本或歌词多处连续吻合后才自动采用。开启代表歌词时，可按歌名和歌手查询 [LRCLIB](https://lrclib.net/docs) 或 [AMLL](https://amll.dev/reference/http-api/native.html)。这些步骤都不发送视频或完整录音。
+[ShazamIO](https://github.com/shazamio/ShazamIO) 在本机生成指纹，向 Shazam 的查询接口发送指纹及必要的请求元数据，并支持通过 `SONGCUT_SHAZAM_ENDPOINTS`（默认 `zh-CN/CN,zh-TW/TW,zh-HK/HK,ja-JP/JP,en-US/US`）在连接异常时切换区域路径。HTTP 429 会立即暂停同一主机，按 Retry-After 或指数退避等待；冷却记录保存在 `SONGCUT_DATA/song-cooldown.json`；同时可通过 `SONGCUT_SONG_PROVIDERS`、`SONGCUT_AUDD_TOKEN`、`SONGCUT_ACRCLOUD_ENDPOINTS`、`SONGCUT_CUSTOM_SONG_APIS` 配置多指纹服务轮换（支持配置多个逗号分隔的 Token 或节点）。开启本地 Whisper 听写时，离线歌词库未命中的片段还会按 `SONGCUT_LYRIC_SEARCH_APIS`（默认 `qqmusic,netease,lrclib,amll`）在多个在线歌词检索接口间自动切换并用相同的多片段五字特征校验歌名。不同时间位置匹配同一版本或歌词多处连续吻合后才自动采用。开启代表歌词时，可按歌名和歌手查询 [LRCLIB](https://lrclib.net/docs) 或 [AMLL](https://amll.dev/reference/http-api/native.html)。这些步骤都不发送视频或完整录音。
 
 如需优先比对本地中文歌词，可准备 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 兼容的本地模型目录、支持 FTS5 trigram 的 SQLite 和获准使用的歌词。每份 JSON 是一个数组，每项含 `title`、`artist`、`lyrics` 三个字符串，歌词按行分隔。索引包含歌词文本，仅在本地保存。
 

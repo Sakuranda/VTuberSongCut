@@ -11,6 +11,31 @@ from studio.suggestions import _cues, review_suggestions
 np = pytest.importorskip("numpy")
 
 
+def test_export_recovery_finds_completed_analysis_and_distinguishes_manual_deletions(tmp_path, monkeypatch):
+    from studio.suggestions import filter_detection
+
+    project = Project(name="session", source_name="test.flv", source_file="test.flv", duration_ms=180000)
+    recovery = Job(project_id=project.id, kind="detect", status="succeeded", model_id="other")
+    inference = Job(project_id=project.id, kind="detect", status="failed")
+    folder = tmp_path / inference.id
+    folder.mkdir()
+    (folder / "detection-complete").touch()
+    (tmp_path / recovery.id).mkdir()
+    (tmp_path / recovery.id / "test.segments.json").write_text("{}")
+    clips = [Clip(start_ms=0, end_ms=40000), Clip(start_ms=40000, end_ms=80000)]
+    segments = [dict(cut_start=0, cut_end=40), dict(cut_start=40, cut_end=80)]
+    (folder / "test.segments.json").write_text(json.dumps({"input": "test.flv", "segments": segments}))
+    np.save(folder / "test.probs.npy", np.full(560, .9))
+    filter_detection("test.flv", clips, folder, lambda source, items: items[:1])
+    monkeypatch.setattr("studio.suggestions.filter_clips", lambda source, items: [])
+    args = project, [recovery, inference], tmp_path
+    items = review_suggestions(*args)["items"]
+    assert len(items) == 1 and items[0]["start_ms"] == 40000 and items[0]["reason_code"] == "scene_filtered"
+    project.clips = clips[1:]
+    items = review_suggestions(*args, use_scene_filter=False)["items"]
+    assert len(items) == 1 and items[0]["start_ms"] >= 80000
+
+
 def test_excludes_overlapping_edits_and_does_not_leak_scores_across_them():
     p = np.zeros(1000)
     p[:300] = .85

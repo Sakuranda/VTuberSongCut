@@ -35,7 +35,7 @@ class AutoSlicerDetector:
         else:
             command = worker_command("infer", args, repository=self.repository, python=self.python)
         commands = [(command, "检测")]
-        if self.postprocess:
+        if self.postprocess or os.getenv("SONGCUT_REFINE_BOUNDARIES") == "1":
             args = ["--resegment", str(output / source.stem), json.dumps(self.postprocess, allow_nan=False)]
             commands.append((worker_command("probe", args, repository=self.repository, python=self.python), "切歌"))
         with (output / "detector.log").open("w", encoding="utf-8") as log:

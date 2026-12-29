@@ -47,6 +47,16 @@ def wait_finished(service, ident, timeout=10):
     raise AssertionError("training task did not finish")
 
 
+def assert_child_stopped(pid):
+    try:
+        state = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True).stdout.strip()
+    except PermissionError:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    else:
+        assert not state or state.startswith("Z")
+
+
 def test_reviewed_rest_and_other_singing_are_binary_negatives():
     sample = dict(duration_ms=1600, reviewed=True, regions=[
         {"start_ms": 0, "end_ms": 640, "label": "target"},
@@ -186,6 +196,24 @@ def test_start_uses_immutable_snapshot_and_cancelled_queue_never_trains(training
     assert training.get_job(job["id"])["checkpoint_path"] is None
 
 
+def test_training_base_model_must_resolve_and_is_snapshotted(training, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    dataset = ready_dataset(training, tmp_path)
+    monkeypatch.setattr(training.pool, "submit", Mock())
+    training.library = Mock()
+    training.library.resolve.side_effect = ValueError("missing")
+    with pytest.raises(ValueError, match="missing"):
+        training.start(dataset["id"], {"base_model_id": "bad"})
+    assert not training.jobs()
+    training.library.resolve.side_effect = None
+    job = training.start(dataset["id"], {"base_model_id": "known"})
+    training.library.resolve.assert_called_with("known")
+    snapshot = json.loads((Path(job["directory"]) / "snapshot.json").read_text())
+    assert snapshot["settings"]["base_model_id"] == training.get_job(job["id"])["settings"]["base_model_id"] == "known"
+    training.cancel(job["id"])
+
+
 def test_missing_upstream_failure_cannot_register_or_succeed(training, tmp_path):
     registered = []
     training.register_model = lambda *args: registered.append(args)
@@ -232,8 +260,7 @@ def test_cancel_kills_worker_and_child_process_group(training, tmp_path, monkeyp
     assert training.cancel(job["id"])["status"] == "cancelled"
     process.wait(timeout=3)
     # The child must be gone (or already a dead zombie awaiting its reaper).
-    child_state = subprocess.run(["ps", "-p", str(child_pid), "-o", "stat="], capture_output=True, text=True).stdout.strip()
-    assert not child_state or child_state.startswith("Z")
+    assert_child_stopped(child_pid)
     training.pool.shutdown(wait=True)
     assert training.get_job(job["id"])["status"] == "cancelled"
     assert process.returncode == -signal.SIGKILL
@@ -328,7 +355,7 @@ def test_cancellation_keeps_compute_busy_until_worker_reaped(training, tmp_path,
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX restart process-group contract")
-def test_restart_terminates_recorded_worker_and_children_before_unlocking(training, tmp_path):
+def test_restart_terminates_recorded_worker_and_children_before_unlocking(training, tmp_path, monkeypatch):
     job_id = "recorded-restart-worker"
     directory = training.root / "jobs" / job_id
     directory.mkdir(parents=True)
@@ -342,12 +369,24 @@ def test_restart_terminates_recorded_worker_and_children_before_unlocking(traini
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(.02)
         child_pid = int(marker.read_text(encoding="utf-8"))
+        try:
+            subprocess.run(["ps", "-p", str(process.pid)], capture_output=True)
+        except PermissionError:
+            from threading import Thread
+            Thread(target=process.wait, daemon=True).start()
+            original_run = subprocess.run
+
+            def inspect_child(command, **kwargs):
+                if command == ["ps", "-ww", "-p", str(process.pid), "-o", "command="]:
+                    return subprocess.CompletedProcess(command, 0, " ".join(process.args))
+                return original_run(command, **kwargs)
+
+            monkeypatch.setattr(subprocess, "run", inspect_child)
         training._save_job(dict(id=job_id, dataset_id="dataset", status="running", pid=process.pid))
         reopened = TrainingService(training.settings, training.store)
         assert reopened.get_job(job_id)["status"] == "interrupted"
         process.wait(timeout=3)
-        child_state = subprocess.run(["ps", "-p", str(child_pid), "-o", "stat="], capture_output=True, text=True).stdout.strip()
-        assert not child_state or child_state.startswith("Z")
+        assert_child_stopped(child_pid)
     finally:
         training._terminate_tree(process.pid)
         process.wait(timeout=3)

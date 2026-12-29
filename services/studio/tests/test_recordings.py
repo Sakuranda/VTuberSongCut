@@ -25,6 +25,7 @@ def setup(tmp_path, monkeypatch):
     folder.mkdir()
     monkeypatch.setenv("SONGCUT_RECORDINGS", str(folder))
     monkeypatch.setenv("SONGCUT_AUTO_MODEL_ID", "voice")
+    monkeypatch.setenv("SONGCUT_MIN_AUTO_BYTES", "0")
     cfg = Settings(tmp_path, tmp_path / "data", tmp_path / "engine", tmp_path / "voice.pt")
     store = Store(cfg.data / "studio.sqlite3")
     media = SimpleNamespace(ffmpeg="ffmpeg", probe=lambda p: (90000, True), source_fps=lambda p: 30)
@@ -43,6 +44,78 @@ def put(path, data=b"clip"):
     path.write_bytes(data)
     os.utime(path, (1000, 1000))
     return path
+
+
+def test_recording_diagnostics_archive_and_preview_policy(setup, monkeypatch):
+    service, args = setup
+    monkeypatch.delenv("SONGCUT_MIN_AUTO_BYTES")
+    monkeypatch.delenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", raising=False)
+    service = Recordings(*args)
+    clock = 2000
+    monkeypatch.setattr("studio.recordings.time", SimpleNamespace(time=lambda: clock))
+    service.scan()
+    tiny = put(service.root / "ii7-tiny.flv")
+    put(service.root / "ii7-valid.mp4", b"a" * (4 * 1024 * 1024))
+    put(service.root / "ssb.flv")
+    put(service.root / "zero.flv", b"")
+    future = put(service.root / "future.flv")
+    os.utime(future, (4000, 4000))
+    service.scan()
+    clock += service.stable
+    service.scan()
+    rows = {row["name"]: row for row in service.listing()["items"]}
+    assert rows["zero.flv"]["reason_code"] == "zero_byte"
+    assert rows["future.flv"]["reason_code"] == "future_mtime"
+    assert rows["ssb.flv"]["status"] == "ready" and rows["ssb.flv"]["reason_code"] == "settled"
+    assert rows["ii7-valid.mp4"]["status"] == "queued"
+    item = rows[tiny.name]
+    assert item["status"] == "empty" and item["reason_code"] == "tiny_fragment"
+    assert item["message"] == "片段过短（疑似断流碎片），已跳过自动检测"
+    ident = item["id"]
+    assert service.open(ident).source_file == str(tiny)
+    assert not service.store.jobs()
+    with pytest.raises(ValueError, match="预览"):
+        service.studio.preview(ident, force=True)
+    app = FastAPI()
+    app.include_router(service.router)
+    with TestClient(app) as client:
+        url = f"/api/recordings/{ident}/archive"
+        assert client.post(url, json={"archived": True}).json()["archived"]
+        service.scan()
+        assert ident not in {row["id"] for row in service.listing()["items"]}
+        assert service._item(ident)["archived"]
+        assert not client.post(url, json={"archived": False}).json()["archived"]
+    assert tiny.read_bytes() == b"clip" and tiny.stat().st_nlink == 1
+    previews = []
+    monkeypatch.setenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", "1")
+    monkeypatch.setattr(service.studio, "preview", previews.append)
+    service.open(ident)
+    assert previews == [ident]
+
+
+@pytest.mark.parametrize("change", ["source_file", "detector_model_id", "name"])
+def test_recording_rejects_only_stale_detection_inputs(setup, monkeypatch, change):
+    service, _ = setup
+    put(service.root / "ii7.mp4")
+    service.scan()
+    ident = service.listing()["items"][0]["id"]
+    service.open(ident)
+
+    def detect(*args):
+        current = service.store.get(ident)
+        setattr(current, change, "changed")
+        service.store.save(current, current.revision)
+        return [Clip(start_ms=1, end_ms=2000)]
+
+    monkeypatch.setattr(AutoSlicerDetector, "detect", detect)
+    monkeypatch.setattr(service, "_export", lambda *args: None)
+    if change == "name":
+        service._run(ident, "job")
+        assert service.store.get(ident).clips and service.store.get(ident).name == "changed"
+    else:
+        with pytest.raises(ConflictError):
+            service._run(ident, "job")
+        assert not service.store.get(ident).clips
 
 
 def test_unconfigured_service_does_not_scan_or_start(setup, monkeypatch):

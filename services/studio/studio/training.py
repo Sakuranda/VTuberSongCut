@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from threading import RLock
 from uuid import uuid4
 
+from .domain import Record
 from .store import ConflictError
 from .runtime import worker_command
 
@@ -28,6 +29,18 @@ DEFAULT_SETTINGS = {"device": "auto", "steps": 2000, "batch_size": 2, "num_worke
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+class TrainingDataset(Record):
+    id: str
+    name: str
+    target_name: str
+    character_id: str | None = None
+    revision: int = 0
+    samples: list[dict]
+    scope: str = SCOPE
+    created_at: str
+    updated_at: str
 
 
 def file_sha256(path):
@@ -127,7 +140,7 @@ def plan_segments(dataset):
 
 
 def normalize_settings(settings):
-    if not isinstance(settings, dict) or set(settings) - set(DEFAULT_SETTINGS):
+    if not isinstance(settings, dict) or set(settings) - set(DEFAULT_SETTINGS) - {"base_model_id"}:
         raise ValueError("包含不支持的训练设置")
     values = {**DEFAULT_SETTINGS, **settings}
     if values["device"] not in ("auto", "cpu", "mps", "cuda"):
@@ -144,7 +157,8 @@ def normalize_settings(settings):
 
 
 class TrainingService:
-    def __init__(self, settings, store, register_model=None):
+    def __init__(self, settings, store, register_model=None, library=None):
+        self.library = library
         self.settings, self.store, self.register_model = settings, store, register_model
         self.root = (settings.data / "training").resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -176,13 +190,13 @@ class TrainingService:
         with self.store.connect() as db:
             return [json.loads(row[0]) for row in db.execute("SELECT data FROM training_datasets ORDER BY rowid DESC")]
 
-    def create_dataset(self, name, target_name):
+    def create_dataset(self, name, target_name, character_id=None):
         if not isinstance(name, str) or not name.strip() or not isinstance(target_name, str) or not target_name.strip():
             raise ValueError("请填写数据集名称和目标演唱者")
         if len(name) > 200 or len(target_name) > 200:
             raise ValueError("名称不能超过 200 字符")
-        dataset = dict(id=uuid4().hex, name=name.strip(), target_name=target_name.strip(), revision=0,
-                       samples=[], scope=SCOPE, created_at=now(), updated_at=now())
+        dataset = TrainingDataset(id=uuid4().hex, name=name.strip(), target_name=target_name.strip(),
+                                  samples=[], character_id=character_id, created_at=now(), updated_at=now()).model_dump()
         with self.store.connect() as db:
             db.execute("INSERT INTO training_datasets VALUES (?,?,?)", (dataset["id"], 0, json.dumps(dataset, ensure_ascii=False)))
         return dataset
@@ -205,7 +219,8 @@ class TrainingService:
             raise ConflictError("数据集已更新，请重新载入后再保存")
         return dataset
 
-    def add_sample(self, ident, path, name, duration_ms, sha256=None, split="train", expected_revision=None):
+    def add_sample(self, ident, path, name, duration_ms, sha256=None, split="train", expected_revision=None, *,
+                   recording_id=None, regions=None):
         dataset = self.get_dataset(ident)
         path = Path(path).expanduser().resolve()
         if not path.is_file() or type(duration_ms) is not int or duration_ms < 640:
@@ -218,7 +233,10 @@ class TrainingService:
         if any(sample["sha256"] == actual_hash for sample in dataset["samples"]):
             raise ValueError("该素材已在此数据集中，重复文件不能用于训练或验证")
         dataset["samples"].append(dict(id=uuid4().hex, name=str(name)[:240], path=str(path), duration_ms=duration_ms,
-                                       sha256=actual_hash, split=split, reviewed=False, regions=[]))
+                                       sha256=actual_hash, split=split, reviewed=False,
+                                       regions=validate_regions(regions or [], duration_ms),
+                                       source_kind="recording_reference" if recording_id else "upload",
+                                       recording_id=recording_id))
         return self._save_dataset(dataset, expected_revision)
 
     def update_sample(self, ident, sample_id, changes, expected_revision=None):
@@ -271,6 +289,10 @@ class TrainingService:
             if expected_revision is not None and dataset["revision"] != expected_revision:
                 raise ConflictError("数据集已更新，请重新载入后再开始训练")
             values = normalize_settings(settings or {})
+            if (base := values.get("base_model_id")) is not None:
+                if not isinstance(base, str) or not base.strip() or not self.library:
+                    raise ValueError("请选择有效的基础模型")
+                self.library.resolve(base)
             if mode == "full":
                 validate_training_dataset(dataset)
                 segments = None
@@ -416,6 +438,10 @@ class TrainingService:
         deadline = time.monotonic() + 5
         while True:
             try:
+                try:
+                    os.killpg(pid, 0)
+                except ProcessLookupError:
+                    return True
                 result = subprocess.run(["ps", "-e", "-o", "pgid=,stat="], capture_output=True, text=True, timeout=3)
                 if result.returncode:
                     return False
@@ -423,6 +449,8 @@ class TrainingService:
                              for line in result.stdout.splitlines() if (fields := line.split()))
                 if not active:
                     return True
+            except PermissionError:
+                pass
             except (OSError, subprocess.SubprocessError):
                 return False
             if time.monotonic() >= deadline:

@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from threading import Lock
+from threading import Lock, Thread
 from uuid import uuid4
 from pydantic import Field
 from .domain import Record
@@ -47,6 +47,8 @@ class ModelLibrary:
         self.folder.mkdir(parents=True, exist_ok=True)
         self._runtime = None
         self._runtime_lock = Lock()
+        self._probe_lock = Lock()
+        self._probing = False
         self._seed_lock = Lock()
         self._seed_attempted = False
         self.seed_error = None
@@ -70,6 +72,23 @@ class ModelLibrary:
         if result.returncode:
             raise ValueError("模型校验失败：" + data.get("error", "无法读取兼容检查点"))
         return data
+
+    def runtime_status(self, refresh=False):
+        def warm():
+            try:
+                self.runtime()
+                self.seed()
+            finally:
+                with self._probe_lock:
+                    self._probing = False
+
+        with self._probe_lock:
+            if not self._probing and (refresh or self._runtime is None):
+                self._runtime = None
+                self._probing = True
+                Thread(target=warm, daemon=True, name="model-probe").start()
+            state = self._runtime or dict(devices=[], engine_ready=False, engine_error=None)
+            return dict(state, engine_probing=self._probing)
 
     def runtime(self) -> dict:
         with self._runtime_lock:
@@ -98,8 +117,9 @@ class ModelLibrary:
             except ValueError as exc:
                 self.seed_error = str(exc)
 
-    def list(self) -> list[ModelInfo]:
-        self.seed()
+    def list(self, *, seed=True) -> list[ModelInfo]:
+        if seed:
+            self.seed()
         with self.store.connect() as db:
             rows = db.execute("SELECT path, info FROM models ORDER BY rowid DESC").fetchall()
         return [self._info(path, raw) for path, raw in rows]

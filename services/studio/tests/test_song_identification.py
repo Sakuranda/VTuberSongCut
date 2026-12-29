@@ -13,7 +13,8 @@ from studio import song_identification as songs
 
 
 @pytest.fixture(autouse=True)
-def no_network(monkeypatch):
+def no_network(monkeypatch, tmp_path):
+    monkeypatch.setenv("SONGCUT_DATA", str(tmp_path))
     async def unexpected(*args, **kwargs):
         pytest.fail("No network requests are allowed in recognition tests")
 
@@ -22,7 +23,6 @@ def no_network(monkeypatch):
     monkeypatch.setattr(songs, "_next_request", 0)
     monkeypatch.setattr(songs, "_limited_until", 0)
     songs._endpoint_cooldown.clear()
-    songs._rate_limited_endpoints.clear()
     songs._provider_cooldown.clear()
     monkeypatch.setattr(songs, "REQUEST_INTERVAL", 0)
 
@@ -183,7 +183,21 @@ def test_limited_request_stops_immediately(monkeypatch):
     assert 0 < songs._limited_until - songs.time.monotonic() <= 3600
 
 
-def test_shazam_discovery_rotates_endpoints_on_rate_limit_and_network_error(monkeypatch):
+def test_cooldown_backoff_and_structured_errors(monkeypatch):
+    now = 10000
+    monkeypatch.setattr(songs, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    for seconds in (120, 300, 600, 1200, 1800, 1800):
+        songs._rate_limit("")
+        assert songs.get_cooldown_status()["remaining_s"] == seconds
+        now += seconds + 1
+        assert not songs.get_cooldown_status()["active"]
+    assert songs._aggregate([])["error_code"] == "no_match"
+    assert songs._aggregate([], "识曲服务超时")["error_code"] == "network_timeout"
+    assert songs._aggregate([], "识曲服务限流")["error_code"] == "rate_limited"
+    assert songs._aggregate([(0, False, {"title": "one"}), (20000, True, {"title": "two"})])["error_code"] == "conflicting_matches"
+
+
+def test_shazam_discovery_stops_after_single_host_rate_limit(monkeypatch):
     monkeypatch.setenv("SONGCUT_SHAZAM_ENDPOINTS", "zh-CN/CN,zh-TW/TW,en-US/US")
     visited = []
 
@@ -203,12 +217,14 @@ def test_shazam_discovery_rotates_endpoints_on_rate_limit_and_network_error(monk
         return None
 
     monkeypatch.setattr(songs.asyncio, "sleep", fast_sleep)
-    res = asyncio.run(transport.request("POST", url, headers={}, json=payload))
-    assert res["track"]["title"] == "切换成功"
-    assert any("/zh-CN/CN/" in u for u in visited)
-    assert any("/zh-TW/TW/" in u for u in visited)
-    assert any("/en-US/US/" in u for u in visited)
-    assert songs._limited_until == 0
+    with pytest.raises(songs._LookupError, match="限流"):
+        asyncio.run(transport.request("POST", url, headers={}, json=payload))
+    assert visited == [url]
+    monkeypatch.setattr(songs, "_limited_until", 0)
+    assert 0 < songs.get_cooldown_status()["remaining_s"] <= 120
+    with pytest.raises(songs._LookupError, match="限流"):
+        asyncio.run(transport.request("POST", url, headers={}, json=payload))
+    assert visited == [url]
 
 
 def test_cross_provider_failover_rotates_tokens_and_agrees_across_positions(monkeypatch):

@@ -74,5 +74,6 @@ def identify(path, duration_ms, ffmpeg, *, stopping):
         return result
     if result["status"] == "error":
         local["message"] += "。" + result["message"]
+        local["error_code"] = result.get("error_code")
     local["candidates"] = (result.get("candidates", []) + local["candidates"])[:5]
     return local

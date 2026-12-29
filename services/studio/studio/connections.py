@@ -11,7 +11,7 @@ from threading import Event, RLock, Thread, Timer
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import Field, SecretStr
 
 from .biliup import Biliup
@@ -118,14 +118,15 @@ def resolve_antigravity_exe() -> str | None:
 
 
 class Connections:
-    def __init__(self, data: Path):
+    def __init__(self, data: Path, staging=None):
+        self.data, self.staging = data, staging
         global _configured_proxy
         self.file = data / "biliup-login.json"
         self.proxy_file = data / "ai-proxy.json"
         self.lock = RLock()
         self.proxy = self._load_proxy()
         _configured_proxy = self.proxy
-        self.bili = Biliup(login=json.loads(self.file.read_text()) if self.file.is_file() else None)
+        self.bili = Biliup(data=self.data, staging=self.staging, login=json.loads(self.file.read_text()) if self.file.is_file() else None)
         self.exe = shutil.which(os.environ.get("SONGCUT_CODEX", "codex"))
         self.antigravity_exe = resolve_antigravity_exe()
         self.pending = None
@@ -202,6 +203,9 @@ class Connections:
 
     def view(self):
         status = self.status()
+        gateway_port = 0
+        if self.bili.url and os.getenv("SONGCUT_RECORDINGS", "").strip():
+            gateway_port = int(os.getenv("SONGCUT_BILIUP_GATEWAY_PORT", "19158") or "0")
         with self.lock:
             codex = dict(installed=bool(self.exe), connected=status["codex"], pending=bool(self.pending),
                          code=self.code, url=self.url, message=self.message or
@@ -222,27 +226,30 @@ class Connections:
                 antigravity=antigravity,
                 proxy=mask_proxy(self.proxy),
                 biliup=dict(
+                    manage_url=os.getenv("SONGCUT_BILIUP_MANAGE_URL", "").strip() if gateway_port > 0 else "",
                     configured=self.file.is_file() or bool(
                         os.getenv("SONGCUT_BILIUP_USERNAME") or os.getenv("SONGCUT_BILIUP_COOKIE_FILE")
                     ),
                     connected=self.bili.connected,
                     message=status["message"],
-                    gateway_port=int(os.getenv("SONGCUT_BILIUP_GATEWAY_PORT", "19158") or "0")
-                    if (os.getenv("SONGCUT_BILIUP_URL", "").strip() and os.getenv("SONGCUT_RECORDINGS", "").strip())
-                    else 0,
+                    gateway_port=gateway_port,
                 ),
             )
 
-    def refresh(self):
+    def refresh(self, request: Request):
         with self.lock:
             if not self.pending and not self.agy_pending:
                 self.cache_until = 0
-        return self.view()
+        result = self.view()
+        biliup = result["biliup"]
+        if biliup["gateway_port"] > 0 and not biliup["manage_url"] and request.url.scheme == "http":
+            biliup["manage_url"] = str(request.url.replace(port=biliup["gateway_port"], path="/", query=""))
+        return result
 
     def login(self, body: Login):
         values = dict(username=body.username.strip(), password=body.password.get_secret_value())
         with self.lock:
-            client = Biliup(login=values)
+            client = Biliup(data=self.data, staging=self.staging, login=values)
             status = client.status()
             if not client.connected:
                 client.close()

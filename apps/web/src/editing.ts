@@ -25,6 +25,20 @@ export function trimShortcut(
   } as const;
 }
 
+export const modelKey = (characterId?: string | null) =>
+  `songcut-model:${characterId || "__unassigned__"}`;
+export function scopedModel(
+  preferred: string | null,
+  characterId: string,
+  defaultId: string | null | undefined,
+  catalog: ModelCatalog | null,
+) {
+  return modelForUpload(
+    preferred ?? (characterId ? (defaultId ?? "") : null),
+    null,
+    catalog,
+  );
+}
 export function modelForUpload(
   preferred: string | null,
   previous: Project | null,
@@ -109,12 +123,12 @@ export function validateProject(project: Project): string | null {
     if (
       !Number.isInteger(clip.subtitle.font_size) ||
       clip.subtitle.font_size < 16 ||
-      clip.subtitle.font_size > 100 ||
+      clip.subtitle.font_size > 120 ||
       !Number.isInteger(clip.subtitle.margin_bottom) ||
       clip.subtitle.margin_bottom < 0 ||
-      clip.subtitle.margin_bottom > 400
+      clip.subtitle.margin_bottom > 500
     )
-      return `${label}的字幕字号须为 16–100，底部边距须为 0–400 的整数。`;
+      return `${label}的字幕字号须为 16–120，底部边距须为 0–500 的整数。`;
     const settings = clip.export_settings;
     if (
       !settings ||

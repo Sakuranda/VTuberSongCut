@@ -271,20 +271,25 @@ export function ConnectionPanel({ onChange }: { onChange: () => void }) {
           <p className="hint">
             先在 biliup 添加 B 站账号，再返回这里检查连接，刷新可选的投稿账号。
           </p>
-          <a
-            className="biliup-link"
-            href={`http://${window.location.hostname}:${biliup?.gateway_port || 19159}/`}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            去 biliup 登录 B 站账号
-            <ArrowUpRight size={15} />
-          </a>
+          {biliup?.manage_url &&
+            /^https?:\/\//i.test(biliup.manage_url) &&
+            (biliup.gateway_port ?? 1) > 0 && (
+              <a
+                className="biliup-link"
+                href={biliup.manage_url}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                去 biliup 登录 B 站账号
+                <ArrowUpRight size={15} />
+              </a>
+            )}
         </section>
       </div>
       <form className="connection-proxy" onSubmit={submitProxy}>
         <label className="field">
-          AI 服务代理（可选，仅用于 Antigravity / Codex 访问海外接口，不影响 biliup 录播与 B 站投稿）
+          AI 服务代理（可选，仅用于 Antigravity / Codex 访问海外接口，不影响
+          biliup 录播与 B 站投稿）
           <input
             name="proxy"
             value={proxyInput ?? data?.proxy ?? ""}

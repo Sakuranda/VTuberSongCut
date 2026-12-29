@@ -7,6 +7,14 @@ from pathlib import Path
 import subprocess
 import sys
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+try:
+    from studio.adapters import rust_audio
+except ImportError:
+    rust_audio = None
+
 
 def validate_postprocess(profile):
     """Accept only numeric overrides, keeping the checkpoint's frame grid fixed."""
@@ -30,7 +38,13 @@ def stereo_levels(source, start, duration):
     """Mid and side RMS in 100 ms bins. Keep raw PCM memory bounded."""
     import numpy as np
 
-    command = [os.environ.get("AUTOSLICER_FFMPEG") or "ffmpeg", "-nostdin", "-v", "error",
+    ffmpeg = os.environ.get("AUTOSLICER_FFMPEG") or "ffmpeg"
+    if rust_audio is not None and os.getenv("SONGCUT_DISABLE_RUST_AUDIO") != "1":
+        levels = rust_audio.compute_stereo_levels(source, start, duration, ffmpeg=ffmpeg)
+        if levels is not None:
+            return levels
+
+    command = [ffmpeg, "-nostdin", "-v", "error",
                "-ss", str(start), "-i", str(source), "-t", str(duration), "-map", "0:a:0",
                "-ar", "8000", "-ac", "2", "-f", "s16le", "-"]
     blocks = []
@@ -43,7 +57,7 @@ def stereo_levels(source, start, duration):
             power = np.column_stack([(x * x).mean(axis=1) for x in (mid, side)])
             blocks.append(10 * np.log10(power + 1e-12))
     if process.returncode or not blocks:
-        return np.empty((0, 2))
+        return np.empty((0, 2), dtype=np.float32)
     return np.concatenate(blocks)
 
 
@@ -194,10 +208,15 @@ def resegment(prefix, profile):
     probs = np.load(prefix + ".probs.npy", allow_pickle=False)
     if probs.ndim != 1 or not len(probs) or not np.isfinite(probs).all():
         raise ValueError("演唱概率无效，无法切歌")
-    options = validate_postprocess(profile).copy()
+    options = validate_postprocess(profile if profile is not None else {}).copy()
     threshold = options.pop("split_long_s", None)
     config = PostProcessConfig(**options)
-    segments = probs_to_segments(probs, config, total_duration_s=data["duration_s"])
+    if "segments" in data and "songcut_postprocess" not in data:
+        data["original_segments"] = data["segments"]
+    if not profile and "original_segments" in data:
+        segments = [segment.copy() for segment in data["original_segments"]]
+    else:
+        segments = probs_to_segments(probs, config, total_duration_s=data["duration_s"])
     if threshold and data.get("input") and Path(data["input"]).is_file():
         segments = list(split_medleys(segments, data["input"], threshold, config.min_song_s))
     for left, right in zip(segments, segments[1:]):

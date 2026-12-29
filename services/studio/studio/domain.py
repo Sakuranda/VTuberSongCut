@@ -134,6 +134,7 @@ class Clip(Record):
 
 
 class Project(Record):
+    character_id: str | None = None
     schema_version: int = 1
     id: str = Field(default_factory=uid)
     revision: int = 0
