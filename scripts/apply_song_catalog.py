@@ -26,7 +26,7 @@ def apply_catalog(db, rows, template, *, commit=False):
         db.execute("BEGIN IMMEDIATE" if commit else "BEGIN")
         for row in rows:
             draft = Publishing._read(db, row["id"], row["revision"])
-            if (draft["status"] != "review" or draft.get("_custom_title")
+            if (draft["status"] != "review" or draft.get("_custom_title") or draft.get("_identifying")
                     or not Path(draft["_video"]).is_file()
                     or draft["clip_id"] != row["clip_id"] or draft["project_id"] != row["project_id"]
                     or draft["title"] != row["old_title"]):

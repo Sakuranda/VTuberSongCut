@@ -12,6 +12,8 @@ import type {
 } from "./api";
 import type { FileUploadState } from "./UploadFeedback";
 import {
+  locksEditor,
+  mergeBackgroundChanges,
   scopedModel,
   modelKey,
   normalizeProject,
@@ -40,6 +42,7 @@ export function useRecording(
   const [busy, setBusy] = useState("正在连接工作台");
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
+  const [songConflict, setSongConflict] = useState<Project | null>(null);
   const [pollError, setPollError] = useState(false);
   const [invalidTime, setInvalidTime] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -67,7 +70,7 @@ export function useRecording(
   const baseline = useRef<Project | null>(null);
   const runningJob = jobs.find(jobRunning);
   const dirty = project !== baseline.current;
-  const locked = !!busy || (!!runningJob && runningJob.kind !== "export");
+  const locked = !!busy || locksEditor(runningJob);
   const blocked = !!busy || !!runningJob || conflict || invalidTime;
   const reviewRevision = drafts.reduce(
     (version, d) =>
@@ -87,7 +90,44 @@ export function useRecording(
     apply(p);
     setProjects((list) => [p, ...list.filter((other) => other.id !== p.id)]);
     setConflict(false);
+    setSongConflict(null);
     setSaveFailed(false);
+  }
+  function mergeUpdate(fresh: Project, submitted = current.current) {
+    const base = baseline.current;
+    const local = current.current;
+    if (!base || !local || !submitted) return null;
+    const merged = mergeBackgroundChanges(base, local, fresh);
+    const retry =
+      submitted === local
+        ? merged
+        : mergeBackgroundChanges(base, submitted, fresh);
+    if (!merged || !retry) {
+      setSongConflict(
+        mergeBackgroundChanges(base, local, fresh, "keep-local-song")
+          ? fresh
+          : null,
+      );
+      return null;
+    }
+    baseline.current = fresh;
+    apply(merged);
+    return retry;
+  }
+  function keepSongEdits() {
+    const base = baseline.current;
+    const local = current.current;
+    if (!base || !local || !songConflict) return;
+    const merged = mergeBackgroundChanges(
+      base,
+      local,
+      songConflict,
+      "keep-local-song",
+    );
+    if (!merged) return;
+    accept(songConflict);
+    apply(merged);
+    setError("");
   }
   function edit(patch: Partial<Project>) {
     if (current.current) apply({ ...current.current, ...patch });
@@ -112,18 +152,31 @@ export function useRecording(
     if (invalidTime) throw new Error("请先修正片段的起止时间。");
     if (conflict) throw new Error("其他窗口已修改这份录播，请先处理版本冲突。");
     if (pending.current) await pending.current;
+    const base = baseline.current;
     const draft = current.current;
-    if (!draft || draft === baseline.current) return draft;
+    if (!base || !draft || draft === base) return draft;
     const issue = validateProject(draft);
     if (issue) throw new Error(issue);
     setSaveFailed(false);
     setSaving(true);
     // A late response must never overwrite changes made while saving.
+    let submitted = draft;
     const task = api
       .save(draft)
+      .catch(async (reason) => {
+        if (!(reason instanceof ApiError) || reason.status !== 409) throw reason;
+        // A preview or recognition may have landed just before autosave.
+        // Retry the original edit once, leaving any newer keystrokes unsaved.
+        const fresh = normalizeProject(await api.project(draft.id));
+        if (baseline.current !== base) throw reason;
+        const retry = mergeUpdate(fresh, draft);
+        if (!retry) throw reason;
+        submitted = retry;
+        return api.save(retry);
+      })
       .then((raw) => {
         if (current.current?.id !== draft.id) return;
-        if (current.current === draft) accept(raw);
+        if (current.current === submitted) accept(raw);
         else {
           baseline.current = normalizeProject(raw);
           apply({ ...current.current, revision: raw.revision });
@@ -291,10 +344,17 @@ export function useRecording(
             jobs.some((old) => old.id === job.id && jobRunning(old)),
         );
         if (finished) {
-          const fresh = await api.project(project.id, signal);
-          if (signal.aborted || current.current?.id !== project.id) return;
-          if (current.current === baseline.current) accept(fresh);
-          else setConflict(true);
+          const fresh = normalizeProject(await api.project(project.id, signal));
+          if (
+            signal.aborted ||
+            current.current?.id !== project.id ||
+            pending.current
+          )
+            return;
+          if (baseline.current && fresh.revision > baseline.current.revision) {
+            if (current.current === baseline.current) accept(fresh);
+            else if (!mergeUpdate(fresh)) setConflict(true);
+          }
         }
         setJobs(list);
         setPollError(false);
@@ -392,6 +452,7 @@ export function useRecording(
     error,
     setError,
     conflict,
+    keepSongEdits: songConflict ? keepSongEdits : undefined,
     pollError,
     uploadState,
     preferred,

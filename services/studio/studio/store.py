@@ -53,6 +53,17 @@ class Store:
                 raise ConflictError("项目已更新，请重新载入后再保存")
         return project
 
+    def attach_preview(self, ident: str, source: Path, target: Path):
+        """Attach to the latest edit atomically, only if it still uses this source."""
+        with self.connect() as db:
+            changed = db.execute("""
+                UPDATE projects SET revision=revision+1,
+                    data=json_set(data, '$.preview_file', ?, '$.revision', revision+1)
+                WHERE id=? AND json_extract(data, '$.source_file')=?
+            """, (str(target), ident, str(source))).rowcount
+            if changed != 1:
+                raise ConflictError("原始录播已变化，请重新打开录播")
+
     def save_job(self, job: Job):
         with self.connect() as db:
             db.execute("INSERT INTO jobs VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",

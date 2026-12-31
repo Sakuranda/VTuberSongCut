@@ -14,8 +14,11 @@ from studio.adapters.media import FFmpegMedia
 from studio.config import Settings
 from studio.domain import Clip
 from studio.jobs import JobRunner
+from studio.media_ownership import (
+    auto_preview_allowed, is_raw_recording, preview_allowed, private_asset, publish_source, writable_root,
+)
 from studio.recordings import Recordings
-from studio.service import Studio
+from studio.service import Studio, preview_path
 from studio.store import ConflictError, Store
 
 
@@ -46,7 +49,7 @@ def put(path, data=b"clip"):
     return path
 
 
-def test_recording_diagnostics_archive_and_preview_policy(setup, monkeypatch):
+def test_recording_diagnostics_and_archive(setup, monkeypatch):
     service, args = setup
     monkeypatch.delenv("SONGCUT_MIN_AUTO_BYTES")
     monkeypatch.delenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", raising=False)
@@ -74,8 +77,6 @@ def test_recording_diagnostics_archive_and_preview_policy(setup, monkeypatch):
     ident = item["id"]
     assert service.open(ident).source_file == str(tiny)
     assert not service.store.jobs()
-    with pytest.raises(ValueError, match="预览"):
-        service.studio.preview(ident, force=True)
     app = FastAPI()
     app.include_router(service.router)
     with TestClient(app) as client:
@@ -86,11 +87,113 @@ def test_recording_diagnostics_archive_and_preview_policy(setup, monkeypatch):
         assert service._item(ident)["archived"]
         assert not client.post(url, json={"archived": False}).json()["archived"]
     assert tiny.read_bytes() == b"clip" and tiny.stat().st_nlink == 1
-    previews = []
-    monkeypatch.setenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", "1")
-    monkeypatch.setattr(service.studio, "preview", previews.append)
+
+
+@pytest.mark.parametrize("policy", [None, "", "0", "1"])
+def test_raw_recording_preview_policy(setup, monkeypatch, policy):
+    service, _ = setup
+    if policy is None:
+        monkeypatch.delenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", raising=False)
+    else:
+        monkeypatch.setenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", policy)
+    source = put(service.root / "ii7-show.flv")
+    before = source.stat()
+    service.scan()
+    ident = service.listing()["items"][0]["id"]
+    studio = service.studio
+
+    def encode(path, target, **kwargs):
+        assert path == source
+        target.write_bytes(b"playable")
+
+    monkeypatch.setattr(studio.media, "preview", encode, raising=False)
+    assert service.open(ident).source_file == str(source)
+    if policy == "1":
+        job, = service.store.jobs()
+    else:
+        assert not service.store.jobs()
+        if policy == "0":
+            for force in (False, True):
+                with pytest.raises(ValueError, match="原始录播禁止生成整场预览副本"):
+                    studio.preview(ident, force=force)
+            assert not service.store.jobs()
+        else:
+            job = studio.preview(ident)
+    if policy != "0":
+        studio.runner.close()
+        assert service.store.get_job(job.id).status == "succeeded"
+        target = studio.data / "jobs" / job.id / "preview.mp4"
+        assert preview_path(service.store.get(ident), verified=True) == target
+        assert target.read_bytes() == b"playable"
+        assert studio.preview(ident).id == job.id
+    assert list(service.root.iterdir()) == [source]
+    after = source.stat()
+    assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+    assert after.st_nlink == 1 and source.read_bytes() == b"clip"
+
+
+@pytest.mark.parametrize("change", ["growing", "reassigned", "clip_edit"])
+def test_raw_preview_attaches_to_latest_edit_only_if_source_is_stable(setup, monkeypatch, change):
+    service, _ = setup
+    monkeypatch.delenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", raising=False)
+    put(service.root / "ii7-show.flv")
+    service.scan()
+    project = service.open(service.listing()["items"][0]["id"])
+
+    def encode(source, target, **kwargs):
+        target.write_bytes(b"preview")
+        if change == "growing":
+            source.write_bytes(b"new data from recorder")
+        else:
+            if change == "reassigned":
+                project.source_file = str(put(service.root / "different.flv"))
+            else:
+                project.clips.append(Clip(start_ms=200, end_ms=4000, title="手动标注"))
+            service.store.save(project, project.revision)
+
+    monkeypatch.setattr(service.media, "preview", encode, raising=False)
+    job = service.studio.preview(project.id)
+    service.studio.runner.close()
+    latest = service.store.get(project.id)
+    if change == "clip_edit":
+        assert job.status == "succeeded" and latest.revision == 2
+        assert latest.clips == project.clips and preview_path(latest, verified=True)
+        assert service.store.save(latest, latest.revision).revision == 3
+    else:
+        assert job.status == "failed" and "原始录播已变化" in job.message
+        assert not latest.preview_file
+        assert not (service.studio.data / "jobs" / job.id / "preview.mp4").exists()
+
+
+def test_raw_preview_refuses_redirected_output(setup, monkeypatch):
+    service, _ = setup
+    monkeypatch.delenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", raising=False)
+    source = put(service.root / "ii7-show.flv")
+    service.scan()
+    ident = service.listing()["items"][0]["id"]
     service.open(ident)
-    assert previews == [ident]
+    (service.studio.data / "jobs").symlink_to(service.root, target_is_directory=True)
+    job = service.studio.preview(ident)
+    service.studio.runner.close()
+    assert job.status == "failed" and "符号链接" in job.message
+    assert list(service.root.iterdir()) == [source] and source.read_bytes() == b"clip"
+
+
+@pytest.mark.parametrize("policy", ["0", "1"])
+def test_preview_override_never_grants_raw_write_or_publish_access(setup, monkeypatch, policy):
+    service, _ = setup
+    monkeypatch.setenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", policy)
+    raw = put(service.root / "recording.mp4")
+    data = service.studio.data
+    upload = put(data / "upload.flv")
+    assert preview_allowed(upload) and auto_preview_allowed(upload)
+    assert is_raw_recording(raw)
+    with pytest.raises(ValueError):
+        writable_root(service.root / "jobs")
+    with pytest.raises(ValueError):
+        private_asset(raw)
+    with pytest.raises(ValueError):
+        publish_source(data, raw)
 
 
 @pytest.mark.parametrize("change", ["source_file", "detector_model_id", "name"])

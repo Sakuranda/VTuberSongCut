@@ -128,7 +128,8 @@ def test_desktop_detection_input_identity(tmp_path, field):
         assert job.status == "failed" and len(clips) == 1
 
 
-def test_zero_copy_training_reference_and_removal(client):
+def test_zero_copy_training_reference_and_removal(client, monkeypatch):
+    monkeypatch.setenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", "0")
     library = client.app.state.recordings
     source = library.root / "94000.flv"
     source.write_bytes(b"synthetic raw")
@@ -153,7 +154,8 @@ def test_zero_copy_training_reference_and_removal(client):
     assert sample["path"] == str(source) and not sample["reviewed"] and sample["split"] == "validation"
     assert sample["regions"] == [dict(start_ms=500, end_ms=4500, label="target")]
     route = samples + "/" + sample["id"]
-    assert client.post(route + "/preview").status_code == 422
+    blocked = client.post(route + "/preview")
+    assert blocked.status_code == 422 and blocked.json()["detail"] == "原始录播禁止生成整场预览副本"
     assert not client.request("DELETE", route, json={"revision": 1}).json()["samples"]
     assert not list(library.config.data.rglob("*.flv")) and not list(library.config.data.rglob("*.mp4"))
     assert source.stat().st_ino == before.st_ino and source.read_bytes() == b"synthetic raw"

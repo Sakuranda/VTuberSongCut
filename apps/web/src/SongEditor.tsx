@@ -19,6 +19,7 @@ export function SongEditor({
 }) {
   const song = draft.song;
   const status = songState(draft);
+  const recognizing = status === "recognizing";
   const candidates = song?.candidates ?? [];
   const { title, artist, lyric } = edits ?? {
     title: song?.title ?? "",
@@ -33,14 +34,14 @@ export function SongEditor({
           歌曲信息
           <span data-song={status}>{songStatus[status]}</span>
         </h3>
-        {!finalDraft(draft) && available && (
+        {!finalDraft(draft) && (available || recognizing) && (
           <button
             type="button"
             onClick={onIdentify}
-            disabled={!draft.has_video || !!edits || status === "recognizing"}
+            disabled={!draft.has_video || !!edits || recognizing}
           >
             <AudioLines size={15} />
-            {status === "recognizing"
+            {recognizing
               ? "识曲中…"
               : status === "pending"
                 ? "识别歌曲"
@@ -49,11 +50,17 @@ export function SongEditor({
         )}
       </div>
       <div className="hint" role="status">
-        {song?.message && <p>{song.message}</p>}
-        {!finalDraft(draft) &&
-          (available
-            ? "可用本地听写比对歌词，或联网查询音频指纹。"
-            : "自动识曲暂不可用，可以手动填写。")}
+        {recognizing ? (
+          "正在后台识曲，可随时手动填写歌名或调整切点，手填内容优先。"
+        ) : (
+          <>
+            {song?.message && <p>{song.message}</p>}
+            {!finalDraft(draft) &&
+              (available
+                ? "可用本地听写比对歌词，或联网查询音频指纹。"
+                : "自动识曲暂不可用，可以手动填写。")}
+          </>
+        )}
       </div>
       {candidates.length > 0 && (
         <details open={status === "uncertain"} className="song-options">

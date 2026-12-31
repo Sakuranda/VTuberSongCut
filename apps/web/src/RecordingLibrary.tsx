@@ -39,8 +39,8 @@ export function useLibrary(active: boolean) {
     setRefreshing(true);
     setCount((n) => n + 1);
   }
-  // Closing a review while detection or cover generation is running must not drop its result.
-  const identifying = publishing?.items.some(
+  // Keep background song results live even after the user enters the cutter.
+  const processing = publishing?.items.some(
     (d) => songState(d) === "recognizing" || activeDraft(d),
   );
   usePolling(
@@ -71,9 +71,9 @@ export function useLibrary(active: boolean) {
       }
     },
     !catalog ||
-      ((!publishing || active || refreshing || !!identifying) &&
+      ((!publishing || active || refreshing || !!processing) &&
         catalog.enabled),
-    5000,
+    processing ? 2000 : 5000,
     String(count),
   );
   return { catalog, publishing, error, refresh, setPublishing };

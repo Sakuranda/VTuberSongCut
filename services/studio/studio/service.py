@@ -11,7 +11,7 @@ from .adapters.media import FFmpegMedia
 from .adapters.lyrics import parse_lrc
 from .scene_filter import filter_clips
 from .suggestions import filter_detection
-from .media_ownership import preview_allowed
+from .media_ownership import preview_allowed, preview_directory
 
 
 def check_detection(original, current):
@@ -32,6 +32,14 @@ def _identity(path: Path):
     if not path.is_file() or not stat.st_size:
         raise ValueError("找不到可用的预览或原始素材")
     return [str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+@contextmanager
+def preview_source(source: Path):
+    before = _identity(source)
+    yield before
+    if _identity(source) != before:
+        raise ConflictError("原始录播已变化，请重新打开录播")
 
 
 def preview_path(project: Project, *, verified=False) -> Path | None:
@@ -112,24 +120,22 @@ class Studio:
 
         def operation(job_id):
             source = Path(project.source_file)
-            before = _identity(source)
-            output = self.data / "jobs" / job_id
+            output = preview_directory(self.data) / job_id
             output.mkdir(parents=True)
             target = output / "preview.mp4"
+            stamp = output / "preview.identity.json"
             self.runner.update_progress(job_id, 0, "正在生成兼容预览")
             try:
-                self.media.preview(source, target, duration_ms=project.duration_ms,
-                                   on_progress=lambda value: self.runner.update_progress(job_id, value),
-                                   on_fallback=lambda: self.runner.reset_progress(job_id, "正在转换兼容预览"),
-                                   **({"force_transcode": True} if force else {}))
-                current = self.store.get(ident)
-                if _identity(Path(current.source_file)) != before:
-                    raise ConflictError("原始录播已变化，请重新打开录播")
-                (output / "preview.identity.json").write_text(json.dumps([before, _identity(target)]), encoding="utf-8")
-                current.preview_file = str(target)
-                self.store.save(current, current.revision)
+                with preview_source(source) as before:
+                    self.media.preview(source, target, duration_ms=project.duration_ms,
+                                       on_progress=lambda value: self.runner.update_progress(job_id, value),
+                                       on_fallback=lambda: self.runner.reset_progress(job_id, "正在转换兼容预览"),
+                                       **({"force_transcode": True} if force else {}))
+                stamp.write_text(json.dumps([before, _identity(target)]), encoding="utf-8")
+                self.store.attach_preview(ident, source, target)
             except Exception:
                 target.unlink(missing_ok=True)
+                stamp.unlink(missing_ok=True)
                 raise
             return [target.name]
         return self.runner.submit(ident, "preview", operation, project.revision)

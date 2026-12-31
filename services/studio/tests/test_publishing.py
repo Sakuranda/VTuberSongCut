@@ -330,9 +330,12 @@ def test_restart_recovers_inflight_work_without_automatic_submission(local, inte
         d = export(c, local)
         with c.app.state.studio.store.connect() as db:
             db.execute("UPDATE drafts SET data=json_set(data, '$.status', ?) WHERE id=?", (interrupted, d["id"]))
+            if interrupted == "covering":
+                db.execute("UPDATE drafts SET data=json_set(data, '$._identifying', 1, '$._identify_token', 'old')")
     with local.open() as restarted:
         saved = draft(restarted)
         assert saved["status"] == recovery and saved["revision"] > d["revision"]
+        assert not {"_identifying", "_identify_token"} & stored_draft(restarted, saved).keys()
         assert act(restarted, saved, confirmed=True).status_code == 409
         local.submit.assert_not_called()
 
@@ -432,7 +435,7 @@ def test_offline_name_updates_metadata_keeps_cut_and_download(local, monkeypatch
         local.submit.assert_not_called()
 
 
-def test_auto_song_rejects_stale_and_overlapping_operations(local, monkeypatch):
+def test_auto_song_rejects_duplicate_recognition_and_stale_render(local, monkeypatch):
     from studio.song_titles import TITLE_FORMAT
     entered, finish = Event(), Event()
     def recognize(*args):
@@ -448,10 +451,12 @@ def test_auto_song_rejects_stale_and_overlapping_operations(local, monkeypatch):
         try:
             assert d["song"]["status"] == "recognizing"
             assert act(c, d, "identify").status_code == 409
-            assert act(c, d, confirmed=True).status_code == 409
             clip = local.project.clips[0].model_dump()
             clip["start_ms"] += 1000
             save_clips(c, 0, [clip])
+            trimmed = draft(c)
+            assert trimmed["needs_render"] and trimmed["start_ms"] == 63000
+            assert act(c, trimmed, confirmed=True).status_code == 409
         finally:
             finish.set()
         c.app.state.publishing.songs.submit(lambda: None).result(timeout=3)
@@ -465,6 +470,381 @@ def test_auto_song_rejects_stale_and_overlapping_operations(local, monkeypatch):
         d = draft(c)
         assert d["title"] == "【主播】Song（26.10.05）" and not d["song"]["lyric"]
         local.submit.assert_not_called()
+
+
+@contextmanager
+def recognizing(client, local, monkeypatch, *, auto=True):
+    """Hold the real song executor inside its first lookup until the test releases it."""
+    started, release = Event(), Event()
+    service = client.app.state.publishing
+
+    def recognize(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return {"status": "matched", "title": "后台结果", "artist": "歌手"}
+
+    lookup = Mock(side_effect=recognize)
+    monkeypatch.setattr(publishing.song_search, "identify", lookup)
+    settings = {"auto_identify": auto, "include_lyrics": False, "auto_cover": True}
+    assert client.put(QUEUE + "/settings", json=settings).is_success
+    try:
+        item = export(client, local)
+        if not auto:
+            item = act(client, item, "identify").json()
+        assert started.wait(5)
+        assert item["status"] == "review" and item["song"]["status"] == "recognizing"
+        assert item["song"]["message"] == "正在后台识曲，可随时手动填写或剪辑"
+        assert not item["machine_busy"] and not item["in_progress"]
+        assert "_identify_token" not in item
+        yield item
+    finally:
+        release.set()
+        service.songs.submit(lambda: None).result(timeout=5)
+
+
+def stored_draft(client, item):
+    service = client.app.state.publishing
+    with service.store.connect() as db:
+        return service._read(db, item["id"])
+
+
+@pytest.mark.parametrize("manual", ["song", "title", "cutter", "trim_then_song"])
+def test_manual_edits_invalidate_running_recognition(local, monkeypatch, manual):
+    monkeypatch.setenv("SONGCUT_NAMED_EXPORTS", "1")
+    with local.open() as client:
+        service = client.app.state.publishing
+        with recognizing(client, local, monkeypatch) as item:
+            local.status["codex"] = True
+            service._schedule_retry(item["id"], 120)
+            if manual == "title":
+                saved = client.put(endpoint(item), json={**METADATA, "revision": item["revision"]}).json()
+                assert saved["title"] == METADATA["title"]
+            else:
+                if manual in {"cutter", "trim_then_song"}:
+                    clip = local.project.clips[0].model_dump()
+                    clip["start_ms"] += 500
+                    if manual == "cutter":
+                        clip.update(title="手填", original_artist="原唱")
+                    save_clips(client, 0, [clip])
+                    item = draft(client)
+                    assert item["start_ms"] == 62500 and item["needs_render"]
+                if manual == "cutter":
+                    saved = item
+                else:
+                    saved = client.put(endpoint(item) + "/song", json={
+                        "revision": item["revision"], "title": "手填", "artist": "原唱", "lyric": "手填歌词",
+                    }).json()
+                assert saved["song"]["status"] == "manual" and "手填" in saved["title"]
+                assert saved["clip_title"] == "手填" and saved["song"]["artist"] == "原唱"
+                assert service.store.get("show").clips[0].title == "手填"
+                if manual in {"cutter", "trim_then_song"}:
+                    assert saved["needs_render"] and act(client, saved, confirmed=True).status_code == 409
+                    assert not (service.folder.parent / "named").exists()
+            assert item["id"] not in service._retry_schedule
+            assert not {"_identifying", "_identify_token"} & stored_draft(client, item).keys()
+        assert draft(client) == saved
+        local.generate.assert_not_called()
+        local.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["frame", "cover", "cover-approve"])
+def test_recognition_merges_latest_edits_decisions_and_cover(local, monkeypatch, action):
+    with local.open() as client:
+        service = client.app.state.publishing
+        with recognizing(client, local, monkeypatch) as item:
+            token = stored_draft(client, item)["_identify_token"]
+            summary = client.get(QUEUE + "/sessions/show").json()["summary"]
+            assert summary["busy"] == 0 and summary["pending"] == 1
+            assert client.get(endpoint(item) + "/video").content == b"export"
+            metadata = {**METADATA, "title": item["title"], "revision": item["revision"]}
+            edited = client.put(endpoint(item), json=metadata).json()
+            assert client.put(endpoint(item), json=metadata).status_code == 409
+            decision = client.patch(f"{QUEUE}/drafts/{item['id']}/decision", json={
+                "decision": "needs_trim", "revision": edited["revision"],
+            }).json()
+            assert decision["review_decision"] == "needs_trim"
+            batch = client.post(QUEUE + "/drafts/batch-decision", json={
+                "decision": "approved", "draft_ids": [item["id"]],
+            }).json()
+            assert not batch["errors"]
+            deferred = act(client, batch["items"][0], "defer").json()
+            local.status["codex"] = True
+            assert act(client, deferred, action).is_success
+            service.covers.submit(lambda: None).result(timeout=5)
+            latest = draft(client)
+            assert latest["song"]["status"] == "recognizing" and latest["status"] == "review"
+            assert stored_draft(client, latest)["_identify_token"] == token
+            assert act(client, latest, "identify").status_code == 409
+        service.covers.submit(lambda: None).result(timeout=5)
+        final = draft(client)
+        assert final["revision"] == latest["revision"] + 1
+        assert final["song"]["status"] == "matched" and "后台结果" in final["title"]
+        assert final["review_decision"] == "approved"
+        assert all(final[k] == v for k, v in METADATA.items() if k != "title")
+        assert final["cover_review_required"] == (action == "cover")
+        assert final["message"] == latest["message"]
+        assert local.generate.call_count == int(action == "cover")
+        assert not {"_identifying", "_identify_token"} & stored_draft(client, final).keys()
+
+
+def test_recognition_finishing_inside_exclusive_cover_cannot_leave_a_phantom_job(local, monkeypatch):
+    started, release_cover = Event(), Event()
+
+    def delayed_art(*args):
+        started.set()
+        assert release_cover.wait(10)
+        return artwork(*args)
+
+    local.generate.side_effect = delayed_art
+    with local.open() as client:
+        service = client.app.state.publishing
+        try:
+            with recognizing(client, local, monkeypatch) as item:
+                local.status["codex"] = True
+                covering = act(client, item, "cover").json()
+                assert started.wait(5) and covering["machine_busy"]
+                assert act(client, covering, "defer").status_code == 409
+            assert draft(client) == covering
+        finally:
+            release_cover.set()
+        service.covers.submit(lambda: None).result(timeout=5)
+        final = draft(client)
+        assert final["status"] == "review" and final["song"]["status"] == "pending"
+        assert final["cover_review_required"] and not service._any_identifying()
+        assert service.store.get("show").revision == 0
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_trim_replaces_inflight_token_and_only_new_render_can_name_song(local, monkeypatch, batch):
+    with local.open() as client:
+        service = client.app.state.publishing
+        with recognizing(client, local, monkeypatch) as item:
+            token = stored_draft(client, item)["_identify_token"]
+            clip = local.project.clips[0].model_dump()
+            clip["start_ms"] = 60000
+            revision = save_clips(client, 0, [clip])
+            assert draft(client)["render_reason"] == "clip_changed"
+            if batch:
+                assert client.post("/api/projects/show/sync", json={"revision": revision}).json()["synced"] == 1
+            else:
+                assert client.post(PREPARE, json={"revision": revision}).json()["status"] == "preparing"
+            service.runner.pool.submit(lambda: None).result(timeout=5)
+            fresh = stored_draft(client, item)
+            assert fresh["_identifying"] and fresh["_identify_token"] != token
+            assert fresh["_clip"]["start_ms"] == 60000
+            monkeypatch.setattr(publishing.song_search, "identify", lambda *a, **kw: {
+                "status": "matched", "title": "新成片",
+            })
+        saved = draft(client)
+        assert saved["song"]["title"] == "新成片" and not saved["needs_render"]
+        assert service.store.get("show").revision == revision + 1
+        assert client.get(endpoint(item) + "/video").content == b"60000"
+
+
+def test_submission_invalidates_recognition_even_when_receipt_is_pending(local, monkeypatch):
+    started, release = Event(), Event()
+
+    def delayed_submit(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return RECEIPT
+
+    local.submit.side_effect = delayed_submit
+    with local.open() as client, ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with recognizing(client, local, monkeypatch, auto=False) as item:
+                future = pool.submit(act, client, item, confirmed=True)
+                assert started.wait(5)
+                pending = draft(client)
+                assert pending["status"] == "submitting" and pending["machine_busy"]
+                assert not {"_identifying", "_identify_token"} & stored_draft(client, item).keys()
+            assert draft(client) == pending
+        finally:
+            release.set()
+        assert future.result(timeout=5).json()["status"] == "submitted"
+        assert draft(client)["title"] == item["title"]
+        local.submit.assert_called_once()
+
+
+def test_backfill_during_recognition_retains_character_and_custom_title(local, monkeypatch):
+    from studio.characters import CharacterProfile
+
+    with local.open() as client:
+        service = client.app.state.publishing
+        with recognizing(client, local, monkeypatch, auto=False) as item:
+            service.characters.save(CharacterProfile(id="new", name="人物", prefix="other", include_lyrics=False))
+            response = client.post("/api/characters/backfill-apply", json={
+                "assignments": [{"project_id": "show", "character_id": "new"}],
+            })
+            assert response.json() == {"projects": 1, "drafts": 1}
+            assert draft(client)["song"]["status"] == "recognizing"
+        assert draft(client)["character_id"] == "new" and draft(client)["song"]["title"] == "后台结果"
+        edited = client.put(endpoint(item), json={**METADATA, "revision": draft(client)["revision"]}).json()
+        monkeypatch.setattr(publishing.song_search, "identify", lambda *a, **kw: {
+            "status": "matched", "title": "新结果", "lyric": "短句",
+        })
+        assert act(client, edited, "identify").is_success
+        service.songs.submit(lambda: None).result(timeout=5)
+        assert draft(client)["title"] == METADATA["title"]
+        assert draft(client)["song"]["title"] == "新结果"
+
+
+def test_cancelled_queue_entry_skips_decoding_and_stale_render_cannot_erase_song(local, monkeypatch):
+    recognize = Mock()
+    monkeypatch.setattr(publishing.song_search, "identify", recognize)
+    with local.open() as client:
+        service = client.app.state.publishing
+        item = export(client, local)
+        original = service.store.get("show")
+        release = Event()
+        service.songs.submit(release.wait, 5)
+        try:
+            running = act(client, item, "identify").json()
+            saved = client.put(endpoint(item) + "/song", json={
+                "revision": running["revision"], "title": "未命名歌曲",
+            }).json()
+            assert saved["song"]["status"] == "manual"
+            with pytest.raises(publishing.ConflictError):
+                service._begin(original, original.clips[0])
+            assert draft(client) == saved
+        finally:
+            release.set()
+        assert client.put(QUEUE + "/settings", json={"auto_identify": True}).is_success
+        assert client.post(PREPARE, json={"revision": saved["project_revision"]}).is_success
+        service.runner.pool.submit(lambda: None).result(timeout=5)
+        service.songs.submit(lambda: None).result(timeout=5)
+        assert draft(client)["song"]["status"] == "manual"
+        assert not service._any_identifying()
+        recognize.assert_not_called()
+
+
+def test_manual_title_cancels_pending_retry_even_after_selection_and_restart(local, monkeypatch):
+    monkeypatch.setenv("SONGCUT_SONG_MAX_RETRIES", "3")
+    monkeypatch.setenv("SONGCUT_SONG_RETRY_BASE_SECONDS", "300")
+    identify = Mock(return_value={"status": "error", "message": "请求失败"})
+    monkeypatch.setattr(publishing.song_search, "identify", identify)
+    with local.open() as client:
+        service = client.app.state.publishing
+        item = export(client, local)
+        assert act(client, item, "identify").is_success
+        service.songs.submit(lambda: None).result(timeout=5)
+        due_at = service._retry_schedule[item["id"]]
+        saved = client.put(endpoint(item), json={**METADATA, "revision": draft(client)["revision"]}).json()
+        assert not service._try_dispatch_retry(item["id"], due_at=due_at)
+        assert draft(client) == saved
+    with local.open() as client:
+        assert item["id"] not in client.app.state.publishing._retry_schedule
+        assert draft(client)["title"] == METADATA["title"]
+    identify.assert_called_once()
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_retry_tokens_survive_review_edits_and_are_invalidated_by_manual_song(local, monkeypatch, automatic):
+    monkeypatch.setenv("SONGCUT_SONG_MAX_RETRIES", "3")
+    monkeypatch.setenv("SONGCUT_SONG_RETRY_BASE_SECONDS", "300")
+    identify = Mock(return_value={"status": "error", "message": "请求失败"})
+    find_lyric = Mock()
+    monkeypatch.setattr(publishing.song_search, "identify", identify)
+    monkeypatch.setattr(publishing.song_lyrics, "find_lyric", find_lyric)
+    with local.open() as client:
+        service = client.app.state.publishing
+        item = export(client, local)
+        assert act(client, item, "identify").is_success
+        service.songs.submit(lambda: None).result(timeout=5)
+        retry_entered, release = Event(), Event()
+
+        def retry(*args, **kwargs):
+            retry_entered.set()
+            assert release.wait(5)
+            return {"status": "matched", "title": "旧的结果"}
+
+        identify.side_effect = retry
+        ident = item["id"]
+        try:
+            if automatic:
+                assert service._try_dispatch_retry(ident)
+            else:
+                assert client.post(QUEUE + "/retry-songs", json={"draft_ids": [ident]}).json()["queued"] == 1
+            assert retry_entered.wait(5)
+            token = stored_draft(client, item)["_identify_token"]
+            changed = act(client, draft(client), "defer").json()
+            assert changed["song"]["status"] == "recognizing"
+            assert token and token == stored_draft(client, item)["_identify_token"]
+            saved = client.put(endpoint(item) + "/song", json={
+                "revision": changed["revision"], "title": "人工选择",
+            }).json()
+        finally:
+            release.set()
+        service.songs.submit(lambda: None).result(timeout=5)
+        assert draft(client) == saved and saved["song"]["status"] == "manual"
+        assert ident not in service._retry_schedule and not service._any_identifying()
+        find_lyric.assert_not_called()
+
+
+def test_automatic_cover_still_runs_when_user_has_not_chosen_one(local, monkeypatch):
+    with local.open() as client:
+        with recognizing(client, local, monkeypatch):
+            local.status["codex"] = True
+        client.app.state.publishing.covers.submit(lambda: None).result(timeout=5)
+        local.generate.assert_called_once()
+        assert "后台结果" in local.generate.call_args.args[-1]
+        assert draft(client)["cover_review_required"]
+
+
+def test_explicit_frame_choice_survives_another_render_and_recognition(local, monkeypatch):
+    with local.open() as client:
+        service = client.app.state.publishing
+        item = export(client, local)
+        assert act(client, item, "frame").is_success
+        local.status["codex"] = True
+        monkeypatch.setattr(publishing.song_search, "identify", lambda *a, **kw: {
+            "status": "matched", "title": "新成片",
+        })
+        assert client.put(QUEUE + "/settings", json={
+            "auto_identify": True, "auto_cover": True, "include_lyrics": False,
+        }).is_success
+        revision = save_clips(client, 0, [{**local.project.clips[0].model_dump(), "start_ms": 60000}])
+        assert client.post(PREPARE, json={"revision": revision}).is_success
+        service.runner.pool.submit(lambda: None).result(timeout=5)
+        service.songs.submit(lambda: None).result(timeout=5)
+        assert draft(client)["song"]["title"] == "新成片"
+        assert client.get(endpoint(item) + "/cover").content == b"frame-60000"
+        local.generate.assert_not_called()
+
+
+def test_manual_song_during_final_lyric_lookup_wins_at_commit(local, monkeypatch):
+    entered, release = Event(), Event()
+
+    def lyrics(*args):
+        entered.set()
+        assert release.wait(5)
+        return "过期建议", "测试"
+
+    monkeypatch.setattr(publishing.song_search, "identify", lambda *a, **kw: {
+        "status": "matched", "title": "识别结果",
+    })
+    monkeypatch.setattr(publishing.song_lyrics, "find_lyric", lyrics)
+    with local.open() as client:
+        item = act(client, export(client, local), "identify").json()
+        try:
+            assert entered.wait(5)
+            manual = client.put(endpoint(item) + "/song", json={
+                "revision": item["revision"], "title": "手动标注", "lyric": "手填内容",
+            }).json()
+            assert manual["song"]["status"] == "manual"
+        finally:
+            release.set()
+        client.app.state.publishing.songs.submit(lambda: None).result(timeout=5)
+        assert draft(client) == manual
+        assert client.app.state.studio.store.get("show").clips[0].title == "手动标注"
+
+
+def test_close_releases_whisper_worker(local, monkeypatch):
+    shutdown = Mock()
+    monkeypatch.setattr(publishing.song_search, "shutdown_worker", shutdown)
+    with local.open():
+        shutdown.assert_not_called()
+    shutdown.assert_called_once()
 
 
 def test_ambiguous_song_keeps_title_and_never_guesses(local, monkeypatch):
@@ -525,6 +905,12 @@ def test_batch_naming_is_revision_pinned_and_atomic(local, monkeypatch):
             result = apply_catalog(db, [row], template)
             assert result[0]["title"] == "【ii7】短歌（26.10.05）"
             assert draft(c) == d
+            db.execute("UPDATE drafts SET data=json_set(data,'$._identifying',1)")
+            db.commit()
+            with pytest.raises(publishing.ConflictError):
+                apply_catalog(db, [row], template, commit=True)
+            db.execute("UPDATE drafts SET data=json_remove(data,'$._identifying')")
+            db.commit()
             with pytest.raises(KeyError):
                 apply_catalog(db, [row, dict(row, id="missing")], template, commit=True)
             assert draft(c) == d

@@ -146,36 +146,30 @@ def any_provider_available() -> bool:
     return False
 
 
-def cooldown_remaining() -> float:
+def _provider_wait(name: str) -> float | None:
+    """Seconds until the first usable endpoint, or None for an unconfigured provider."""
     now = time.monotonic()
-    waits: list[float] = []
-    for name in configured_providers():
-        if name == "shazam" and find_spec("shazamio") is not None:
-            if (delay := get_cooldown_status()["remaining_s"]):
-                waits.append(delay)
-                continue
-            eps = configured_shazam_endpoints()
-            ep_waits = [max(0.0, _endpoint_cooldown.get(ep, 0.0) - now) for ep in eps]
-            if any(w == 0.0 for w in ep_waits):
-                return 0.0
-            if ep_waits:
-                waits.append(min(ep_waits))
-        elif name == "audd" and _audd_tokens():
-            tok_waits = [max(0.0, _provider_cooldown.get(f"audd:{i}", 0.0) - now) for i in range(len(_audd_tokens()))]
-            if any(w == 0.0 for w in tok_waits):
-                return 0.0
-            waits.append(min(tok_waits))
-        elif name == "acrcloud" and _acrcloud_endpoints():
-            acr_waits = [max(0.0, _provider_cooldown.get(f"acr:{i}", 0.0) - now) for i in range(len(_acrcloud_endpoints()))]
-            if any(w == 0.0 for w in acr_waits):
-                return 0.0
-            waits.append(min(acr_waits))
-        elif name == "custom" and _custom_apis():
-            cus_waits = [max(0.0, _provider_cooldown.get(f"custom:{i}", 0.0) - now) for i in range(len(_custom_apis()))]
-            if any(w == 0.0 for w in cus_waits):
-                return 0.0
-            waits.append(min(cus_waits))
-    return min(waits) if waits else 0.0
+    if name == "shazam":
+        if delay := get_cooldown_status()["remaining_s"]:
+            return delay
+        deadlines = [_endpoint_cooldown.get(ep, 0.0) for ep in configured_shazam_endpoints()]
+    else:
+        if name == "audd":
+            prefix, entries = "audd", _audd_tokens()
+        elif name == "acrcloud":
+            prefix, entries = "acr", _acrcloud_endpoints()
+        elif name == "custom":
+            prefix, entries = "custom", _custom_apis()
+        else:
+            return None
+        deadlines = [_provider_cooldown.get(f"{prefix}:{i}", 0.0) for i in range(len(entries))]
+    return max(0.0, min(deadlines) - now) if deadlines else None
+
+
+def cooldown_remaining() -> float:
+    return min((wait for name in configured_providers()
+                if (name != "shazam" or find_spec("shazamio") is not None)
+                and (wait := _provider_wait(name)) is not None), default=0.0)
 
 
 def _positions(duration_ms: int) -> list[int]:
@@ -610,23 +604,18 @@ def identify(path: Path, duration_ms: int, ffmpeg: str = "ffmpeg") -> dict:
     if duration_ms < 4000:
         return _result("unknown", "片段过短，无法可靠识曲")
 
-    providers = configured_providers()
-    has_shazam = False
-    shazam_cls = None
+    # Avoid the import, serial queue, audio extraction and request spacing when
+    # every configured endpoint is cooling down. Other providers can still run.
+    waits = {name: _provider_wait(name) for name in configured_providers()}
+    providers = [name for name, delay in waits.items() if delay == 0]
     if "shazam" in providers:
         try:
             from shazamio import Shazam as shazam_cls
-            has_shazam = True
         except ImportError:
-            has_shazam = False
-
-    active_non_shazam = [
-        name for name in providers
-        if (name == "audd" and _audd_tokens())
-        or (name == "acrcloud" and _acrcloud_endpoints())
-        or (name == "custom" and _custom_apis())
-    ]
-    if not has_shazam and not active_non_shazam:
+            providers.remove("shazam")
+    if not providers:
+        if any(waits.values()):
+            return _result("error", "识曲服务限流，请稍后重试")
         return _result("error", "未安装识曲组件，请安装 shazamio==0.9.0")
 
     with _serial:
@@ -636,12 +625,11 @@ def identify(path: Path, duration_ms: int, ffmpeg: str = "ffmpeg") -> dict:
         last_result: dict | None = None
 
         for name in providers:
+            # A preceding request can start a cooldown while we wait for _serial.
+            if _provider_wait(name):
+                last_result = last_result or _result("error", "识曲服务限流，请稍后重试")
+                continue
             if name == "shazam":
-                if not has_shazam:
-                    continue
-                if get_cooldown_status()["active"]:
-                    last_result = _result("error", "识曲服务限流，请稍后重试")
-                    continue
                 try:
                     outcome, accumulated_hits = asyncio.run(
                         _identify_shazam(path, duration_ms, ffmpeg, shazam_cls, sample_cache)

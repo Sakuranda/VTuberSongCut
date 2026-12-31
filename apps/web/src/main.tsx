@@ -607,7 +607,16 @@ function App() {
           )}
           {studio.conflict && project && (
             <div className="banner error" role="alert">
-              其他窗口更新了工程，本窗口的修改尚未写入。
+              {studio.keepSongEdits ? (
+                <>
+                  歌曲信息已更新，本窗口也有手动修改。可以保留手填的歌曲信息和切点，合并其余更新。
+                  <button onClick={studio.keepSongEdits}>
+                    保留手填歌曲并合并
+                  </button>
+                </>
+              ) : (
+                "其他窗口更新了工程，本窗口的修改尚未写入。"
+              )}
               <button onClick={() => void studio.open(project.id)}>
                 放弃修改，重新载入
               </button>

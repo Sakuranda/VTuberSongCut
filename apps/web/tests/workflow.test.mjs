@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { compileFunction } from "node:vm";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 
 async function load(name) {
@@ -20,9 +24,16 @@ async function load(name) {
 }
 const { validateProject, DEFAULT_EXPORT_SETTINGS, modelKey, scopedModel } =
   await load("editing");
-const { unsyncedClips, matchesCharacterFilter } = await load("recordings");
-const { inQueue, reviewShortcut, nextDraft, auditionRange } =
-  await load("review");
+const { unsyncedClips, matchesCharacterFilter, activeDraft, inProgressDraft } =
+  await load("recordings");
+const {
+  inQueue,
+  machineBusy,
+  reviewRefresh,
+  reviewShortcut,
+  nextDraft,
+  auditionRange,
+} = await load("review");
 const { api } = await load("api");
 const clip = {
   id: "clip",
@@ -96,6 +107,108 @@ test("a saved title stays in the human queue until there is real machine work", 
     assert.ok(!inQueue({ ...saved, status }, "pending"));
     assert.ok(inQueue({ ...saved, status }, "submitted"));
   }
+});
+test("background recognition stays reviewable and trimmed clips can be synced", () => {
+  const recognizing = {
+    ...draft,
+    song: { status: "recognizing" },
+    needs_render: true,
+  };
+  for (const item of [
+    recognizing,
+    { ...recognizing, machine_busy: undefined },
+    { ...recognizing, status: "identifying", machine_busy: undefined },
+  ]) {
+    assert.equal(machineBusy(item), false);
+    assert.equal(activeDraft(item), false);
+    assert.equal(inProgressDraft(item), false);
+    assert.ok(inQueue(item, "pending"));
+    assert.ok(!inQueue(item, "busy"));
+    assert.deepEqual(unsyncedClips(project, [item]), [clip]);
+  }
+  assert.ok(inQueue({ ...recognizing, review_decision: "needs_trim" }, "trim"));
+  assert.ok(
+    inQueue(
+      { ...recognizing, review_decision: "approved", needs_render: false },
+      "ready",
+    ),
+  );
+  for (const status of ["preparing", "covering", "submitting"]) {
+    const item = { ...recognizing, status, machine_busy: undefined };
+    assert.ok(machineBusy(item));
+    assert.ok(activeDraft(item));
+    assert.ok(inProgressDraft(item));
+    assert.ok(!inQueue(item, "pending"));
+    assert.ok(inQueue(item, "busy"));
+    assert.deepEqual(unsyncedClips(project, [item]), []);
+  }
+});
+test("song results refresh a clean review but preserve dirty fields for a manual merge", () => {
+  const current = {
+    ...draft,
+    project_revision: 7,
+    song: { status: "recognizing" },
+  };
+  const matched = {
+    ...current,
+    revision: current.revision + 1,
+    project_revision: 8,
+    song: { status: "matched", title: "识别结果" },
+  };
+  assert.equal(reviewRefresh(current, matched, false), "replace");
+  assert.equal(reviewRefresh(current, matched, true), "merge");
+  assert.equal(reviewRefresh(matched, current, false), "keep");
+  assert.equal(reviewRefresh(matched, matched, true), "keep");
+  const sibling = { ...current, project_revision: 8 };
+  assert.equal(reviewRefresh(current, sibling, false), "project");
+  assert.equal(reviewRefresh(current, sibling, true), "keep");
+  assert.equal(
+    reviewRefresh(sibling, { ...current, needs_render: true }, false),
+    "keep",
+  );
+});
+
+test("the rendered SongEditor accepts all manual fields while disabling duplicate recognition", async () => {
+  const source = await readFile(
+    new URL("../src/SongEditor.tsx", import.meta.url),
+    "utf8",
+  );
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  });
+  const recordings = await load("recordings");
+  const require = createRequire(import.meta.url);
+  const component = {};
+  compileFunction(outputText, ["exports", "require"])(component, (name) =>
+    name === "./recordings" ? recordings : require(name),
+  );
+  const render = (status, edits = null, disabled = false) =>
+    renderToStaticMarkup(
+      createElement(component.SongEditor, {
+        draft: { ...draft, song: { status, message: "提供商信息" } },
+        available: true,
+        disabled,
+        edits,
+        onChange() {},
+        onIdentify() {},
+      }),
+    );
+  const html = render("recognizing");
+  assert.doesNotMatch(html, /<(fieldset|input)[^>]*disabled/);
+  assert.equal(html.match(/<input /g).length, 3);
+  assert.match(html, /<button[^>]*disabled[^>]*>.*识曲中…/);
+  assert.match(html, /正在后台识曲，可随时手动填写歌名或调整切点，手填内容优先。/);
+  assert.doesNotMatch(html, /提供商信息/);
+  const edits = { title: "我填的歌", artist: "歌手", lyric: "歌词" };
+  for (const value of Object.values(edits))
+    assert.ok(render("recognizing", edits).includes(`value="${value}"`));
+  assert.match(render("recognizing", null, true), /<fieldset[^>]*disabled/);
+  assert.match(render("matched"), /提供商信息/);
+  assert.doesNotMatch(render("matched"), /<button[^>]*disabled/);
 });
 test("decisions are reversible; cover review and stale renders prevent ready status", () => {
   const approved = { ...draft, review_decision: "approved" };

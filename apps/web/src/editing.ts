@@ -1,4 +1,58 @@
-import type { Clip, ExportSettings, ModelCatalog, Project } from "./api";
+import type { Clip, ExportSettings, Job, ModelCatalog, Project } from "./api";
+
+// Preview and export read the source without replacing the user's clip list.
+export const locksEditor = (runningJob?: Job) =>
+  !!runningJob && !["preview", "export"].includes(runningJob.kind);
+
+/** Rebase a local trim only over preview or song updates. Two changes to the
+ * same song require an explicit user choice before keeping local metadata. */
+export function mergeBackgroundChanges(
+  base: Project,
+  local: Project,
+  fresh: Project,
+  overlap: "reject" | "keep-local-song" = "reject",
+): Project | null {
+  const same = (a: unknown, b: unknown) =>
+    JSON.stringify(a) === JSON.stringify(b);
+  const { revision, preview_file, clips } = fresh;
+  if (
+    local.id !== base.id ||
+    local.revision !== base.revision ||
+    revision <= base.revision ||
+    clips.length !== base.clips.length ||
+    !same(
+      { ...base, revision, preview_file, clips: [] },
+      { ...fresh, clips: [] },
+    )
+  )
+    return null;
+  const splitSong = ({
+    title,
+    original_artist,
+    performer,
+    candidates,
+    ...media
+  }: Clip) => ({
+    song: { title, original_artist, performer, candidates },
+    media,
+  });
+  const edits = new Map(local.clips.map((clip) => [clip.id, clip]));
+  if (edits.size !== local.clips.length) return null;
+  for (const [index, clip] of clips.entries()) {
+    const old = splitSong(base.clips[index]);
+    const next = splitSong(clip);
+    if (!same(old.media, next.media)) return null;
+    if (same(old.song, next.song)) continue;
+    const edit = edits.get(clip.id);
+    if (!edit) return null;
+    if (!same(old.song, splitSong(edit).song)) {
+      if (overlap === "reject") return null;
+      continue;
+    }
+    edits.set(clip.id, { ...edit, ...next.song });
+  }
+  return { ...local, revision, preview_file, clips: Array.from(edits.values()) };
+}
 
 // randomUUID is unavailable over a LAN HTTP connection. getRandomValues also
 // works on a self-hosted workbench without HTTPS.

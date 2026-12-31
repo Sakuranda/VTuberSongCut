@@ -1,12 +1,21 @@
 """Optional local transcript search. The index contains no recordings or user transcripts."""
 from __future__ import annotations
 
+import argparse
+from contextlib import closing, ExitStack, nullcontext, redirect_stdout
 import difflib
+from functools import lru_cache
 import json
+import os
 from pathlib import Path
+import queue
 import re
 import sqlite3
-from functools import lru_cache
+import subprocess
+import sys
+import threading
+
+from . import online_lyric_search
 
 
 @lru_cache(maxsize=1)
@@ -144,14 +153,21 @@ def format_ranked_matches(results: list[dict], default_provider: str = "Whisper 
     )
 
 
-def lookup(indexes: list[Path], transcript: str) -> dict:
+def _connect(index: Path):
+    return sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def lookup(indexes: list[Path | sqlite3.Connection], transcript: str) -> dict:
     """Return metadata and a short hook, never the recording transcript or full lyrics."""
-    from contextlib import closing
     ranked = {}
     for index in indexes:
-        if not index.is_file():
+        if isinstance(index, sqlite3.Connection):
+            connection = nullcontext(index)  # Borrow the worker's read-only connection.
+        elif index.is_file():
+            connection = closing(_connect(index))
+        else:
             continue
-        with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with connection as db:
             for hit in match_transcript(db, transcript):
                 name = re.split(r"[(（【/]", hit["title"])[0].strip()
                 name = re.sub(r"(?i)(?:live版|现场版|伴奏版)$", "", name).strip()
@@ -162,28 +178,54 @@ def lookup(indexes: list[Path], transcript: str) -> dict:
     return format_ranked_matches(results)
 
 
-def transcribe(path: Path, duration_ms: int, ffmpeg: str, model: str) -> str:
-    import subprocess
-    import numpy as np
-    from faster_whisper import WhisperModel
+def _threads():
+    cpus = os.cpu_count() or 1
+    default = 2 if cpus >= 4 else 1
+    try:
+        requested = int(os.getenv("SONGCUT_WHISPER_THREADS", default))
+    except ValueError:
+        requested = default
+    return max(1, min(requested, cpus // 2, 4))
 
-    # Decode only a pair of short, disjoint windows, with a single CPU thread.
-    engine = WhisperModel(model, device="cpu", compute_type="int8", local_files_only=True,
-                          cpu_threads=1, num_workers=1)
-    excerpts = []
-    for fraction in ((.27, .71) if duration_ms >= 65_000 else (.5,)):
-        start = max(0, int(duration_ms * fraction) - 13_000)
+
+@lru_cache(maxsize=1)
+def _engine(model: str, threads: int):
+    from faster_whisper import WhisperModel
+    return WhisperModel(model, device="cpu", compute_type="int8", local_files_only=True,
+                        cpu_threads=threads, num_workers=1)
+
+
+def _excerpts(path: Path, duration_ms: int, ffmpeg: str, model: str):
+    """Yield one window at a time so a strong hit can skip the next decode."""
+    import numpy as np
+
+    engine = _engine(model, _threads())
+    windows = ((.33, 22), (.70, 22)) if duration_ms >= 60_000 else ((.50, 24),)
+    for fraction, seconds in windows:
+        start = max(0, int(duration_ms * fraction) - seconds * 500)
         audio = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-threads", "1",
-                                "-ss", f"{start}ms", "-i", str(path), "-vn", "-t", "26",
+                                "-ss", f"{start}ms", "-i", str(path), "-vn", "-t", str(seconds),
+                                "-filter_threads", "1",
                                 "-ar", "16000", "-ac", "1", "-f", "s16le", "-"],
                                capture_output=True, check=True, timeout=30).stdout
         if not audio:
             continue
-        pieces, _ = engine.transcribe(np.frombuffer(audio, np.int16).astype("float32")/32768,
-                                     language="zh", beam_size=1, condition_on_previous_text=False,
-                                     temperature=0.0, max_new_tokens=160)
-        excerpts.extend(piece.text for piece in pieces if piece.avg_logprob > -1.25)
-    return " ".join(excerpts)
+        samples = np.frombuffer(audio, np.int16).astype("float32") / 32768
+        options = dict(language="zh", beam_size=1, condition_on_previous_text=False,
+                       temperature=0.0, max_new_tokens=160)
+        try:
+            pieces, _ = engine.transcribe(samples, without_timestamps=True, **options)
+        except TypeError as exc:
+            if "without_timestamps" not in str(exc):
+                raise
+            pieces, _ = engine.transcribe(samples, **options)
+        text = " ".join(piece.text for piece in pieces if piece.avg_logprob > -1.25).strip()
+        if text:
+            yield text
+
+
+def transcribe(path: Path, duration_ms: int, ffmpeg: str, model: str) -> str:
+    return " ".join(_excerpts(path, duration_ms, ffmpeg, model))
 
 
 def _merge_uncertain(local: dict, online: dict) -> dict:
@@ -203,26 +245,92 @@ def _merge_uncertain(local: dict, online: dict) -> dict:
     return dict(local, candidates=merged[:5])
 
 
-if __name__ == "__main__":
-    import argparse
-    import os
-    from . import online_lyric_search
+def _index_paths():
+    return [Path(p) for p in os.getenv("SONGCUT_LYRIC_INDEX", "").split(os.pathsep) if p]
 
+
+def recognize_file(path: Path, duration_ms: int, ffmpeg: str = "ffmpeg", model: str | None = None,
+                   indexes: list[Path | sqlite3.Connection] | None = None) -> dict:
+    model = model or os.environ["SONGCUT_WHISPER_MODEL"]
+    indexes = _index_paths() if indexes is None else indexes
+    words = []
+    result = {}
+    for text in _excerpts(path, duration_ms, ffmpeg, model):
+        words.append(text)
+        if indexes:
+            result = lookup(indexes, " ".join(words))
+            if result.get("status") == "matched":
+                return result
+    if words and online_lyric_search.enabled():
+        result = _merge_uncertain(result, online_lyric_search.lookup_online(" ".join(words)))
+    return result
+
+
+def _read_requests(requests):
+    # A separate pipe handle lets the interpreter close sys.stdin cleanly on
+    # idle exit, even on platforms that cannot select() on a subprocess pipe.
+    try:
+        with os.fdopen(os.dup(sys.stdin.fileno()), "rb") as stream:
+            for line in stream:
+                requests.put(line)
+    finally:
+        requests.put(None)
+
+
+def _worker():
+    try:
+        idle = int(os.getenv("SONGCUT_WHISPER_IDLE_SECONDS", "120"))
+    except ValueError:
+        idle = 120
+    idle = max(1, min(idle, threading.TIMEOUT_MAX))
+    requests = queue.Queue()
+    threading.Thread(target=_read_requests, args=(requests,), daemon=True).start()
+    with ExitStack() as stack:
+        indexes = [stack.enter_context(closing(_connect(p))) for p in _index_paths() if p.is_file()]
+        while True:
+            try:
+                line = requests.get(timeout=idle)
+            except queue.Empty:
+                return
+            if line is None:
+                return
+            try:
+                req = json.loads(line)
+                # Keep third-party progress output off the JSON protocol.
+                with redirect_stdout(sys.stderr):
+                    result = recognize_file(Path(req["path"]), int(req["duration_ms"]),
+                                            req.get("ffmpeg", "ffmpeg"), indexes=indexes)
+            except Exception:
+                # A bad clip or missing optional dependency should not poison
+                # the queue, and exception messages may include private paths.
+                result = {}
+            print(json.dumps(result), flush=True)
+
+
+def main():
     parser = argparse.ArgumentParser(description="从本地歌词建立索引或对本地成片识曲")
     parser.add_argument("--build", type=Path)
     parser.add_argument("--duration-ms", type=int)
     parser.add_argument("--ffmpeg", default="ffmpeg")
-    parser.add_argument("files", type=Path, nargs="+")
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("files", type=Path, nargs="*")
     args = parser.parse_args()
-    if args.build:
+    if args.worker:
+        if args.files or args.build or args.duration_ms:
+            parser.error("--worker 只接受标准输入中的识曲请求")
+        _worker()
+    elif args.build:
+        if not args.files:
+            parser.error("建立索引需要至少一份歌词文件")
         build_index(args.build, args.files)
     else:
         if not args.duration_ms or len(args.files) != 1:
             parser.error("识曲需要一份文件和 --duration-ms")
-        words = transcribe(args.files[0], args.duration_ms, args.ffmpeg, os.environ["SONGCUT_WHISPER_MODEL"])
-        raw_index = os.environ.get("SONGCUT_LYRIC_INDEX", "")
-        paths = [Path(p) for p in raw_index.split(os.pathsep) if p]
-        result = lookup(paths, words) if paths else {}
-        if result.get("status") != "matched" and online_lyric_search.enabled():
-            result = _merge_uncertain(result, online_lyric_search.lookup_online(words))
+        result = recognize_file(args.files[0], args.duration_ms, args.ffmpeg)
         print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    # Use the same module (and OpenCC cache) as online_lyric_search's imports.
+    from .lyric_match import main
+    main()

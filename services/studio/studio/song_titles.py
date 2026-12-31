@@ -113,18 +113,21 @@ def link_video(data: Path, draft: dict) -> Path | None:
 
 
 def apply_song(db, draft: dict, result: Song, *, manual=False, template=None, fallback="", default_performer=""):
-    """Within the caller's write transaction update only a still-current render.
+    """Apply automatic results only to a still-current render.
 
-    The caller persists the returned draft in the same transaction. Changing
-    metadata must never make an obsolete edit eligible for submission.
+    A manual annotation may follow a trim. Preserve the MP4's original render
+    settings so changing metadata never makes that obsolete video submittable.
     """
     row = db.execute("SELECT data FROM projects WHERE id=?", (draft["project_id"],)).fetchone()
     if not row:
         raise ConflictError("找不到原录播项目")
     project = Project.model_validate_json(row[0])
-    old = Clip.model_validate(draft["_clip"])
-    if old not in project.clips:
+    rendered = Clip.model_validate(draft["_clip"])
+    clip = next((c for c in project.clips if c.id == rendered.id), None)
+    if clip is None or (clip != rendered and not manual):
         raise ConflictError("片段有新的修改，请先重新准备成片")
+    if (clip.title, clip.original_artist) != (rendered.title, rendered.original_artist):
+        raise ConflictError("片段歌名有新的修改，请先刷新复核队列")
     previous = Song.model_validate(draft.get("song") or {})
     known = result.status in ("matched", "manual") and bool(result.title.strip())
     if not manual and (previous.status == "manual" or
@@ -137,7 +140,7 @@ def apply_song(db, draft: dict, result: Song, *, manual=False, template=None, fa
     draft["song"] = result.model_dump()
     if not known and not fallback:
         return
-    clip = project.clips[project.clips.index(old)]
+    old = clip.model_copy()
     if default_performer.strip() and not clip.performer.strip():
         clip.performer = default_performer.strip()
     if known:
@@ -150,7 +153,9 @@ def apply_song(db, draft: dict, result: Song, *, manual=False, template=None, fa
         project.revision += 1
         db.execute("UPDATE projects SET revision=?,data=? WHERE id=?",
                    (project.revision, project.model_dump_json(), project.id))
-        draft.update(project_revision=project.revision, _clip=clip.model_dump())
+        rendered.title, rendered.original_artist = clip.title, clip.original_artist
+        rendered.performer, rendered.candidates = clip.performer, clip.candidates
+        draft.update(project_revision=project.revision, _clip=rendered.model_dump())
     if manual or not draft.get("_custom_title"):
         draft["_template"] = template or draft["_template"]
         draft["title"] = render_title(

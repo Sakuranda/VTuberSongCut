@@ -95,6 +95,45 @@ def test_filtered_history_finds_older_sample_and_restart_preserves_real_progress
     assert Job.model_validate({"project_id": "legacy", "kind": "preview", "status": "succeeded"}).progress == 1
 
 
+@pytest.mark.parametrize("change", [None, "growing", "redirected"])
+def test_training_reference_manual_preview_only_publishes_stable_managed_output(client, tmp_path, monkeypatch, change):
+    root = tmp_path / "recordings"
+    root.mkdir()
+    monkeypatch.setenv("SONGCUT_RECORDINGS", str(root))
+    monkeypatch.delenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY", raising=False)
+    source = root / "raw.flv"
+    source.write_bytes(b"raw media")
+    training = client.app.state.training
+    studio = client.app.state.studio
+    dataset = training.create_dataset("live", "singer")
+    sample, = training.add_sample(dataset["id"], source, source.name, 2000, recording_id="live")["samples"]
+    base = f"/api/training/datasets/{dataset['id']}/samples/{sample['id']}"
+    directory = studio.data / "training/previews"
+    if change == "redirected":
+        directory.parent.mkdir(exist_ok=True)
+        directory.symlink_to(root, target_is_directory=True)
+
+    def encode(path, target, **opts):
+        assert path == source and target.parent == directory
+        target.write_bytes(b"compatible")
+        if change == "growing":
+            source.write_bytes(b"still recording")
+
+    monkeypatch.setattr(studio.media, "preview", encode)
+    assert client.post(base + "/preview").status_code == 202
+    job = finished(studio.store, "training-media:" + sample["id"])
+    if change is None:
+        assert job.status == "succeeded"
+        assert (directory / (sample["id"] + ".mp4")).read_bytes() == b"compatible"
+        assert client.get(base + "/media").content == b"compatible"
+    else:
+        assert job.status == "failed" and not list(directory.glob("*.mp4"))
+        assert client.get(base + "/media").content == source.read_bytes()
+    assert list(root.iterdir()) == [source]
+    if change != "growing":
+        assert source.read_bytes() == b"raw media"
+
+
 def test_training_preview_is_deduplicated_atomic_and_restorable(client, tmp_path, monkeypatch):
     dataset, sample, base = add_sample(client, tmp_path)
     studio = client.app.state.studio

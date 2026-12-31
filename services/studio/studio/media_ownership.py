@@ -15,6 +15,12 @@ def is_raw_recording(path: Path) -> bool:
 
 
 def preview_allowed(path: Path) -> bool:
+    """Explicit requests may create a managed preview unless disabled."""
+    return not is_raw_recording(path) or os.getenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY") != "0"
+
+
+def auto_preview_allowed(path: Path) -> bool:
+    """Opening a raw recording must not implicitly copy it without opt-in."""
     return not is_raw_recording(path) or os.getenv("SONGCUT_ALLOW_FULL_PREVIEW_COPY") == "1"
 
 
@@ -24,6 +30,13 @@ def writable_root(folder: Path) -> Path:
     if root and (resolved.is_relative_to(root) or root.is_relative_to(resolved)):
         raise ValueError("工作目录与原始录播目录不能重叠")
     return resolved
+
+
+def preview_directory(data: Path, *, training=False) -> Path:
+    folder = writable_root(data) / ("training/previews" if training else "jobs")
+    if folder.resolve() != folder:
+        raise ValueError("预览目录不能通过符号链接重定向")
+    return folder
 
 
 def staging_root(data: Path, folder: Path | None) -> Path:

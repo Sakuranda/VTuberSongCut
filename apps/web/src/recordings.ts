@@ -208,18 +208,14 @@ export const draftStatus: Record<Draft["status"], string> = {
 export const activeRecording = (item: Recording) =>
   ["recording", "queued", "detecting", "exporting"].includes(item.status);
 export const activeDraft = (d: Draft) =>
-  d.machine_busy ??
-  ["preparing", "identifying", "covering", "submitting"].includes(d.status);
+  d.machine_busy || ["preparing", "covering", "submitting"].includes(d.status);
 export const finalDraft = (d: Draft) =>
   ["submitting", "submitted", "queued_upstream", "uncertain"].includes(
     d.status,
   );
 export const inProgressDraft = (d: Draft) =>
   !["submitted", "queued_upstream"].includes(d.status) &&
-  (d.machine_busy ??
-    (activeDraft(d) ||
-      songState(d) === "recognizing" ||
-      Boolean(d.in_progress)));
+  (activeDraft(d) || (d.machine_busy === undefined && Boolean(d.in_progress)));
 
 export function draftBadge(d: Draft): { state: string; label: string } {
   if (d.status === "review" && d.cover_review_required) {
@@ -241,8 +237,7 @@ export function unsyncedClips(project: Project | null, drafts: Draft[] = []) {
   return project.clips.filter((clip) => {
     const d = byClip.get(clip.id);
     if (!d) return true;
-    if (activeDraft(d) || finalDraft(d) || songState(d) === "recognizing")
-      return false;
+    if (activeDraft(d) || finalDraft(d)) return false;
     if (d.needs_render !== undefined) return d.needs_render;
     if (d.render_reason !== undefined) return !!d.render_reason;
     return (
@@ -281,7 +276,6 @@ export function reviewIssue(
   project: Project | null,
 ) {
   if (finalDraft(d) || activeDraft(d)) return draftStatus[d.status];
-  if (songState(d) === "recognizing") return "正在识别歌曲，完成后会自动刷新。";
   if (!project || project.id !== d.project_id) return "正在核对原始片段";
   const clip = project.clips.find((c) => c.id === d.clip_id);
   if (!clip) return "原片段已移除，请返回剪辑台检查。";

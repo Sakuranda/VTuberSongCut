@@ -16,7 +16,7 @@ async function sourceModule(path) {
   );
 }
 const { api, projectEdits } = await sourceModule("../src/api.ts");
-const { modelForUpload, normalizeProject } =
+const { locksEditor, mergeBackgroundChanges, modelForUpload, normalizeProject } =
   await sourceModule("../src/editing.ts");
 const legacy = { id: "recording", revision: 7, clips: [], duration_ms: 30000 };
 
@@ -82,6 +82,106 @@ test("model and device changes dirty the saved project while preview updates do 
     detector_device: "mps",
   };
   assert.equal(projectEdits(edited).clips[0].title, "未保存标题");
+});
+
+test("preview and export keep the cutter editable while detection locks clip edits", () => {
+  assert.equal(locksEditor(undefined), false);
+  for (const kind of ["preview", "export"])
+    assert.equal(locksEditor({ kind }), false);
+  for (const kind of ["detect", "prepare"])
+    assert.equal(locksEditor({ kind }), true);
+});
+
+test("a preview and recognition finishing mid-trim preserve both sets of changes", () => {
+  const base = normalizeProject({
+    ...legacy,
+    preview_file: null,
+    clips: [
+      { id: "a", title: "旧标题", start_ms: 0, end_ms: 12000 },
+      { id: "b", title: "", start_ms: 14000, end_ms: 22000 },
+    ],
+  });
+  const [a, b] = base.clips;
+  const local = {
+    ...base,
+    clips: [
+      { ...a, start_ms: 1000 },
+      { ...b, title: "手填" },
+      { id: "new", title: "新片段" },
+    ],
+  };
+  const preview = { ...base, revision: 8, preview_file: "preview.mp4" };
+  const previewed = mergeBackgroundChanges(base, local, preview);
+  assert.deepEqual(previewed, { ...preview, clips: local.clips });
+  const match = {
+    ...a,
+    title: "识别的歌名",
+    original_artist: "原唱",
+    performer: "歌手",
+    candidates: [{ title: "候选" }],
+  };
+  const fresh = { ...preview, revision: 9, clips: [match, b] };
+  const expected = {
+    ...fresh,
+    clips: [{ ...match, start_ms: 1000 }, local.clips[1], local.clips[2]],
+  };
+  assert.deepEqual(mergeBackgroundChanges(preview, previewed, fresh), expected);
+  assert.deepEqual(mergeBackgroundChanges(base, local, fresh), expected);
+  assert.equal(a.title, "旧标题");
+  assert.equal(local.clips[0].title, "旧标题");
+});
+
+test("keeping a hand-entered song is explicit and never overwrites a remote trim or subtitle", () => {
+  const base = normalizeProject({
+    ...legacy,
+    preview_file: null,
+    clips: [
+      { id: "a", title: "旧标题", start_ms: 0, end_ms: 12000 },
+      { id: "b", title: "", start_ms: 14000, end_ms: 22000 },
+    ],
+  });
+  const [a, b] = base.clips;
+  const local = {
+    ...base,
+    clips: [{ ...a, title: "我的修改", start_ms: 1000 }, b],
+  };
+  const remote = {
+    ...base,
+    revision: 8,
+    preview_file: "preview.mp4",
+    clips: [
+      { ...a, title: "另一份修改", original_artist: "识别歌手" },
+      {
+        ...b,
+        title: "第二首",
+        performer: "主播",
+        original_artist: "",
+        candidates: [],
+      },
+    ],
+  };
+  assert.equal(mergeBackgroundChanges(base, local, remote), null);
+  assert.deepEqual(
+    mergeBackgroundChanges(base, local, remote, "keep-local-song"),
+    { ...remote, clips: [local.clips[0], remote.clips[1]] },
+  );
+  for (const patch of [
+    { id: "other" },
+    { revision: 7 },
+    { detector_device: "cpu" },
+    { clips: [a] },
+    { clips: [b, a] },
+    { clips: [a, { ...b, start_ms: 15000 }] },
+    { clips: [a, { ...b, lyrics: [{ text: "字幕" }] }] },
+    { clips: [{ ...a, title: "另一份修改", end_ms: 11000 }, b] },
+  ]) {
+    const changed = { ...base, revision: 8, ...patch };
+    assert.equal(mergeBackgroundChanges(base, local, changed), null);
+    assert.equal(
+      mergeBackgroundChanges(base, local, changed, "keep-local-song"),
+      null,
+    );
+  }
 });
 
 test("save sends the selected model and device with the same revision and clip draft", async () => {
@@ -396,13 +496,20 @@ test("song status and search work for old, ambiguous, and identified drafts", as
   };
   for (const word of ["风", "橘", "叶"])
     assert.equal(matchesDraft(renamed, word, "manual"), true);
-  assert.ok(
+});
+
+test("recognition alone never blocks a ready draft or hides actual submission issues", () => {
+  const check = (patch) =>
     reviewIssue(
-      { ...readyDraft, song: { status: "recognizing" } },
+      { ...readyDraft, song: { status: "recognizing" }, ...patch },
       publishData,
       projectForReview,
-    ),
-  );
+    );
+  assert.equal(check({}), "");
+  assert.match(check({ title: "" }), /标题/);
+  assert.match(check({ has_cover: false }), /封面/);
+  assert.match(check({ needs_render: true }), /重新准备成片/);
+  assert.match(check({ account: "" }), /账号/);
 });
 
 test("recognition and manual correction send only song fields and the current revision", async () => {

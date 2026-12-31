@@ -213,7 +213,7 @@ class Backfill(Record):
 
 
 def machine_busy(draft):
-    return bool(draft.get("_identifying") or draft["status"] in {"preparing", "identifying", "covering", "submitting"})
+    return draft["status"] in {"preparing", "covering", "submitting"}
 
 
 def render_reason(draft, clip, defaults, data):
@@ -244,6 +244,10 @@ class Publishing:
         self._retry_wakeup = Event()
         self._retry_lock = Lock()
         self._retry_schedule: dict[str, float] = {}
+        # A cover job owns its draft snapshot exclusively. If a recognition ends
+        # first, the cover writer must retire that token when it saves the snapshot.
+        # Both accesses are serialized by BEGIN IMMEDIATE on the drafts database.
+        self._finished_during_cover: set[str] = set()
         self.songs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="song")
         self.covers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="covers")
         self.router = APIRouter(prefix="/api")
@@ -288,14 +292,18 @@ class Publishing:
                           data TEXT NOT NULL, UNIQUE(project_id, clip_id))""")
             for raw, in db.execute("SELECT data FROM drafts ORDER BY rowid DESC").fetchall():
                 d = json.loads(raw)
-                if d.pop("_identifying", False):
+                interrupted = d.pop("_identifying", False)
+                d.pop("_identify_token", None)
+                if interrupted:
                     self._song_interrupted(d, "服务已重启，请重新识曲")
-                    self._write(db, d, d["status"], d["message"])
-                elif d["status"] == "submitting":
+                if d["status"] == "submitting":
                     self._write(db, d, "uncertain", "提交期间服务重启，请先在 biliup 核对，避免重复投稿")
                 elif d["status"] in {"preparing", "covering"}:
                     self._write(db, d, "failed", "服务重启，请重新准备视频或封面")
+                elif interrupted:
+                    self._write(db, d, d["status"], d["message"])
                 if (max_retries > 0 and d.get("status") == "review"
+                        and (interrupted or "_song_retries" in d or not d.get("_custom_title"))
                         and int(d.get("_song_retries", 0)) < max_retries
                         and is_retryable_song(d.get("song"))
                         and d.get("_video") and Path(d["_video"]).is_file()):
@@ -312,6 +320,7 @@ class Publishing:
 
     def close(self):
         self.stopping.set()
+        song_search.shutdown_worker()
         self._retry_wakeup.set()
         self._retry_thread.join(timeout=3)
         self.songs.shutdown(wait=True, cancel_futures=True)
@@ -336,6 +345,20 @@ class Publishing:
         with self._retry_lock:
             self._retry_schedule.pop(ident, None)
 
+    def _cancel_identification(self, d: dict) -> None:
+        """Invalidate both running and queued work under the draft write transaction."""
+        d.pop("_identifying", None)
+        d.pop("_identify_token", None)
+        d.pop("_song_retries", None)
+        self._clear_retry(d["id"])
+
+    def _start_identification(self, d: dict) -> None:
+        self._clear_retry(d["id"])
+        d.update(_identifying=True, _identify_token=uid())
+
+    def _queue_identification(self, d: dict, *, auto=False, is_retry=False) -> None:
+        self.songs.submit(self._identify, d, auto, is_retry, token=d["_identify_token"])
+
     def _retry_loop(self) -> None:
         while not self.stopping.is_set():
             now = time.monotonic()
@@ -356,25 +379,28 @@ class Publishing:
                 if self.stopping.wait(0.5):
                     break
                 continue
-            self._clear_retry(due_id)
-            self._try_dispatch_retry(due_id)
+            self._try_dispatch_retry(due_id, due_at=due_at)
 
     def _any_identifying(self) -> bool:
-        try:
-            with self.store.connect() as db:
-                for raw, in db.execute("SELECT data FROM drafts").fetchall():
-                    if json.loads(raw).get("_identifying"):
-                        return True
-        except Exception:
-            return False
-        return False
+        with self.store.connect() as db:
+            return db.execute(
+                "SELECT 1 FROM drafts WHERE json_extract(data, '$._identifying') LIMIT 1"
+            ).fetchone() is not None
 
-    def _try_dispatch_retry(self, ident: str) -> bool:
+    def _try_dispatch_retry(self, ident: str, *, due_at: float | None = None) -> bool:
         max_retries = _max_song_retries()
-        if max_retries <= 0 or self.stopping.is_set():
+        if self.stopping.is_set():
             return False
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if due_at is not None:
+                # A manual edit may have cancelled or replaced the selected retry.
+                with self._retry_lock:
+                    if self._retry_schedule.get(ident) != due_at:
+                        return False
+                    self._retry_schedule.pop(ident)
+            if max_retries <= 0:
+                return False
             row = db.execute("SELECT data FROM drafts WHERE id=?", (ident,)).fetchone()
             if not row:
                 return False
@@ -390,10 +416,10 @@ class Publishing:
             project = Project.model_validate_json(proj_row[0])
             if Clip.model_validate(d["_clip"]) not in project.clips:
                 return False
-            d["_identifying"] = True
+            self._start_identification(d)
             self._write(db, d, d["status"], d["message"])
         try:
-            self.songs.submit(self._identify, d, False, True)
+            self._queue_identification(d, is_retry=True)
             return True
         except RuntimeError:
             return False
@@ -681,7 +707,7 @@ class Publishing:
         if not row:
             raise KeyError(ident)
         d = json.loads(row[0])
-        if revision is not None and (d["revision"] != revision or d.get("_identifying") or d["status"] not in {"review", "failed"}):
+        if revision is not None and (d["revision"] != revision or d["status"] not in {"review", "failed"}):
             raise ConflictError("稿件已变化或正在处理，请刷新复核队列")
         return d
 
@@ -695,6 +721,12 @@ class Publishing:
 
     def _finish(self, d, status, message):
         with self.store.connect() as db:
+            if d.get("status") == "covering" and status != "covering" and d.get("_identifying"):
+                db.execute("BEGIN IMMEDIATE")
+                token = d["_identify_token"]
+                if token in self._finished_during_cover:
+                    self._finished_during_cover.remove(token)
+                    self._cancel_identification(d)
             self._write(db, d, status, message)
         return self._view(d)
 
@@ -713,14 +745,17 @@ class Publishing:
         char = self._character_for_draft(d, project)
         song = Song.model_validate(d.get("song") or {})
         if d.get("_identifying"):
-            song.status, song.message = "recognizing", "正在排队识曲或比对歌曲，请稍候"
+            song.status, song.message = "recognizing", "正在后台识曲，可随时手动填写或剪辑"
         current = next((item for item in project.clips if item.id == d["clip_id"]), None)
+        # Show the saved edit immediately. Keep _clip tied to the MP4 for
+        # render checks, recognition duration and the submission guard.
+        edited = current if current and d["status"] in {"review", "failed"} else clip
         reason = render_reason(d, current, global_sub, self.folder.parent)
         result.update(song=song.model_dump(), filename=filename(d["title"]),
                       character_id=char.id if char is not None else "",
                       character_name=char.name if char is not None else "",
                       has_video=bool(d["_video"] and Path(d["_video"]).is_file()),
-                      has_cover=self._cover(d).is_file(), clip_title=clip.title,
+                      has_cover=self._cover(d).is_file(), clip_title=edited.title,
                       in_progress=machine_busy(d), machine_busy=machine_busy(d),
                       review_decision=d.get("review_decision", "pending"),
                       needs_render=bool(reason), render_reason=reason,
@@ -729,9 +764,7 @@ class Publishing:
                       subtitle_lines=len(clip.lyrics),
                       subtitle_customized=clip.subtitle.customized,
                       subtitle_stale=sub_stale,
-                      start_ms=clip.start_ms, end_ms=clip.end_ms, source_name=project.source_name)
-        if d.get("_identifying"):
-            result["status"] = "identifying"
+                      start_ms=edited.start_ms, end_ms=edited.end_ms, source_name=project.source_name)
         if clip in project.clips:
             result["project_revision"] = project.revision
         return result
@@ -794,6 +827,7 @@ class Publishing:
             title_changed = d["title"] != body.title
             if title_changed:
                 d["_custom_title"] = True
+                self._cancel_identification(d)
             d["_updated_at"] = time.time()
             d.update(body.model_dump(exclude={"revision"}))
             self._write(db, d, d["status"], "已保存修改" if d["status"] == "review" else d["message"])
@@ -813,13 +847,22 @@ class Publishing:
         defaults = self.settings(char.id if char is not None else "")
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            # Saving a name (or finishing recognition) can race the earlier
+            # project read. Changes to other clips do not invalidate this MP4.
+            row = db.execute("SELECT data FROM projects WHERE id=?", (project.id,)).fetchone()
+            latest = Project.model_validate_json(row[0]) if row else None
+            if not latest or latest.source_file != project.source_file or clip not in latest.clips:
+                if auto:
+                    return None
+                raise ConflictError("片段有新的修改，请刷新后重新准备成片")
+            project = latest
             row = db.execute("SELECT data FROM drafts WHERE project_id=? AND clip_id=?", (project.id, clip.id)).fetchone()
             keep_ai_cover = False
             if row:
                 d = json.loads(row[0])
                 if auto and d["status"] != "failed":
                     return None
-                if d.get("_identifying") or d["status"] not in {"review", "failed"}:
+                if d["status"] not in {"review", "failed"}:
                     raise ConflictError("稿件正在处理或已交给 biliup，请勿重复提交")
                 keep_ai_cover = bool(d.get("_ai_cover")) and self._cover(d).is_file()
                 if char is not None and not d.get("character_id"):
@@ -845,8 +888,7 @@ class Publishing:
                     d["source"] = ""
             if not auto:
                 d["_updated_at"] = time.time()
-            self._clear_retry(d["id"])
-            d.pop("_song_retries", None)
+            self._cancel_identification(d)
             song = Song.model_validate(d.get("song") or {})
             clean_title = clip.title.strip()
             is_named = bool(clean_title) and DEFAULT_TITLE.fullmatch(clean_title) is None
@@ -870,7 +912,8 @@ class Publishing:
                     lyric=song.lyric,
                     default_performer=self._performer_for_project(project),
                 )
-            d["_auto_identify"] = defaults.auto_identify and DEFAULT_TITLE.fullmatch(clip.title) is not None
+            d["_auto_identify"] = (defaults.auto_identify and song.status != "manual"
+                                   and DEFAULT_TITLE.fullmatch(clip.title) is not None)
             if keep_ai_cover:
                 d["_keep_cover"] = True
             else:
@@ -881,19 +924,26 @@ class Publishing:
                 d["_subtitle_style"] = effective_subtitle_style(clip, self.store.subtitle_defaults()).model_dump()
             else:
                 d.pop("_subtitle_style", None)
-            d.update(project_revision=project.revision, _clip=clip.model_dump(), _video="", _auto=defaults.auto_cover)
+            d.update(project_revision=project.revision, _clip=clip.model_dump(), _video="",
+                     _auto=defaults.auto_cover and not keep_ai_cover and not d.get("_use_frame"))
             self._write(db, d, "preparing", "正在准备 MP4 成片" if keep_ai_cover else "正在准备 MP4 和视频截图")
         return d
 
     def on_project_saved(self, project: Project) -> None:
-        clips_by_id = {c.id: c for c in project.clips}
         to_link: list[dict] = []
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            # A sibling song can finish between the project save and this callback.
+            # Sync the latest committed clips, never a stale copy of their titles.
+            row = db.execute("SELECT data FROM projects WHERE id=?", (project.id,)).fetchone()
+            if not row:
+                return
+            project = Project.model_validate_json(row[0])
+            clips_by_id = {c.id: c for c in project.clips}
             rows = db.execute("SELECT data FROM drafts WHERE project_id=?", (project.id,)).fetchall()
             for (raw,) in rows:
                 d = json.loads(raw)
-                if d.get("_identifying") or d.get("status") not in {"review", "failed"}:
+                if d.get("status") not in {"review", "failed"}:
                     continue
                 clip = clips_by_id.get(d["clip_id"])
                 if clip is None:
@@ -913,11 +963,13 @@ class Publishing:
                     d["_updated_at"] = time.time()
                     dirty = True
                 if meta_changed:
-                    self._clear_retry(d["id"])
-                    d.pop("_song_retries", None)
                     title_changed = _sync_clip_song(
                         d, project, old, clip, default_performer=self._performer_for_project(project)
                     )
+                    if (d.get("song") or {}).get("status") == "manual":
+                        self._cancel_identification(d)
+                    if render_changed:
+                        d["_clip"].update(title=clip.title, original_artist=clip.original_artist, performer=clip.performer)
                 if not render_changed:
                     d["_clip"] = clip.model_dump()
                     d["project_revision"] = project.revision
@@ -1104,9 +1156,9 @@ class Publishing:
                 self._finish(d, "failed", "成片已保存，截图失败，请重新截取封面")
                 return
         if d.get("_auto_identify"):
-            d["_identifying"] = True
-            self._finish(d, "review", "成片已保存，正在识别歌曲")
-            self.songs.submit(self._identify, d, True, False)
+            self._start_identification(d)
+            self._finish(d, "review", "成片已保存，请复核歌名、切点和封面")
+            self._queue_identification(d, auto=True)
         elif keep_cover:
             self._finish(d, "review", "成片已重新压制并保留原有封面，请预览确认")
             if d.get("song"):
@@ -1121,22 +1173,29 @@ class Publishing:
     def _named_copy(self, d):
         if os.getenv("SONGCUT_NAMED_EXPORTS") == "1":
             try:
+                # A song can be saved after trimming but before re-exporting.
+                # Do not give the obsolete MP4 the new edit's name.
+                if Clip.model_validate(d["_clip"]) not in self.store.get(d["project_id"]).clips:
+                    return
                 link_video(self.folder.parent, d)
-            except (ValueError, OSError):
+            except (KeyError, ValueError, OSError):
                 log.exception("Could not create named hard link for %s", d["id"])
 
     def identify(self, ident: str, body: Revision):
-        self._clear_retry(ident)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)
+            if d.get("_identifying"):
+                raise ConflictError("稿件已在后台识曲，请勿重复提交")
+            if (d.get("song") or {}).get("status") == "manual":
+                return self._view(d)
             if not Path(d["_video"]).is_file():
                 raise ValueError("请先准备成片")
             d.pop("_song_retries", None)
-            d["_identifying"] = True
+            self._start_identification(d)
             self._write(db, d, d["status"], d["message"])
         view = self._view(d)
-        self.songs.submit(self._identify, d, False, False)
+        self._queue_identification(d)
         return view
 
     def retry_identifications(self, character_id: str = "", draft_ids: list[str] | None = None):
@@ -1170,39 +1229,33 @@ class Publishing:
                     continue
                 d["_song_retries"] = 0
                 if immediate is None and not busy_now:
-                    d["_identifying"] = True
+                    self._start_identification(d)
                     self._write(db, d, d["status"], d["message"])
                     immediate = d
                 else:
                     db.execute("UPDATE drafts SET data=? WHERE id=?",
                                (json.dumps(d, ensure_ascii=False), d["id"]))
                     scheduled.append(d["id"])
+            for idx, ident in enumerate(scheduled):
+                self._schedule_retry(ident, idx * 0.2)
         if immediate is not None:
-            self._clear_retry(immediate["id"])
-            self.songs.submit(self._identify, immediate, False, False)
-        if scheduled:
-            now = time.monotonic()
-            with self._retry_lock:
-                for idx, ident in enumerate(scheduled):
-                    self._retry_schedule[ident] = now + idx * 0.2
-            self._retry_wakeup.set()
+            self._queue_identification(immediate)
         total = (1 if immediate is not None else 0) + len(scheduled)
         return {**self.listing(), "queued": total}
 
     def edit_song(self, ident: str, body: SongEdit):
         if not body.title.strip():
             raise ValueError("请输入原曲歌名")
-        self._clear_retry(ident)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)
-            d.pop("_song_retries", None)
             proj_row = db.execute("SELECT data FROM projects WHERE id=?", (d["project_id"],)).fetchone()
             project = Project.model_validate_json(proj_row[0]) if proj_row else None
             song = Song(status="manual", title=body.title.strip(), artist=body.artist.strip(),
                         lyric=body.lyric.strip(), lyric_source="手动填写" if body.lyric.strip() else "",
                         candidates=(d.get("song") or {}).get("candidates", []), message="已按手动填写的歌名更新")
             apply_song(db, d, song, manual=True, default_performer=self._performer_for_project(project))
+            self._cancel_identification(d)
             self._write(db, d, d["status"], d["message"])
         self._named_copy(d)
         return self._view(d)
@@ -1215,18 +1268,32 @@ class Publishing:
         song.message = message
         d["song"] = song.model_dump()
 
-    def _identify(self, initial, auto, is_retry=False):
+    def _identification_draft(self, ident: str, token: str) -> dict | None:
+        with self.store.connect() as db:
+            current = self._read(db, ident)
+        if current.get("_identifying") and current.get("_identify_token") == token:
+            return current
+        return None
+
+    def _identify(self, initial, auto, is_retry=False, *, token: str):
+        # Skip obsolete work before decoding and before any optional lyric request.
+        if not self._identification_draft(initial["id"], token):
+            return
         try:
             clip = Clip.model_validate(initial["_clip"])
-            char_for_song = self._character_for_draft(initial)
+            result = Song.model_validate(song_search.identify(
+                Path(initial["_video"]), clip.end_ms - clip.start_ms, self.media.ffmpeg, stopping=self.stopping))
+            current = self._identification_draft(initial["id"], token)
+            if current is None:
+                return
+            char_for_song = self._character_for_draft(current)
             include_lyrics = (
                 char_for_song.include_lyrics if char_for_song is not None else self.settings().include_lyrics
             )
-            result = Song.model_validate(song_search.identify(
-                Path(initial["_video"]), clip.end_ms - clip.start_ms, self.media.ffmpeg, stopping=self.stopping))
             if not include_lyrics:
                 result.lyric = result.lyric_source = ""
-            elif result.status == "matched" and not result.lyric:
+            elif (result.status == "matched" and not result.lyric
+                  and current["status"] in {"review", "failed"} and not self.stopping.is_set()):
                 result.lyric, result.lyric_source = song_lyrics.find_lyric(result.title, result.artist)
         except Exception:
             log.exception("Identification failed for %s", initial["id"])
@@ -1235,8 +1302,15 @@ class Publishing:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, initial["id"])
-            if d["revision"] != initial["revision"] or not d.pop("_identifying", False):
+            if not d.get("_identifying") or d.get("_identify_token") != token:
                 return
+            if d["status"] == "covering":
+                self._finished_during_cover.add(token)
+                return
+            if d["status"] not in {"review", "failed"} or (d.get("song") or {}).get("status") == "manual":
+                return
+            d.pop("_identifying")
+            d.pop("_identify_token")
             try:
                 proj_row = db.execute("SELECT data FROM projects WHERE id=?", (d["project_id"],)).fetchone()
                 project = Project.model_validate_json(proj_row[0]) if proj_row else None
@@ -1258,14 +1332,15 @@ class Publishing:
                         retry_delay = max(backoff, cooldown + 2.0 if cooldown > 0 else 0.0)
                 else:
                     d.pop("_song_retries", None)
-            self._write(db, d, d["status"], "请复核歌名、切点和封面" if auto else d["message"])
-        if retry_delay is not None and not self.stopping.is_set():
-            self._schedule_retry(d["id"], retry_delay)
-        else:
-            self._clear_retry(d["id"])
-            self._retry_wakeup.set()
+            self._write(db, d, d["status"], d["message"])
+            if retry_delay is not None and not self.stopping.is_set():
+                self._schedule_retry(d["id"], retry_delay)
+            else:
+                self._clear_retry(d["id"])
+                self._retry_wakeup.set()
         self._named_copy(d)
-        if auto and d["_auto"] and (providers := self._available_cover_providers()):
+        if (auto and d["_auto"] and not d.get("_ai_cover") and not self.stopping.is_set()
+                and (providers := self._available_cover_providers())):
             try:
                 self._start_cover(self._claim_cover(d["id"], Revision(revision=d["revision"]), manual=False), providers)
             except ConflictError:
@@ -1298,6 +1373,7 @@ class Publishing:
                 raise ValueError("请先准备成片")
             if manual:
                 d["_updated_at"] = time.time()
+                d["_auto"] = False
             self._write(db, d, "covering", "正在准备封面")
         return d
 
@@ -1309,6 +1385,7 @@ class Publishing:
             return self._finish(d, "failed", "截取失败，请检查成片后重试")
         d["cover_review_required"] = False
         d["_ai_cover"] = False
+        d["_use_frame"] = True
         d.pop("cover_feedback", None)
         return self._finish(d, "review", "已切换为视频截图封面，请复核")
 
@@ -1319,6 +1396,7 @@ class Publishing:
             if not self._cover(d).is_file():
                 raise ValueError("尚未生成可确认的封面图片")
             d["cover_review_required"] = False
+            d["_auto"] = False
             d["_updated_at"] = time.time()
             self._write(db, d, d["status"], "封面已人工确认，可提交投稿")
         return self._view(d)
@@ -1441,6 +1519,7 @@ class Publishing:
                     )
                     self._named_copy(d)
                 d["_ai_cover"] = True
+                d.pop("_use_frame", None)
                 d["cover_review_required"] = True
                 d["_updated_at"] = time.time()
                 self._finish(
@@ -1465,7 +1544,6 @@ class Publishing:
     def submit(self, ident: str, body: Submit):
         if not body.confirmed:
             raise ValueError("请先人工确认稿件")
-        self._clear_retry(ident)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             d = self._read(db, ident, body.revision)
@@ -1486,6 +1564,7 @@ class Publishing:
                 raise ValueError("全局字幕样式已更新，请先重压 MP4 预览确认后再提交投稿")
             if d.get("cover_review_required"):
                 raise ValueError("请先复核并确认当前生成的封面，或切换为视频截图后再提交投稿")
+            self._cancel_identification(d)
             self._write(db, d, "submitting", "正在交给 biliup")
         try:
             with self.connections.lock:

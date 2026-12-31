@@ -49,7 +49,7 @@ flowchart TB
 
 ## 录播、角色与投稿边界
 
-`recordings.py` 索引 `SONGCUT_RECORDINGS` 下的原始录播；归档只改 SQLite 标记。`media_ownership.py` 按解析后的路径隔离工作目录与原片目录，默认不复制整场录播做预览。`SONGCUT_ALLOW_FULL_PREVIEW_COPY=1` 只允许预览副本，不授予修改原片的权限。部署时仍应只读挂载原片。
+`recordings.py` 索引 `SONGCUT_RECORDINGS` 下的原始录播，归档只改 SQLite 标记。`media_ownership.py` 按解析后的路径隔离工作目录与原片目录，默认仅允许手动生成整场预览。`SONGCUT_ALLOW_FULL_PREVIEW_COPY=0` 禁止生成，设为 `1` 则允许打开录播时自动生成。预览始终写入工作目录，部署时仍应只读挂载原片。
 
 `characters.py` 按文件名前缀匹配角色，可从 biliup 同步主播信息。角色配置分别保存演唱者、检测模型、自动处理选项、标题模板、投稿账号和封面提示词。工程与草稿通过角色 ID 关联；历史数据可先预览再回填。
 

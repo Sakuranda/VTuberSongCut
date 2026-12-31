@@ -22,7 +22,7 @@ from .server_config import ServerConfig
 from .domain import Record, Project, Clip, Job, ExportSelection, SubtitleDefaults, SubtitlePosition
 from .store import Store, ConflictError
 from .jobs import JobRunner
-from .service import Studio, preview_path
+from .service import Studio, preview_path, preview_source
 from .adapters.autoslicer import AutoSlicerDetector
 from .adapters.lyrics import format_lrc, parse_lrc
 from .adapters.media import FFmpegMedia
@@ -32,7 +32,7 @@ from .training import TrainingService, normalize_settings
 from .recordings import Recordings
 from .scene_filter import filter_clips
 from .suggestions import review_suggestions
-from .media_ownership import preview_allowed, writable_root
+from .media_ownership import preview_allowed, preview_directory, writable_root
 
 
 MEDIA_SUFFIXES = {".mp4", ".flv", ".mkv", ".mov", ".webm", ".avi", ".ts", ".m4v",
@@ -524,7 +524,8 @@ def create_app(settings: Settings | None = None):
         sample = next((s for s in training.get_dataset(dataset_id)["samples"] if s["id"] == sample_id), None)
         if not sample:
             raise KeyError(sample_id)
-        if not preview_allowed(Path(sample["path"])):
+        source = Path(sample["path"])
+        if not preview_allowed(source):
             raise ValueError("原始录播禁止生成整场预览副本")
         project_id = "training-media:" + sample_id
         preview = config.data / "training/previews" / (sample_id + ".mp4")
@@ -537,15 +538,16 @@ def create_app(settings: Settings | None = None):
             store.save_job(completed)
             return completed
         def operation(job_id):
-            directory = config.data / "training/previews"
+            directory = preview_directory(config.data, training=True)
             directory.mkdir(parents=True, exist_ok=True)
             temporary = directory / (sample_id + "." + job_id + ".pending.mp4")
             try:
                 runner.update_progress(job_id, 0, "正在生成兼容预览")
-                media.preview(Path(sample["path"]), temporary, duration_ms=sample["duration_ms"],
-                              on_progress=lambda value: runner.update_progress(job_id, value),
-                              on_fallback=lambda: runner.reset_progress(job_id, "正在转换兼容预览"))
-                temporary.replace(preview)
+                with preview_source(source):
+                    media.preview(source, temporary, duration_ms=sample["duration_ms"],
+                                  on_progress=lambda value: runner.update_progress(job_id, value),
+                                  on_fallback=lambda: runner.reset_progress(job_id, "正在转换兼容预览"))
+                temporary.replace(directory / preview.name)
             finally:
                 temporary.unlink(missing_ok=True)
             return []

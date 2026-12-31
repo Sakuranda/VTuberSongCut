@@ -19,10 +19,9 @@ import {
   finalDraft,
   localSchedule,
   reviewIssue,
-  songState,
 } from "./recordings";
 import { formatTimecode } from "./editing";
-import { reviewShortcut, auditionRange } from "./review";
+import { reviewRefresh, reviewShortcut, auditionRange } from "./review";
 import { CoverReview, useCoverEditor, type CoverAction } from "./CoverReview";
 
 export function DraftReview({
@@ -87,25 +86,14 @@ export function DraftReview({
   const [projectError, setProjectError] = useState("");
   const form = useRef<HTMLFormElement>(null);
   const latest = data.items.find((d) => d.id === draft.id);
-  const changed = latest && latest.revision > draft.revision;
+  const update = latest && reviewRefresh(draft, latest, unsaved);
+  const changed = update === "merge" || update === "replace";
   useEffect(() => {
-    if (busy || unsaved) return;
-    // Identification in a sibling clip advances the project without changing
-    // this draft. Keep this form and its unsaved song edits mounted.
-    if (
-      latest &&
-      latest.revision === draft.revision &&
-      (latest.project_revision > draft.project_revision ||
-        latest.needs_render !== draft.needs_render)
-    ) {
-      setDraft(latest);
+    if (busy || !latest || (update !== "replace" && update !== "project"))
       return;
-    }
-    if (!unsaved && changed) {
-      setDraft(latest);
-      setFormRevision(latest.revision);
-    }
-  }, [busy, unsaved, changed, latest, draft]);
+    setDraft(latest);
+    if (update === "replace") setFormRevision(latest.revision);
+  }, [busy, update, latest]);
   // Metadata revisions should not restart playback during a listening check.
   const video = useMemo(
     () => api.draftAsset(draft, "video"),
@@ -139,14 +127,15 @@ export function DraftReview({
       clip?.start_ms !== draft.start_ms ||
       clip?.end_ms !== draft.end_ms);
   const issue = reviewIssue(draft, data, project);
-  const readOnly =
+  const blocked =
     !!busy ||
     batching ||
     savingPrePrompt ||
     activeDraft(draft) ||
-    finalDraft(draft) ||
-    !!changed ||
-    songState(draft) === "recognizing";
+    changed;
+  const readOnly = blocked || finalDraft(draft);
+  const canEdit =
+    !!clip && !blocked && !invalidSong && (!finalDraft(draft) || !unsaved);
   const account = data.accounts.find((a) => a.id === draft.account);
   async function act(
     action:
@@ -158,12 +147,7 @@ export function DraftReview({
       | "edit"
       | "identify",
   ) {
-    if (
-      busy ||
-      (readOnly && (action !== "edit" || unsaved)) ||
-      !form.current ||
-      invalidSong
-    )
+    if (!form.current || invalidSong || (action === "edit" ? !canEdit : readOnly))
       return;
     if (action === "identify" && songEdits) return;
     if (action === "submit") {
@@ -440,17 +424,7 @@ export function DraftReview({
               ))}
           </div>
           <div className="nas-actions">
-            <button
-              disabled={
-                !clip ||
-                !!busy ||
-                !!changed ||
-                activeDraft(draft) ||
-                invalidSong ||
-                songState(draft) === "recognizing"
-              }
-              onClick={() => void act("edit")}
-            >
+            <button disabled={!canEdit} onClick={() => void act("edit")}>
               <Scissors size={15} />E 微调切点
             </button>
             {canPrepare && (
@@ -641,15 +615,17 @@ export function DraftReview({
                   ? "请保存更改后再确认投稿。"
                   : issue || "确认后会真实投递到 B 站。")}
         </span>
-        {changed && unsaved && (
+        {latest && update === "merge" && !busy && (
           <button
             onClick={() => {
               if (
                 window.confirm(
                   "载入新版本并保留本地表单？再次保存将以当前表单为准。",
                 )
-              )
+              ) {
                 setDraft(latest);
+                setError("");
+              }
             }}
           >
             保留输入并核对新版本

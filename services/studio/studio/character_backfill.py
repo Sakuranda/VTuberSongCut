@@ -53,6 +53,5 @@ def apply_assignments(db, assignments):
                                    (character, ident)).rowcount
         drafts += db.execute("""UPDATE drafts SET data=json_set(data,'$.character_id',?) WHERE project_id=?
             AND coalesce(json_extract(data,'$.character_id'),'')=''
-            AND json_extract(data,'$.status') IN ('review','failed')
-            AND NOT coalesce(json_extract(data,'$._identifying'),0)""", (character, ident)).rowcount
+            AND json_extract(data,'$.status') IN ('review','failed')""", (character, ident)).rowcount
     return dict(projects=projects, drafts=drafts)

@@ -183,6 +183,31 @@ def test_limited_request_stops_immediately(monkeypatch):
     assert 0 < songs._limited_until - songs.time.monotonic() <= 3600
 
 
+@pytest.mark.parametrize("alternative", ["none", "cooling"])
+def test_cooling_shazam_skips_import_lock_sleep_and_audio(monkeypatch, alternative):
+    class NoQueue:
+        def __enter__(self):
+            pytest.fail("waited for an unavailable fingerprint provider")
+
+        def __exit__(self, *exc):
+            pass
+
+    class NoShazam:
+        def __getattr__(self, name):
+            pytest.fail("imported Shazam during cooldown")
+
+    monkeypatch.setitem(sys.modules, "shazamio", NoShazam())
+    monkeypatch.setattr(songs, "_serial", NoQueue())
+    monkeypatch.setattr(songs, "_sample", lambda *a: pytest.fail("decoded audio"))
+    monkeypatch.setattr(songs.asyncio, "sleep", lambda *a: pytest.fail("slept during cooldown"))
+    monkeypatch.setattr(songs, "_limited_until", songs.time.monotonic() + 60)
+    monkeypatch.setenv("SONGCUT_SONG_PROVIDERS", "shazam,audd")
+    monkeypatch.setenv("SONGCUT_AUDD_TOKEN", "" if alternative == "none" else "token")
+    songs._provider_cooldown["audd:0"] = songs.time.monotonic() + 20
+    result = songs.identify("not-read.mp4", 90_000)
+    assert result["error_code"] == "rate_limited"
+
+
 def test_cooldown_backoff_and_structured_errors(monkeypatch):
     now = 10000
     monkeypatch.setattr(songs, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))

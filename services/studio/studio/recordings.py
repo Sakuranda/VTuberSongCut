@@ -19,7 +19,7 @@ from .domain import Clip, ExportSettings, Project, Record
 from .jobs import JobResult
 from .store import ConflictError
 from .service import preview_path, check_detection
-from .media_ownership import managed, preview_allowed, raw_root
+from .media_ownership import auto_preview_allowed, managed, raw_root
 from .suggestions import filter_detection
 
 
@@ -271,7 +271,7 @@ class Recordings:
     def open(self, ident: str) -> Project:
         _, path = self._source(ident)
         project = self._project(ident, path)
-        if preview_allowed(path) and path.suffix.lower() not in {".mp4", ".webm", ".m4v"} and not preview_path(project):
+        if auto_preview_allowed(path) and path.suffix.lower() not in {".mp4", ".webm", ".m4v"} and not preview_path(project):
             try:
                 self.studio.preview(ident)
             except ConflictError:

@@ -19,11 +19,25 @@ export type Queue = keyof typeof queues;
 export const isSubmitted = (draft: Draft) =>
   ["submitted", "queued_upstream"].includes(draft.status);
 export const machineBusy = (draft: Draft) =>
-  draft.machine_busy ??
-  (["preparing", "identifying", "covering", "submitting"].includes(
-    draft.status,
-  ) ||
-    draft.song?.status === "recognizing");
+  draft.machine_busy ||
+  ["preparing", "covering", "submitting"].includes(draft.status);
+
+// Only a new draft revision needs to remount the uncontrolled metadata form.
+// A sibling song can advance the project while this draft stays unchanged.
+export function reviewRefresh(draft: Draft, latest: Draft, unsaved: boolean) {
+  if (latest.revision > draft.revision) return unsaved ? "merge" : "replace";
+  if (
+    unsaved ||
+    latest.revision < draft.revision ||
+    latest.project_revision < draft.project_revision
+  )
+    return "keep";
+  return latest.project_revision > draft.project_revision ||
+    latest.needs_render !== draft.needs_render
+    ? "project"
+    : "keep";
+}
+
 export const coverFailed = (draft: Draft) =>
   !machineBusy(draft) &&
   !isSubmitted(draft) &&
